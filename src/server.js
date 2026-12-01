@@ -59,12 +59,23 @@ function parseOptionalReasoningEffort(val) {
   return s || null;
 }
 
+function normalizeRetrievalMode(val) {
+  return String(val || '').trim().toLowerCase() === 'low-cost' ? 'low-cost' : 'agent';
+}
+
 const defaultCfg = {
   port: 5240,
   defaultCorpus: 'demo-chronicles',
+  retrievalMode: 'agent',
   chatBase: 'https://api.openai.com/v1',
   chatKey: '',
   chatModel: 'deepseek-chat',
+  embedBase: '',
+  embedKey: '',
+  embedModel: '',
+  rerankBase: '',
+  rerankKey: '',
+  rerankModel: '',
   maxTokens: null,
   temperature: null,
   reasoningEffort: null,
@@ -79,15 +90,23 @@ if (fs.existsSync(CFG_FILE)) {
     console.warn('[server] failed to parse config.json:', err.message);
   }
 }
+runtimeCfg.retrievalMode = normalizeRetrievalMode(runtimeCfg.retrievalMode);
 runtimeCfg.maxTokens = parseOptionalMaxTokens(runtimeCfg.maxTokens ?? runtimeCfg.max_tokens);
 runtimeCfg.temperature = parseOptionalTemperature(runtimeCfg.temperature);
 runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(runtimeCfg.reasoningEffort ?? runtimeCfg.reasoning_effort);
 runtimeCfg.llmStream = runtimeCfg.llmStream !== false;
 
 if (process.env.PORT) runtimeCfg.port = Number(process.env.PORT) || runtimeCfg.port;
+if (process.env.RETRIEVAL_MODE) runtimeCfg.retrievalMode = normalizeRetrievalMode(process.env.RETRIEVAL_MODE);
 if (process.env.CHAT_BASE) runtimeCfg.chatBase = process.env.CHAT_BASE;
 if (process.env.CHAT_KEY) runtimeCfg.chatKey = process.env.CHAT_KEY;
 if (process.env.CHAT_MODEL) runtimeCfg.chatModel = process.env.CHAT_MODEL;
+if (process.env.EMBED_BASE) runtimeCfg.embedBase = cleanApiBaseUrl(process.env.EMBED_BASE);
+if (process.env.EMBED_KEY) runtimeCfg.embedKey = process.env.EMBED_KEY.trim();
+if (process.env.EMBED_MODEL) runtimeCfg.embedModel = process.env.EMBED_MODEL.trim();
+if (process.env.RERANK_BASE) runtimeCfg.rerankBase = cleanApiBaseUrl(process.env.RERANK_BASE);
+if (process.env.RERANK_KEY) runtimeCfg.rerankKey = process.env.RERANK_KEY.trim();
+if (process.env.RERANK_MODEL) runtimeCfg.rerankModel = process.env.RERANK_MODEL.trim();
 if (process.env.CHAT_MAX_TOKENS !== undefined) runtimeCfg.maxTokens = parseOptionalMaxTokens(process.env.CHAT_MAX_TOKENS);
 if (process.env.CHAT_TEMPERATURE !== undefined) runtimeCfg.temperature = parseOptionalTemperature(process.env.CHAT_TEMPERATURE);
 if (process.env.CHAT_REASONING_EFFORT !== undefined) runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(process.env.CHAT_REASONING_EFFORT);
@@ -178,32 +197,64 @@ function getCorsHeaders(req) {
   return {};
 }
 
-function saveCfg(patch) {
+const ENDPOINT_KEY_PAIRS = [
+  { baseField: 'chatBase', keyField: 'chatKey', allowClearBase: false },
+  { baseField: 'embedBase', keyField: 'embedKey', allowClearBase: true },
+  { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
+];
+
+function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;
-  const prevBase = normalizeBaseUrl(runtimeCfg.chatBase);
-  const hasNewKey =
-    typeof patch.chatKey === 'string' && Boolean(patch.chatKey.trim()) && !/^\*+$/.test(patch.chatKey.trim());
-  for (const k of ['chatBase', 'chatKey', 'chatModel', 'defaultCorpus']) {
-    if (typeof patch[k] === 'string') {
-      const v = k === 'chatBase' ? cleanApiBaseUrl(patch[k]) : patch[k].trim();
-      if (v && !/^\*+$/.test(v)) runtimeCfg[k] = v;
+  for (const { baseField, keyField, allowClearBase } of ENDPOINT_KEY_PAIRS) {
+    const prevBase = normalizeBaseUrl(target[baseField]);
+    const rawKey = typeof patch[keyField] === 'string' ? patch[keyField].trim() : '';
+    const hasNewKey = Boolean(rawKey) && !/^\*+$/.test(rawKey);
+    if (typeof patch[baseField] === 'string') {
+      const cleaned = cleanApiBaseUrl(patch[baseField]);
+      if (cleaned) {
+        target[baseField] = cleaned;
+      } else if (allowClearBase) {
+        target[baseField] = '';
+      }
+    }
+    if (hasNewKey) {
+      target[keyField] = rawKey;
+    }
+    if (typeof patch[baseField] === 'string' && normalizeBaseUrl(target[baseField]) !== prevBase && !hasNewKey) {
+      target[keyField] = '';
     }
   }
-  if (typeof patch.chatBase === 'string' && normalizeBaseUrl(runtimeCfg.chatBase) !== prevBase && !hasNewKey) {
-    runtimeCfg.chatKey = '';
+  for (const k of ['chatModel', 'defaultCorpus']) {
+    if (typeof patch[k] === 'string') {
+      const v = patch[k].trim();
+      if (v && !/^\*+$/.test(v)) target[k] = v;
+    }
+  }
+  for (const k of ['embedModel', 'rerankModel']) {
+    if (typeof patch[k] === 'string') {
+      target[k] = patch[k].trim();
+    }
+  }
+  if (typeof patch.retrievalMode === 'string') {
+    target.retrievalMode = normalizeRetrievalMode(patch.retrievalMode);
   }
   if ('maxTokens' in patch || 'max_tokens' in patch) {
-    runtimeCfg.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
+    target.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
   }
   if ('temperature' in patch) {
-    runtimeCfg.temperature = parseOptionalTemperature(patch.temperature);
+    target.temperature = parseOptionalTemperature(patch.temperature);
   }
   if ('reasoningEffort' in patch || 'reasoning_effort' in patch) {
-    runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
+    target.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
   }
   if ('llmStream' in patch) {
-    runtimeCfg.llmStream = patch.llmStream !== false;
+    target.llmStream = patch.llmStream !== false;
   }
+}
+
+function saveCfg(patch) {
+  if (!patch || typeof patch !== 'object') return;
+  applyCfgPatch(runtimeCfg, patch);
   delete runtimeCfg.disableThinking;
   delete runtimeCfg.max_tokens;
   delete runtimeCfg.reasoning_effort;
@@ -216,38 +267,15 @@ function saveCfg(patch) {
 
 function mergeCfg(patch) {
   const out = { ...runtimeCfg };
-  if (patch && typeof patch === 'object') {
-    const prevBase = normalizeBaseUrl(runtimeCfg.chatBase);
-    const hasNewKey =
-      typeof patch.chatKey === 'string' && Boolean(patch.chatKey.trim()) && !/^\*+$/.test(patch.chatKey.trim());
-    for (const k of ['chatBase', 'chatKey', 'chatModel', 'defaultCorpus']) {
-      if (typeof patch[k] === 'string') {
-        const v = k === 'chatBase' ? cleanApiBaseUrl(patch[k]) : patch[k].trim();
-        if (v && !/^\*+$/.test(v)) out[k] = v;
-      }
-    }
-    if (typeof patch.chatBase === 'string' && normalizeBaseUrl(out.chatBase) !== prevBase && !hasNewKey) {
-      out.chatKey = '';
-    }
-    if ('maxTokens' in patch || 'max_tokens' in patch) {
-      out.maxTokens = parseOptionalMaxTokens(patch.maxTokens ?? patch.max_tokens);
-    }
-    if ('temperature' in patch) {
-      out.temperature = parseOptionalTemperature(patch.temperature);
-    }
-    if ('reasoningEffort' in patch || 'reasoning_effort' in patch) {
-      out.reasoningEffort = parseOptionalReasoningEffort(patch.reasoningEffort ?? patch.reasoning_effort);
-    }
-    if ('llmStream' in patch) {
-      out.llmStream = patch.llmStream !== false;
-    }
-  }
+  applyCfgPatch(out, patch);
   return out;
 }
 
 function safeCfg() {
   const out = { ...runtimeCfg };
   if (out.chatKey) out.chatKey = '***';
+  if (out.embedKey) out.embedKey = '***';
+  if (out.rerankKey) out.rerankKey = '***';
   return out;
 }
 

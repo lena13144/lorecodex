@@ -503,7 +503,7 @@ export function createBrowserTreeAgent(pack) {
         };
     }
 
-    async function callChat({ base, key, model, messages, tools, maxTokens, temperature, reasoningEffort, stream = true, onDelta = null, signal = null }) {
+    async function callChat({ base, key, model, messages, tools, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, onDelta = null, signal = null }) {
         const cleanBase = String(base || '')
             .trim()
             .replace(/\/+$/, '')
@@ -519,7 +519,7 @@ export function createBrowserTreeAgent(pack) {
         if (Number.isFinite(mt) && mt > 0) body.max_tokens = Math.floor(mt);
         if (tools && tools.length) {
             body.tools = tools;
-            body.tool_choice = 'auto';
+            body.tool_choice = toolChoice || 'auto';
         }
         // stream=true: SSE assembled back into one message, idle timeout instead of a total timeout.
         const maxAttempts = 2;
@@ -530,6 +530,11 @@ export function createBrowserTreeAgent(pack) {
             } catch (err) {
                 if (signal?.aborted) throw err;
                 const status = Number(err?.status) || 0;
+                if (body.tool_choice === 'none' && [400, 422].includes(status) && attempt + 1 < maxAttempts) {
+                    delete body.tools;
+                    delete body.tool_choice;
+                    continue;
+                }
                 const isTransient = [429, 502, 503, 504].includes(status);
                 if (isTransient && attempt + 1 < maxAttempts) {
                     const waitMs = err.retryAfterMs ? Math.min(5000, Math.max(500, err.retryAfterMs)) : 1500;
@@ -1652,7 +1657,8 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',
                 messages,
-                tools: turn < maxTurns ? tools : undefined,
+                tools,
+                toolChoice: turn < maxTurns ? 'auto' : 'none',
                 maxTokens: apiCfg.maxTokens,
                 temperature: apiCfg.temperature,
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
@@ -1727,7 +1733,8 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',
                 messages,
-                tools: undefined,
+                tools,
+                toolChoice: 'none',
                 maxTokens: apiCfg.maxTokens,
                 temperature: apiCfg.temperature,
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,

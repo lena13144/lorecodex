@@ -144,12 +144,13 @@ function main() {
 
   // 3. Build AI Agent (DeepSeek Harness `dsh` / Cordis + MCP + Agent Skill) standalone zip
   const agentStage = path.join(STAGE_ROOT, 'agent-plugin');
-  fs.mkdirSync(path.join(agentStage, 'src'), { recursive: true });
+  fs.mkdirSync(path.join(agentStage, 'src', 'core'), { recursive: true });
   for (const f of [
     'dsh_plugin.js',
     'mcp_server.js',
     'corpus_manager.js',
     'tree_agent.js',
+    'engine_bridge.js',
     'llm_stream.js',
     'prompt_builder.js',
     'grep_engine.js',
@@ -157,6 +158,12 @@ function main() {
     'utils.js',
   ]) {
     fs.copyFileSync(path.join(ROOT, 'src', f), path.join(agentStage, 'src', f));
+  }
+  for (const f of ['core_utils.js', 'llm_stream.js', 'librarian_memory.js', 'retrieval.js']) {
+    fs.copyFileSync(
+      path.join(ROOT, 'extension', 'st-tree-lore', 'engine', f),
+      path.join(agentStage, 'src', 'core', f)
+    );
   }
   copyRecursive(path.join(ROOT, 'builders'), path.join(agentStage, 'builders'));
   copyRecursive(path.join(ROOT, 'skills'), path.join(agentStage, 'skills'));

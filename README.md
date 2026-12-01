@@ -47,8 +47,8 @@ LoreCodex 的做法是：
 
 ## 主要功能
 
-1. **纯前端，免后台（支持 `IndexedDB` 与 `st-files` 跨设备存储）。** 插件内置纯前端引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程；还可在「酒馆设置」中切换将书库与司书手账存到 SillyTavern 后端文件目录（`/api/files`）实现跨设备同步（API Key 始终保留在本地，不上传）。
-2. **双检索模式 + 可选交火与正文精排（内置纯前端引擎）：** LoreCodex 反对的是“把原文切碎还找不到”，而非排斥向量工具。默认「深度多轮翻树（`agent`）」开局零向量锚定干扰，适合跨卷编年史与多跳考据，并在内置前端引擎中自带按需 **`crossfire_search` 交火工具**供模型在模糊语义或跨卷定位时主动调用；「低成本单轮终审（`low-cost`）」不切文章且**不走工具调用**（兼容无 Function Calling 渠道），融合领域 Trie BM25F、正文 Grep 线索、可选多探针书腰 Int8 向量交火、可选正文级 Cross-Encoder Rerank 精排与 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（Embedding / Rerank 均为可选项；外部 Node 服务端模式当前仍以树形目录 + 别名 Grep 为主）。
+1. **纯前端，免后台（支持 `IndexedDB` 与 `st-files` 跨设备存储）。** 插件内置纯前端引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程；还可在「酒馆设置」中切换将书库与司书手账存到 SillyTavern 后端文件目录（`/api/files`）实现跨设备同步（API Key 始终保留在本地，不上传）。`st-files` 模式内置乐观锁（`rev`）、正交自动合并、冲突备份、目录覆写前 3 份滚动预覆盖备份、书库与司书手账软删除墓碑（防止旧设备并集复活）以及 `manifest` 回读校验重试；**升级提示**：多设备混用时需全部升级至新版后跨设备冲突检测才完整生效（过渡期内旧版盲写不递增 `rev`，但新版覆写前的滚动备份仍可兜底）。
+2. **双检索模式 + 可选交火与正文精排（纯前端与 Node 服务端共享 ESM 核心）：** LoreCodex 反对的是“把原文切碎还找不到”，而非排斥向量工具。内置浏览器引擎与 Node 服务端 / MCP / `dsh` 引擎现已共享同一套零依赖 ESM 检索核心：默认「深度多轮翻树（`agent`）」开局零向量锚定干扰，适合跨卷编年史与多跳考据，并自带按需 **`crossfire_search` 交火工具**供模型在模糊语义或跨卷定位时主动调用；「低成本单轮终审（`low-cost`）」不切文章且**不走工具调用**（兼容无 Function Calling 渠道），融合领域 Trie BM25F、正文 Grep 线索、可选多探针书腰 Int8 向量交火、可选正文级 Cross-Encoder Rerank 精排与 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（Embedding / Rerank 均为可选项）。
 3. **多种来源合成一棵树。** 支持 `.txt`（自动识别 UTF-8 / GB18030）、`.epub`、`.md`、SillyTavern 世界书 `.json`、带 `character_book` 的 V2 角色卡 `.json`，以及单文件书库包 `.lorepack.json`。
 4. **LLM 建目录，可断点续传与标准标签约束。** 按卷并发生成分幕摘要和卷总览，把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`），并将氛围标签严格约束归一化至 6 类标准标签（旧书过多野生标签在目录栏自动折叠）。进度实时持久化，暂停后可以接着建。
 5. **别名全文搜索。** 搜任一称呼会自动展开同一人物的所有别名，数百万字通常在 15 毫秒内完成；正文中出场但目录没署名的场景会标记为 `[CAMEO]`。
@@ -127,10 +127,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v3.2.1.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v3.2.1.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v3.2.1.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v3.2.1.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v3.2.2.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v3.2.2.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v3.2.2.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v3.2.2.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 

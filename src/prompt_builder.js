@@ -197,6 +197,22 @@ function buildTools({ corpusConfig, stats, categories, seriesList, toneTags, has
     },
   });
 
+  tools.push({
+    type: 'function',
+    function: {
+      name: 'crossfire_search',
+      description: '按需跨卷交火检索（融合书腰向量/领域BM25F/正文线索与可选正文Rerank精排）。适合模糊语义、跨卷事件定位或 grep_scenes 无结果时使用，请传入你提炼后的干净查询意图。',
+      parameters: {
+        type: 'object',
+        properties: {
+          query: { type: 'string', description: '提炼后的干净查询意图（消解代词、带上角色名或核心事件）' },
+          limit: { type: 'integer', description: '返回候选条数（3~16，默认 10）' },
+        },
+        required: ['query'],
+      },
+    },
+  });
+
   if (hasFallback) {
     tools.push({
       type: 'function',
@@ -286,9 +302,9 @@ ${corpusConfig.world_premise}
 ${spoilerBlock}${glossaryBlock}
 【规则】
 ${gateRule}未收录原创/外部设定${ocHint}直接 skip。
-2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 \`read_scene\` 核实所列节点；否则${turn1Rule}${fallbackStep}。\`read_scene\` 尽量批量读（最多 10 个），\`selected_nodes\` 必须经 \`read_scene\` 核实，严禁编造。
+2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 \`read_scene\` 核实所列节点；否则${turn1Rule}；精确台词/人名优先 \`grep_scenes\`，模糊语义、跨卷事件或 \`grep_scenes\` 无结果时，用提炼后的干净意图调用 \`crossfire_search\`（自动融合向量/BM25F/正文精排）${fallbackStep}。\`read_scene\` 尽量批量读（最多 10 个），\`selected_nodes\` 必须经 \`read_scene\` 核实，严禁编造。
 3. 选幕（上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：定点查证 1~3 幕（注意连读相邻幕）；宏观/群像/势力过往 4~10 幕并跨阶段全分支覆盖，宏观脉络可填 \`selected_arcs\`（1~10 个）${toneRoutingExtra}。
-4. 原作未载：对话提及的往事可能来自同人、角色卡或本局经历。\`grep_scenes\` 未命中先翻相关人物目录（\`list_story_arcs\` + \`get_arc_scenes\`）一轮；仍找不到即停搜，最多再 \`read_scene\` 一次补原作人物/地点背景后输出（无背景则 skip）。\`guide\` 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
+4. 原作未载：对话提及的往事可能来自同人、角色卡或本局经历。\`grep_scenes\` 未命中可先尝试 \`crossfire_search\` 或翻相关人物目录（\`list_story_arcs\` + \`get_arc_scenes\`）一轮；仍找不到即停搜，最多再 \`read_scene\` 一次补原作人物/地点背景后输出（无背景则 skip）。\`guide\` 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
 5. 停止调工具后仅输出单个严格 JSON：
 {
   "skip": false,

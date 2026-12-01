@@ -5,8 +5,10 @@ const path = require('path');
 const { stripMarkup, extractJsonObject, normalizeOrder, isOrderAllowed, formatCharCount } = require('./utils');
 const { createGrepEngine } = require('./grep_engine');
 const { postChatCompletion } = require('./llm_stream');
+const { loadSharedEngine } = require('./engine_bridge');
 const {
   normalizeCorpusConfig,
+  normalizeSessionRecall,
   buildTools,
   buildSystemPrompt,
   buildUserMessage,
@@ -20,6 +22,19 @@ const {
   recordLibrarianNote,
   applyMemoryAction,
 } = require('./librarian_memory');
+
+function cleanRecentMessageText(raw) {
+  let s = String(raw || '');
+  const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
+  if (taggedUser) s = taggedUser[1];
+  return s
+    .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/<([a-z0-9_]+_source_reference)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+    .replace(/```html[\s\S]*?```/gi, '')
+    .replace(/<[^>]+>/g, '')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
+}
 
 function resolveCorpusFiles(corpusDir) {
   const idxCandidates = ['tree_index.json', 'full_tree_index.json'].map((f) => path.join(corpusDir, f));
@@ -325,7 +340,262 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return grepEngine.grepScenes(rawQuery, normalizedOpts);
   }
 
-  async function callChat({ base, key, model, messages, tools, maxTokens = null, temperature = null, reasoningEffort = null, stream = true, onDelta = null }) {
+  let cachedBm25fIdx = null;
+  function getBm25fIndex(retrieval) {
+    if (!cachedBm25fIdx) {
+      cachedBm25fIdx = retrieval.createBm25fIndex(indexData.arcs || [], corpusConfig);
+    }
+    return cachedBm25fIdx;
+  }
+
+  let cachedTocVectors = undefined;
+  function getTocVectors() {
+    if (cachedTocVectors !== undefined) return cachedTocVectors;
+    const vecPath = path.join(corpusDir, 'toc_vectors.json');
+    if (!fs.existsSync(vecPath)) {
+      cachedTocVectors = null;
+      return null;
+    }
+    try {
+      const parsed = JSON.parse(fs.readFileSync(vecPath, 'utf8'));
+      cachedTocVectors = parsed && Array.isArray(parsed.items) && parsed.items.length ? parsed : null;
+    } catch (err) {
+      console.warn(`[tree-agent:${corpusId}] failed to parse toc_vectors.json: ${err.message}`);
+      cachedTocVectors = null;
+    }
+    return cachedTocVectors;
+  }
+
+  function buildVisibleObiPool(visibleArcs, retrieval) {
+    const obiPool = [];
+    const obiById = new Map();
+    const visibleArcScenes = new Map();
+    for (const { arc, scenes } of visibleArcs) {
+      const arcIds = [];
+      for (const sc of scenes) {
+        const nid = String(sc.node_id || '').trim();
+        if (!nid) continue;
+        const scOrder = effectiveSceneOrder(sc, arc);
+        const rec = {
+          node_id: nid,
+          arc_id: arc.arc_id,
+          arc_title: arc.title || '',
+          series: arc.series || arc.category || '',
+          title: sc.title || sc.group_title || '',
+          summary: sc.summary || '',
+          characters: Array.isArray(sc.characters) && sc.characters.length ? sc.characters : (arc.characters || []),
+          order: scOrder,
+          text: retrieval.buildSceneObiText(arc, sc),
+          idxInArc: arcIds.length,
+        };
+        arcIds.push(nid);
+        obiPool.push(rec);
+        obiById.set(nid, rec);
+      }
+      if (arcIds.length) visibleArcScenes.set(arc.arc_id, arcIds);
+    }
+    return { obiPool, obiById, visibleArcScenes };
+  }
+
+  async function runVectorCrossFire(probesInput, fallbackText, effectiveCfg, obiById, retrieval, { limit = 60 } = {}) {
+    let vectorHits = [];
+    let vectorStatus = 'skipped';
+    let vectorWeight = 0;
+    let vectorMeta = null;
+    const vecIdx = getTocVectors();
+    if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
+      const embedModel = String(effectiveCfg.embedModel || vecIdx.model || '').trim();
+      const hasEmbedEndpoint = Boolean(String(effectiveCfg.embedBase || effectiveCfg.chatBase || '').trim());
+      const hasAnyKey = Boolean(String(effectiveCfg.embedKey || effectiveCfg.chatKey || '').trim());
+      if (embedModel && hasEmbedEndpoint && hasAnyKey && vecIdx.model === embedModel) {
+        try {
+          const probes = probesInput.length
+            ? probesInput
+            : [{ name: 'focus', text: String(fallbackText || '').slice(0, 320), weight: 1.0 }];
+          const qVecs = await retrieval.requestTocEmbeddings(probes.map((p) => p.text), {
+            embedBase: effectiveCfg.embedBase || '',
+            chatBase: effectiveCfg.chatBase || '',
+            embedKey: effectiveCfg.embedKey || '',
+            chatKey: effectiveCfg.chatKey || '',
+            embedModel,
+          });
+          const validPairs = Array.isArray(qVecs)
+            ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
+            : [];
+          if (validPairs.length) {
+            const cf = retrieval.scoreVectorCrossFire(
+              validPairs.map((x) => x.probe),
+              validPairs.map((x) => x.vec),
+              vecIdx.items,
+              obiById,
+              { limit }
+            );
+            vectorHits = cf.hits;
+            vectorWeight = cf.vectorWeight;
+            vectorMeta = { probes: validPairs.length, confidence: cf.confidence, weight: cf.vectorWeight, z: cf.zScore };
+            vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
+          }
+        } catch (e) {
+          vectorStatus = `fallback:${String(e?.message || 'embed_err').slice(0, 40)}`;
+        }
+      }
+    }
+    return { vectorHits, vectorStatus, vectorWeight, vectorMeta };
+  }
+
+  function runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit = 12, cameoBoost = false } = {}) {
+    const grepHitMap = new Map();
+    const ranGrepQueries = [];
+    for (const gq of signals.grepQueries) {
+      if (!gq?.query) continue;
+      ranGrepQueries.push(gq.query);
+      const grepRes = grepScenes(gq.query, { limit: gq.limit || defaultLimit, sort_by: gq.sort_by || 'relevance', maxOrder });
+      const totalHits = Number(grepRes.total) || 0;
+      if (gq.kind === 'cooccur' && !grepRes.all_matched) continue;
+      if ((gq.kind === 'rare_clue' || gq.kind === 'clue') && totalHits > 35) continue;
+      if (gq.kind === 'entity' && totalHits > 25) continue;
+      for (const h of grepRes.hits || []) {
+        if (!obiById.has(h.node_id)) continue;
+        const isExactCooccur = gq.kind === 'cooccur' && grepRes.all_matched && h.groups_hit >= 2;
+        const isRareExact = (gq.kind === 'rare_clue' || gq.kind === 'clue') && totalHits <= 20;
+        const boost = isExactCooccur ? 2.1 : (isRareExact ? 1.55 : (cameoBoost && h.cameo ? 1.25 : 1.0));
+        const prev = grepHitMap.get(h.node_id);
+        if (!prev || boost > prev.boost) {
+          grepHitMap.set(h.node_id, {
+            node_id: h.node_id,
+            boost,
+            snippet: String(h.snippet || '').trim(),
+            cameo: Boolean(h.cameo),
+            allMatched: Boolean(isExactCooccur),
+            groupsHit: Number(h.groups_hit) || 1,
+          });
+        }
+      }
+      if (gq.kind === 'cooccur' && grepRes.all_matched && (grepRes.hits || []).length >= 3) break;
+    }
+    const grepHits = [...grepHitMap.values()].sort((a, b) => b.boost - a.boost || b.groupsHit - a.groupsHit);
+    return { grepHits, grepHitMap, ranGrepQueries };
+  }
+
+  function getRerankConfig(effectiveCfg) {
+    const rerankModel = String(effectiveCfg?.rerankModel || '').trim();
+    const hasRerankCfg = Boolean(
+      rerankModel
+      && String(effectiveCfg?.rerankBase || effectiveCfg?.embedBase || effectiveCfg?.chatBase || '').trim()
+      && String(effectiveCfg?.rerankKey || effectiveCfg?.embedKey || effectiveCfg?.chatKey || '').trim()
+    );
+    return { rerankModel, hasRerankCfg };
+  }
+
+  async function runOptionalRerank(rerankQuery, fused, obiById, effectiveCfg, retrieval, { minFused = 3, cap = 10 } = {}) {
+    const { rerankModel, hasRerankCfg } = getRerankConfig(effectiveCfg);
+    let rerankStatus = hasRerankCfg ? 'skipped' : 'off';
+    let ranked = fused;
+    if (hasRerankCfg && fused.length > minFused) {
+      try {
+        const docs = fused.map((f) => {
+          const rec = obiById.get(f.node_id);
+          const rawEntry = textsData[f.node_id];
+          const body = typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '');
+          return [rec?.text || '', body.slice(0, 1800)].filter(Boolean).join('\n');
+        });
+        const rrRes = await retrieval.requestSceneRerank(String(rerankQuery || '').slice(0, 500), docs, {
+          rerankBase: effectiveCfg.rerankBase || '',
+          rerankKey: effectiveCfg.rerankKey || '',
+          rerankModel,
+          embedBase: effectiveCfg.embedBase || '',
+          embedKey: effectiveCfg.embedKey || '',
+          chatBase: effectiveCfg.chatBase || '',
+          chatKey: effectiveCfg.chatKey || '',
+        });
+        if (rrRes.length) {
+          const rrMap = new Map(rrRes.map((r) => [r.index, r.relevanceScore]));
+          ranked = fused
+            .map((f, idx) => ({
+              ...f,
+              rerankScore: rrMap.has(idx) ? rrMap.get(idx) : null,
+              sources: rrMap.has(idx) && !f.sources.includes('rerank') ? [...f.sources, 'rerank'] : f.sources,
+            }))
+            .sort((a, b) => ((b.rerankScore ?? -Infinity) !== (a.rerankScore ?? -Infinity) ? (b.rerankScore ?? -Infinity) - (a.rerankScore ?? -Infinity) : b.rrfScore - a.rrfScore))
+            .slice(0, cap);
+          rerankStatus = `ok:${rrRes.length}/${fused.length}`;
+        } else {
+          ranked = fused.slice(0, cap);
+          rerankStatus = 'fallback:empty';
+        }
+      } catch (e) {
+        ranked = fused.slice(0, cap);
+        rerankStatus = `fallback:${String(e?.message || 'rerank_err').slice(0, 40)}`;
+      }
+    } else {
+      ranked = fused.slice(0, cap);
+    }
+    return { ranked, rerankStatus };
+  }
+
+  async function runAgentCrossFireTool(rawQuery, effectiveCfg, { visibleArcs, maxOrder, limit = 10, retrieval }) {
+    const t0 = Date.now();
+    const q = String(rawQuery || '').trim();
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 16);
+    if (!q) return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+
+    const { obiById } = buildVisibleObiPool(visibleArcs, retrieval);
+    const bm25fIdx = getBm25fIndex(retrieval);
+    const signals = bm25fIdx.extractQuerySignals(q, '', { expandAliases: grepEngine.expandAliases });
+
+    const { vectorHits, vectorStatus, vectorWeight, vectorMeta } = await runVectorCrossFire(
+      signals.vectorProbes,
+      q,
+      effectiveCfg,
+      obiById,
+      retrieval,
+      { limit: 60 }
+    );
+    const vectorConf = vectorMeta?.confidence || 0;
+
+    const bm25Hits = signals.bm25Groups.length
+      ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
+      : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
+
+    const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 12, cameoBoost: false });
+
+    const { hasRerankCfg } = getRerankConfig(effectiveCfg);
+    const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0;
+    const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && vectorConf >= 0.45 ? 0.65 : 1.0);
+    const effVectorWeight = vectorHits.length ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3))) : 0;
+
+    const fused = retrieval.rrfFuseLists(
+      [
+        { source: 'vector', items: vectorHits, weight: effVectorWeight },
+        { source: 'bm25', items: bm25Hits, weight: bm25Weight },
+        { source: 'grep', items: grepHits, weight: 1.2 },
+      ],
+      {
+        rrfK: 50,
+        limit: hasRerankCfg ? Math.max(24, cap * 2) : cap,
+        pureTop: Math.min(12, cap),
+        maxPerArc: 2,
+        arcOfId: (id) => obiById.get(id)?.arc_id,
+        crossFire: true,
+      }
+    );
+
+    const { ranked, rerankStatus } = await runOptionalRerank(q, fused, obiById, effectiveCfg, retrieval, { minFused: 3, cap });
+    const candidates = ranked
+      .map((f) => ({ ...obiById.get(f.node_id), _rrf: f, _grep: grepHitMap.get(f.node_id) || null }))
+      .filter((x) => x && x.node_id);
+
+    return {
+      took_ms: Date.now() - t0,
+      candidates,
+      vectorStatus,
+      rerankStatus,
+      bm25Hits: bm25Hits.length,
+      grepHits: grepHits.length,
+    };
+  }
+
+  async function callChat({ base, key, model, messages, tools, toolChoice = 'auto', maxTokens = null, temperature = null, reasoningEffort = null, stream = true, onDelta = null }) {
     const cleanBase = String(base || '')
       .trim()
       .replace(/\/+$/, '')
@@ -349,7 +619,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     }
     if (tools && tools.length) {
       body.tools = tools;
-      body.tool_choice = 'auto';
+      body.tool_choice = toolChoice || 'auto';
     }
 
     // stream=true: idle timeout (90s without any byte), so long reasoning is not cut off.
@@ -371,6 +641,11 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       } catch (err) {
         lastErr = err;
         const status = Number(err?.status) || 0;
+        if (body.tool_choice === 'none' && [400, 422].includes(status) && attempt + 1 < maxAttempts) {
+          delete body.tools;
+          delete body.tool_choice;
+          continue;
+        }
         const isTransient =
           [429, 502, 503, 504].includes(status) ||
           (!status &&
@@ -757,6 +1032,37 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       };
     }
 
+    if (name === 'crossfire_search') {
+      const cf = await runAgentCrossFireTool(args?.query || '', effectiveCfg, {
+        visibleArcs: getVisibleArcs(maxOrder),
+        maxOrder,
+        limit: args?.limit,
+        retrieval: state.retrieval,
+      });
+      const nodeIds = cf.candidates.map((c) => c.node_id);
+      const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];
+      arcIds.forEach((id) => state.traversal.listedArcs.add(id));
+      const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排' };
+      const text = cf.candidates.length
+        ? `[交火检索 ${cf.took_ms}ms | 向量:${cf.vectorStatus} | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
+          cf.candidates.map((c, idx) => {
+            const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (srcMap[s] || s)));
+            if (c._grep?.cameo) tags.push('客串');
+            const head = `${idx + 1}. [node_id=${c.node_id} | arc_id=${c.arc_id} | order=${c.order ?? '?'}][${tags.join('+')}] ${c.text}`;
+            const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
+            return head + snip;
+          }).join('\n')
+        : `[交火检索 ${cf.took_ms}ms] 零命中`;
+      return {
+        text,
+        meta: {
+          arc_ids: arcIds,
+          node_ids: nodeIds,
+          summary: `交火 "${String(args?.query || '').slice(0, 24)}" -> ${cf.candidates.length} 幕 (${cf.took_ms}ms)`,
+        },
+      };
+    }
+
     if (name === 'fallback_search') {
       const q = String(args?.query || '').trim();
       if (!q || !fallbackSearchFn) {
@@ -1084,6 +1390,449 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
   }
 
+  function getSceneText(nodeId, { maxOrder: rawMaxOrder } = {}) {
+    const id = String(nodeId || '').trim();
+    const item = Object.prototype.hasOwnProperty.call(textsData, id) ? textsData[id] : null;
+    if (!item) return null;
+    const hasMeta = sceneMetaMap.has(id);
+    const sm = hasMeta ? sceneMetaMap.get(id) : {};
+    const arc = arcMap.get(item.arc_id) || {};
+    const scOrder = sm.effective_order ?? null;
+    const maxOrder = resolveMaxOrder(rawMaxOrder);
+    if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
+      return { blocked: true, order: scOrder, max_order: maxOrder };
+    }
+    const clean = stripMarkup(item.text);
+    return {
+      node_id: id,
+      arc_id: item.arc_id,
+      arc_title: item.arc_title || arc.title || '',
+      series: sm.arc_series || arc.series || '',
+      category: sm.arc_category || arc.category || '',
+      group: item.group,
+      group_title: item.group_title || sm.group_title || '',
+      title: sm.title || item.group_title || '',
+      order: scOrder,
+      tone_tags: sm.effective_tones || [],
+      summary: sm.summary || '',
+      chars: clean.length,
+      characters: sm.arc_characters || arc.characters || [],
+      text: clean,
+    };
+  }
+
+  async function searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval }) {
+    const query = String(payload.query || '').trim();
+    const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
+    const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
+    const onDemand = String(payload.onDemand || '').trim();
+    const trace = [];
+    const steps = [];
+
+    const { obiPool, obiById, visibleArcScenes } = buildVisibleObiPool(visibleArcs, retrieval);
+
+    const primaryQuery = onDemand || query;
+    const recentSnippet = recentChat
+      .slice(-3)
+      .map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || ''))
+      .filter(Boolean)
+      .join('\n');
+    const queryContext = [primaryQuery, recentSnippet.slice(0, 300)].filter(Boolean).join('\n');
+    const matchedNotes = matchLibrarianNotes(librarianNotes, queryContext, {
+      expandAliases: grepEngine.expandAliases,
+      maxOrder,
+      limit: 5,
+    });
+
+    const bm25fIdx = getBm25fIndex(retrieval);
+    const signals = bm25fIdx.extractQuerySignals(primaryQuery, recentSnippet.slice(0, 360), {
+      expandAliases: grepEngine.expandAliases,
+    });
+
+    // Route 1: Multi-Probe Vector Cross-Fire
+    const { vectorHits, vectorStatus, vectorWeight, vectorMeta } = await runVectorCrossFire(
+      signals.vectorProbes,
+      primaryQuery,
+      effectiveCfg,
+      obiById,
+      retrieval,
+      { limit: 80 }
+    );
+
+    // Route 2: Domain-Trie BM25F
+    const bm25Hits = signals.bm25Groups.length
+      ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 60 })
+      : bm25fIdx.search(primaryQuery, { allowedIds: obiById, limit: 60 });
+
+    // Route 3: High-SNR Full-Text Grep Cross-Fire
+    const { grepHits, grepHitMap, ranGrepQueries } = runGrepCrossFire(signals, obiById, maxOrder, {
+      defaultLimit: 14,
+      cameoBoost: true,
+    });
+    const grepQueryTerms = ranGrepQueries.join(' | ');
+
+    // Route 4: Librarian Memory refs + 1-hop link expansion (strictly spoiler-gated via obiById)
+    const memHits = [];
+    const seenMem = new Set();
+    const noteById = new Map((librarianNotes || []).map((n) => [n.id, n]));
+    for (const n of matchedNotes) {
+      for (const r of n.refs || []) {
+        if (r?.node_id && obiById.has(r.node_id) && !seenMem.has(r.node_id)) {
+          seenMem.add(r.node_id);
+          memHits.push({ node_id: r.node_id, boost: 1.15 });
+        }
+      }
+      for (const linkedId of Object.keys(n.links || {}).slice(0, 3)) {
+        const ln = noteById.get(linkedId);
+        if (!ln) continue;
+        for (const r of ln.refs || []) {
+          if (r?.node_id && obiById.has(r.node_id) && !seenMem.has(r.node_id)) {
+            seenMem.add(r.node_id);
+            memHits.push({ node_id: r.node_id, boost: 0.75 });
+          }
+        }
+      }
+    }
+
+    const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0 || signals.recentEntities.length > 0;
+    const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && (vectorMeta?.confidence || 0) >= 0.45 ? 0.65 : 1.0);
+    const effVectorWeight = vectorHits.length
+      ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3)))
+      : 0;
+
+    const { hasRerankCfg } = getRerankConfig(effectiveCfg);
+    const distinctSeriesCount = new Set(obiPool.map((x) => x.series).filter(Boolean)).size;
+    const fused = retrieval.rrfFuseLists(
+      [
+        { source: 'vector', items: vectorHits, weight: effVectorWeight },
+        { source: 'bm25', items: bm25Hits, weight: bm25Weight },
+        { source: 'grep', items: grepHits, weight: 1.2 },
+        { source: 'memory', items: memHits, weight: 1.1 },
+      ],
+      {
+        rrfK: 50,
+        limit: hasRerankCfg ? 36 : 22,
+        pureTop: hasRerankCfg ? 18 : 12,
+        maxPerArc: hasRerankCfg ? 3 : 2,
+        arcOfId: (id) => obiById.get(id)?.arc_id,
+        maxPerSeries: distinctSeriesCount >= 4 ? (hasRerankCfg ? 8 : 5) : 0,
+        seriesOfId: (id) => obiById.get(id)?.series,
+        crossFire: true,
+      }
+    );
+
+    const rerankEntities = [
+      ...signals.canonicalEntities,
+      ...(signals.needsCoref ? signals.recentEntities.map((e) => e.canon) : []),
+    ];
+    const rerankQuery = [
+      signals.vectorProbes[0]?.text || primaryQuery,
+      rerankEntities.length ? `相关人物:${[...new Set(rerankEntities)].slice(0, 6).join('、')}` : '',
+    ].filter(Boolean).join('\n');
+
+    const { ranked: rankedFused, rerankStatus } = await runOptionalRerank(
+      rerankQuery,
+      fused,
+      obiById,
+      effectiveCfg,
+      retrieval,
+      { minFused: 4, cap: 22 }
+    );
+
+    // Continuity Expansion: attach up to 2 immediate ±1 neighbor scenes of Top-2 core hits
+    const candidates = rankedFused
+      .map((f) => ({ ...obiById.get(f.node_id), _rrf: f, _grep: grepHitMap.get(f.node_id) || null }))
+      .filter((x) => x && x.node_id);
+    const candIds = new Set(candidates.map((c) => c.node_id));
+    let neighborsAdded = 0;
+    for (const anchor of candidates.slice(0, 2)) {
+      if (neighborsAdded >= 2 || candidates.length >= 24) break;
+      const arcList = visibleArcScenes.get(anchor.arc_id);
+      if (!arcList || arcList.length < 2) continue;
+      const idx = anchor.idxInArc;
+      for (const nIdx of [idx + 1, idx - 1]) {
+        if (nIdx < 0 || nIdx >= arcList.length) continue;
+        const nid = arcList[nIdx];
+        if (candIds.has(nid) || !obiById.has(nid)) continue;
+        const nRec = obiById.get(nid);
+        candIds.add(nid);
+        candidates.push({
+          ...nRec,
+          _rrf: { node_id: nid, rrfScore: 0, sources: ['neighbor'], denseScore: null, bm25Score: null },
+          _grep: grepHitMap.get(nid) || null,
+        });
+        neighborsAdded += 1;
+        if (neighborsAdded >= 2 || candidates.length >= 24) break;
+      }
+    }
+
+    const prefilterPreview =
+      `候选书腰 ${candidates.length} 条（向量 ${vectorStatus} / BM25F ${bm25Hits.length} / 正文grep ${grepHits.length} / Rerank ${rerankStatus} / 手账 ${memHits.length}${neighborsAdded ? ` / 邻幕 +${neighborsAdded}` : ''}）:\n` +
+      candidates.slice(0, 8).map((c) => `- [${c.node_id}] ${c.arc_title} · ${c.title}`).join('\n');
+    trace.push({
+      turn: 0,
+      tool: 'low_cost_prefilter',
+      args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded, grepQueries: ranGrepQueries },
+      result_preview: prefilterPreview,
+    });
+    steps.push({
+      turn: 0,
+      kind: 'tools',
+      llm_ms: 0,
+      tool_ms: Date.now() - t0,
+      reasoning: '',
+      calls: [{
+        name: 'low_cost_prefilter',
+        args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded },
+        summary: `交火预筛：向量(${vectorStatus}) + BM25F(${bm25Hits.length}) + 正文(${grepHits.length})${rerankStatus !== 'off' ? ` + Rerank(${rerankStatus})` : ''} → ${candidates.length}条书腰`,
+        result_preview: prefilterPreview,
+        meta: {},
+      }],
+    });
+
+    if (!candidates.length) {
+      return {
+        ok: true,
+        corpus_id: corpusId,
+        corpus_name: corpusConfig.name,
+        retrieval_mode: 'low-cost',
+        max_order: maxOrder,
+        used_fallback: false,
+        skip: true,
+        reason: '无匹配候选目录',
+        took_ms: Date.now() - t0,
+        turns: 0,
+        trace,
+        steps,
+        prompts: { system: '', user: '' },
+        raw_answer: '',
+        traversal: {
+          listed_arcs: [],
+          expanded_arcs: [],
+          read_scenes: [],
+          raw_selected_nodes: [],
+          selected_nodes: [],
+          selected_arcs: [],
+          fallback_hits: [],
+        },
+        usage: { prompt: 0, completion: 0 },
+        timeline_note: '',
+        guide: '',
+        outlines: [],
+        scenes: [],
+        chunks: [],
+        profiles: [],
+        relations: [],
+        librarian_memory: {
+          matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })),
+          saved: null,
+        },
+      };
+    }
+
+    const sourceLabelMap = { vector: '向量', bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排' };
+    const candBlock = candidates
+      .map((c, idx) => {
+        const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
+        if (c._grep?.cameo) tags.push('客串');
+        const tagStr = tags.length ? `[${tags.join('+')}]` : '';
+        const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
+        const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
+        return head + snip;
+      })
+      .join('\n');
+    const recentBlock = recentChat
+      .slice(-5)
+      .map((m) => {
+        const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 240);
+        return txt ? `${m.role === 'user' ? '用户' : (m.name || '角色')}: ${txt}` : '';
+      })
+      .filter(Boolean)
+      .join('\n');
+    const glossaryList = Array.isArray(corpusConfig.glossary) ? corpusConfig.glossary : [];
+    const queryLow = queryContext.toLowerCase();
+    const filteredGlossary = glossaryList.length <= 8
+      ? glossaryList
+      : glossaryList.filter((entry) => {
+          const head = String(entry || '').replace(/^[\s\-•*·]+/, '').split(/[:：]/)[0].trim().toLowerCase();
+          return head && (queryLow.includes(head) || signals.canonicalEntities.some((e) => head.includes(e.toLowerCase())));
+        }).slice(0, 8);
+    const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
+    const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).slice(0, 260)}\n` : '';
+    const librarianHints = formatLibrarianHints(matchedNotes);
+    const normRecall = normalizeSessionRecall(sessionRecall);
+    const repLimit = Math.min(maxScenes, 3);
+    const sysPrompt =
+      `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「多探针向量交火 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
+      `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
+      `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
+      `规则：\n` +
+      `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
+      `2) 优先采信多路交叉命中（如[向量+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
+      `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
+      (pov ? `4) 当前检索视角角色：${pov}。\n` : '');
+    const userPrompt =
+      (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
+      (librarianHints ? `${librarianHints}\n\n` : '') +
+      (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
+      `【本轮用户输入】\n${query || onDemand}\n\n` +
+      `【候选目录书腰（仅可从中挑选 node_id）】\n${candBlock}`;
+
+    const tReq = Date.now();
+    const res = await callChat({
+      base: effectiveCfg.chatBase,
+      key: effectiveCfg.chatKey,
+      model: effectiveCfg.chatModel,
+      messages: [
+        { role: 'system', content: sysPrompt },
+        { role: 'user', content: userPrompt },
+      ],
+      tools: undefined,
+      maxTokens: effectiveCfg.maxTokens,
+      temperature: effectiveCfg.temperature,
+      reasoningEffort: effectiveCfg.reasoningEffort ?? effectiveCfg.reasoning_effort,
+      stream: effectiveCfg.llmStream !== false,
+    });
+    const reqMs = Date.now() - tReq;
+
+    const msg = res?.choices?.[0]?.message || res?.message || {};
+    const rawAnswer = String(msg.content || '').trim();
+    const reasoning = String(msg.reasoning_content || msg.reasoning || '').trim();
+    const promptTokens = Number(res?.usage?.prompt_tokens) || 0;
+    const completionTokens = Number(res?.usage?.completion_tokens) || 0;
+    steps.push({
+      turn: 1,
+      kind: 'final',
+      llm_ms: reqMs,
+      tool_ms: 0,
+      usage: { prompt: promptTokens, completion: completionTokens },
+      reasoning,
+      calls: [],
+    });
+
+    const parsed = extractJsonObject(rawAnswer) || {};
+    const allowedIds = new Set(candidates.map((c) => c.node_id));
+    const pickedIds = Array.isArray(parsed.scene_node_ids)
+      ? [...new Set(parsed.scene_node_ids.map((x) => normalizeNodeId(x)).filter((id) => allowedIds.has(id)))].slice(0, maxScenes)
+      : [];
+    const pickedSet = new Set(pickedIds);
+    const outlineIds = Array.isArray(parsed.outline_node_ids)
+      ? [...new Set(parsed.outline_node_ids.map((x) => normalizeNodeId(x)).filter((id) => allowedIds.has(id) && !pickedSet.has(id)))].slice(0, 8)
+      : [];
+    const shouldSkip = Boolean(parsed.skip) || (pickedIds.length === 0 && outlineIds.length === 0);
+
+    const finalScenes = [];
+    const finalOutlines = [];
+    if (!shouldSkip) {
+      for (const nid of pickedIds) {
+        const sc = getSceneText(nid, { maxOrder });
+        if (sc && !sc.blocked) finalScenes.push(sc);
+      }
+      finalScenes.sort((a, b) => {
+        const oa = obiById.get(a.node_id)?.order ?? Infinity;
+        const ob = obiById.get(b.node_id)?.order ?? Infinity;
+        if (oa !== ob) return oa - ob;
+        return (obiById.get(a.node_id)?.idxInArc ?? 0) - (obiById.get(b.node_id)?.idxInArc ?? 0);
+      });
+      const byArc = new Map();
+      for (const nid of outlineIds) {
+        const rec = obiById.get(nid);
+        if (!rec) continue;
+        const key = String(rec.arc_id || nid);
+        if (!byArc.has(key)) {
+          const arcObj = arcMap.get(rec.arc_id) || {};
+          byArc.set(key, {
+            arc_id: rec.arc_id || key,
+            title: rec.arc_title || arcObj.title || rec.title,
+            category: rec.series || arcObj.series || arcObj.category || '',
+            order: arcObj.order ?? null,
+            description: String(arcObj.description || arcObj.summary || '').slice(0, 140),
+            lines: [],
+          });
+        }
+        byArc.get(key).lines.push(`- [${rec.node_id}] ${rec.title}${rec.summary ? '：' + rec.summary : ''}`);
+      }
+      for (const o of byArc.values()) {
+        finalOutlines.push({
+          arc_id: o.arc_id,
+          title: o.title,
+          series: o.category,
+          category: o.category,
+          order: o.order,
+          scene_count: o.lines.length,
+          description: o.description,
+          outline_text: o.lines.join('\n'),
+        });
+      }
+    }
+
+    const guide = shouldSkip ? '' : String(parsed.guide || '').trim();
+    const reason = shouldSkip ? String(parsed.reason || '本轮无需翻查原著').trim() : '';
+
+    let savedMemory = null;
+    if (finalScenes.length > 0 && payload.disableMemoryWrite !== true) {
+      try {
+        const candidate = deriveNoteFromSearch({
+          parsedMemoryNote: parsed?.memory_note,
+          guide,
+          scenes: finalScenes,
+          outlines: finalOutlines,
+          forcedFinal: false,
+        });
+        if (candidate && fs.existsSync(corpusDir)) {
+          const readSet = new Set(finalScenes.map((s) => s.node_id));
+          const usedMatchedIds = matchedNotes
+            .filter((n) => (n.refs || []).some((r) => readSet.has(r.node_id)))
+            .map((n) => n.id);
+          const diskNotes = loadLibrarianMemory(corpusDir);
+          const memRes = recordLibrarianNote(diskNotes, candidate, { matchedIds: usedMatchedIds });
+          librarianNotes = saveLibrarianMemory(corpusDir, memRes.notes);
+          savedMemory = memRes.saved;
+        }
+      } catch (_) {}
+    }
+
+    const isSkipped = !finalScenes.length && !finalOutlines.length && !guide;
+    return {
+      ok: true,
+      corpus_id: corpusId,
+      corpus_name: corpusConfig.name,
+      retrieval_mode: 'low-cost',
+      max_order: maxOrder,
+      used_fallback: false,
+      skip: isSkipped,
+      reason: isSkipped ? (reason || '无命中片段') : '',
+      took_ms: Date.now() - t0,
+      turns: 1,
+      trace,
+      steps,
+      prompts: { system: sysPrompt, user: userPrompt },
+      raw_answer: rawAnswer,
+      traversal: {
+        listed_arcs: [...new Set(candidates.map((c) => c.arc_id).filter(Boolean))],
+        expanded_arcs: [...new Set([...finalScenes, ...finalOutlines].map((s) => s.arc_id).filter(Boolean))],
+        read_scenes: finalScenes.map((s) => s.node_id),
+        raw_selected_nodes: [...pickedIds, ...outlineIds],
+        selected_nodes: [...new Set([...finalScenes.map((s) => s.node_id), ...outlineIds])],
+        selected_arcs: finalOutlines.map((o) => o.arc_id),
+        fallback_hits: [],
+        greps: grepQueryTerms ? [grepQueryTerms] : [],
+      },
+      usage: { prompt: promptTokens, completion: completionTokens },
+      timeline_note: '',
+      guide,
+      outlines: finalOutlines,
+      scenes: finalScenes,
+      chunks: [],
+      profiles: [],
+      relations: [],
+      librarian_memory: {
+        matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })),
+        saved: savedMemory,
+      },
+    };
+  }
+
   async function search(payload, effectiveCfg) {
     const t0 = Date.now();
     const query = String(payload.query || '').trim();
@@ -1108,7 +1857,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       throw new Error('chatBase or chatKey not configured');
     }
 
+    const { retrieval } = await loadSharedEngine();
     const visibleArcs = getVisibleArcs(maxOrder);
+    const retrievalMode = String(payload.retrievalMode || effectiveCfg?.retrievalMode || 'agent').trim().toLowerCase();
+    if (retrievalMode === 'low-cost') {
+      return searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval });
+    }
     const hasFallback = typeof fallbackSearchFn === 'function';
     const hasSeriesTool = seriesList.length >= 2;
     const tools = buildTools({
@@ -1171,6 +1925,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
 
     const state = {
       maxOrder,
+      retrieval,
       matchedNotes,
       disableMemoryWrite: Boolean(payload.disableMemoryWrite),
       readScenes: new Map(),
@@ -1198,7 +1953,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         key: effectiveCfg.chatKey,
         model: effectiveCfg.chatModel,
         messages,
-        tools: turn < maxTurns ? tools : undefined,
+        tools,
+        toolChoice: turn < maxTurns ? 'auto' : 'none',
         maxTokens: effectiveCfg.maxTokens,
         temperature: effectiveCfg.temperature,
         reasoningEffort: effectiveCfg.reasoningEffort ?? effectiveCfg.reasoning_effort,
@@ -1293,7 +2049,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       key: effectiveCfg.chatKey,
       model: effectiveCfg.chatModel,
       messages,
-      tools: undefined,
+      tools,
+      toolChoice: 'none',
       maxTokens: effectiveCfg.maxTokens,
       temperature: effectiveCfg.temperature,
       reasoningEffort: effectiveCfg.reasoningEffort ?? effectiveCfg.reasoning_effort,
@@ -1397,36 +2154,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         },
       };
     },
-    getSceneText(nodeId, { maxOrder: rawMaxOrder } = {}) {
-      const id = String(nodeId || '').trim();
-      const item = Object.prototype.hasOwnProperty.call(textsData, id) ? textsData[id] : null;
-      if (!item) return null;
-      const hasMeta = sceneMetaMap.has(id);
-      const sm = hasMeta ? sceneMetaMap.get(id) : {};
-      const arc = arcMap.get(item.arc_id) || {};
-      const scOrder = sm.effective_order ?? null;
-      const maxOrder = resolveMaxOrder(rawMaxOrder);
-      if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
-        return { blocked: true, order: scOrder, max_order: maxOrder };
-      }
-      const clean = stripMarkup(item.text);
-      return {
-        node_id: id,
-        arc_id: item.arc_id,
-        arc_title: item.arc_title || arc.title || '',
-        series: sm.arc_series || arc.series || '',
-        category: sm.arc_category || arc.category || '',
-        group: item.group,
-        group_title: item.group_title || sm.group_title || '',
-        title: sm.title || item.group_title || '',
-        order: scOrder,
-        tone_tags: sm.effective_tones || [],
-        summary: sm.summary || '',
-        chars: clean.length,
-        characters: sm.arc_characters || arc.characters || [],
-        text: clean,
-      };
-    },
+    getSceneText,
     getAliases() {
       return corpusConfig.aliases || [];
     },

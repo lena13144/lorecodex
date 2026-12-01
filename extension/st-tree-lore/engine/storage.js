@@ -18,9 +18,13 @@ const ST_SAFE_FILENAME_RE = /^lorecodex__[a-z0-9_.-]+\.json$/i;
 const ST_USER_FILE_PATH_RE = /^\/?user\/files\/(lorecodex__[a-z0-9_.-]+\.json)$/i;
 const ST_HOT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
 const ST_HOT_CACHE_TRIM_THROTTLE_MS = 5000;
+const ST_TOMBSTONE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const ST_ROLLING_BACKUP_KEEP = 3;
+const ST_MANIFEST_MAX_RETRIES = 3;
+const ST_MANIFEST_VERIFY_DELAY_MS = 120;
 
 let browserStorageMode = 'idb'; // 'idb' | 'st-files'
-let stStorageConfig = { baseUrl: '', getHeaders: null };
+let stStorageConfig = { baseUrl: '', getHeaders: null, verifyDelayMs: ST_MANIFEST_VERIFY_DELAY_MS };
 let cachedCsrfToken = null;
 let cachedCsrfPreferred = false;
 let stManifestLock = Promise.resolve();
@@ -28,6 +32,106 @@ let stPreferredDeleteFormat = null;
 let stLastCacheTrimAt = 0;
 const stSavedTextsRefMap = new Map();
 const stHotCacheMem = new Map();
+
+function computeJsonHash(value) {
+    try {
+        return fnv1aHex(JSON.stringify(value ?? null));
+    } catch (_) {
+        return '';
+    }
+}
+
+function extractMemTombstones(raw, nowMs = Date.now()) {
+    const map = new Map();
+    const list = Array.isArray(raw?.tombstones)
+        ? raw.tombstones
+        : Array.isArray(raw)
+            ? raw.filter((item) => item && typeof item === 'object' && item.deleted)
+            : [];
+    for (const item of list) {
+        const id = String(item?.id || '').trim();
+        if (!id || !item?.deleted) continue;
+        const deletedAt = String(item.deleted_at || item.deletedAt || item.updated_at || '').trim();
+        if (!deletedAt) continue;
+        const age = nowMs - Date.parse(deletedAt);
+        if (Number.isFinite(age) && age > ST_TOMBSTONE_TTL_MS) continue;
+        const prev = map.get(id);
+        if (!prev || deletedAt > prev.deleted_at) {
+            map.set(id, { id, deleted: true, deleted_at: deletedAt });
+        }
+    }
+    return map;
+}
+
+function mergeLibrarianMemoryPayload(remoteRaw, localNotes, { extraTombstones = [], reviveIds = [] } = {}) {
+    const nowMs = Date.now();
+    const tombMap = extractMemTombstones(remoteRaw, nowMs);
+    for (const item of Array.isArray(extraTombstones) ? extraTombstones : []) {
+        const id = String(item?.id || '').trim();
+        const deletedAt = String(item?.deleted_at || '').trim();
+        if (!id || !deletedAt) continue;
+        const prev = tombMap.get(id);
+        if (!prev || deletedAt >= prev.deleted_at) {
+            tombMap.set(id, { id, deleted: true, deleted_at: deletedAt });
+        }
+    }
+    for (const rid of Array.isArray(reviveIds) ? reviveIds : []) {
+        if (rid) tombMap.delete(String(rid).trim());
+    }
+
+    const byId = new Map();
+    for (const n of normalizeLibrarianMemoryInBrowser(remoteRaw)) {
+        byId.set(n.id, n);
+    }
+    for (const n of normalizeLibrarianMemoryInBrowser(localNotes)) {
+        const prev = byId.get(n.id);
+        if (!prev || String(n.updated_at || '') >= String(prev.updated_at || '')) {
+            byId.set(n.id, n);
+        }
+    }
+
+    // Tombstones win over union merges so deleted notes never resurrect from stale devices.
+    const liveNotes = [];
+    for (const n of byId.values()) {
+        const tomb = tombMap.get(n.id);
+        if (tomb) {
+            if (String(n.updated_at || '') > tomb.deleted_at) {
+                tombMap.delete(n.id);
+                liveNotes.push(n);
+            }
+            continue;
+        }
+        liveNotes.push(n);
+    }
+
+    return {
+        notes: normalizeLibrarianMemoryInBrowser(liveNotes),
+        tombstones: Array.from(tombMap.values()),
+    };
+}
+
+function mergeTocVectorsUnion(remoteIdx, localIdx) {
+    if (
+        !remoteIdx ||
+        typeof remoteIdx !== 'object' ||
+        !Array.isArray(remoteIdx.items) ||
+        remoteIdx.model !== localIdx.model ||
+        (Number(remoteIdx.dims) || 0) !== (Number(localIdx.dims) || 0)
+    ) {
+        return localIdx;
+    }
+    const byNode = new Map();
+    for (const it of remoteIdx.items) {
+        if (it?.node_id && it?.q8) byNode.set(it.node_id, it);
+    }
+    for (const it of Array.isArray(localIdx.items) ? localIdx.items : []) {
+        if (it?.node_id && it?.q8) byNode.set(it.node_id, it);
+    }
+    return {
+        ...localIdx,
+        items: Array.from(byNode.values()),
+    };
+}
 
 function computeTextsFingerprint(textsData) {
     if (!textsData || typeof textsData !== 'object') return '0:0:0';
@@ -73,6 +177,9 @@ export function setBrowserStorageMode(mode, opts = {}) {
         }
         if (typeof opts.getHeaders === 'function' || opts.getHeaders === null) {
             stStorageConfig.getHeaders = opts.getHeaders;
+        }
+        if (typeof opts.verifyDelayMs === 'number' && Number.isFinite(opts.verifyDelayMs) && opts.verifyDelayMs >= 0) {
+            stStorageConfig.verifyDelayMs = Math.min(2000, Math.floor(opts.verifyDelayMs));
         }
     }
     return browserStorageMode;
@@ -474,6 +581,48 @@ async function stWriteManifest(manifest) {
     return payload;
 }
 
+// Re-reads latest manifest, applies only `cid`'s mutation, writes back, and verifies via read-back
+// so cross-device concurrent writes converge instead of silently dropping entries.
+async function stCommitManifestEntry(cid, mutator) {
+    const writeNonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+    const verifyDelayMs = Number.isFinite(stStorageConfig.verifyDelayMs)
+        ? stStorageConfig.verifyDelayMs
+        : ST_MANIFEST_VERIFY_DELAY_MS;
+    for (let attempt = 0; attempt < ST_MANIFEST_MAX_RETRIES; attempt++) {
+        const manifest = await stReadManifest();
+        const nowMs = Date.now();
+        for (const [k, v] of Object.entries(manifest.corpora)) {
+            if (k !== cid && v?.deleted && v.deletedAt) {
+                const age = nowMs - Date.parse(v.deletedAt);
+                if (Number.isFinite(age) && age > ST_TOMBSTONE_TTL_MS) {
+                    delete manifest.corpora[k];
+                }
+            }
+        }
+        const prev = manifest.corpora[cid] || null;
+        const next = mutator(prev, manifest);
+        if (next === null) return { manifest, entry: prev, written: false };
+        const nextEntry = { ...next, writeNonce };
+        manifest.corpora[cid] = nextEntry;
+        await stWriteManifest(manifest);
+
+        if (verifyDelayMs > 0) {
+            await new Promise((r) => setTimeout(r, verifyDelayMs));
+        }
+        const verifiedManifest = await stReadManifest().catch(() => null);
+        const verified = verifiedManifest?.corpora?.[cid];
+        if (!verifiedManifest || verified?.writeNonce === writeNonce) {
+            return { manifest: verifiedManifest || manifest, entry: nextEntry, written: true };
+        }
+        // Another device overwrote manifest concurrently; jitter before retrying merge on latest state.
+        const backoff = verifyDelayMs > 0 ? 60 + Math.floor(Math.random() * 120) : 0;
+        if (backoff > 0) await new Promise((r) => setTimeout(r, backoff));
+    }
+    const err = new Error(`酒馆后端索引并发写入冲突，重试 ${ST_MANIFEST_MAX_RETRIES} 次仍被其他设备覆盖，请稍后重试`);
+    err.code = 'ST_MANIFEST_CONFLICT';
+    throw err;
+}
+
 export async function probeStFilesStorage() {
     try {
         const res = await fetch(stCacheBustUrl(`/user/files/${ST_MANIFEST_NAME}`), {
@@ -495,7 +644,7 @@ async function stFilesListCorpora() {
     if (!entries.length) return [];
     const rows = await Promise.all(
         entries.map(async ([cid, info]) => {
-            if (!isValidStCorpusId(cid) || !info || typeof info !== 'object') return null;
+            if (!isValidStCorpusId(cid) || !info || typeof info !== 'object' || info.deleted) return null;
             try {
                 const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
                 const remoteUpdatedAt = String(info.updatedAt || '');
@@ -524,7 +673,7 @@ async function stFilesGetCorpus(id) {
     if (!isValidStCorpusId(cid)) return null;
     const manifest = await stReadManifest();
     const info = manifest.corpora[cid];
-    if (!info || typeof info !== 'object') return null;
+    if (!info || typeof info !== 'object' || info.deleted) return null;
     const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
     const textsPath = sanitizeStFilePath(info.textsPath, `${ST_FILES_PREFIX}texts__${cid}.json`);
     const remoteUpdatedAt = String(info.updatedAt || '');
@@ -559,8 +708,14 @@ async function stFilesGetCorpus(id) {
     if (hasTextsObj) {
         stSavedTextsRefMap.set(cid, { ref: textsData, fp: computeTextsFingerprint(textsData), path: textsPath });
     }
+    const baseRev = Math.max(Number(meta.rev) || 0, Number(info.rev) || 0);
+    const graphData = Array.isArray(meta.graphData) ? meta.graphData : [];
     return {
         ...meta,
+        rev: baseRev,
+        _baseRev: baseRev,
+        _baseConfigHash: computeJsonHash(meta.config),
+        _baseIndexHash: computeJsonHash({ indexData: meta.indexData, graphData }),
         textsData,
     };
 }
@@ -568,51 +723,165 @@ async function stFilesGetCorpus(id) {
 async function stFilesSaveCorpus(pack) {
     const cid = assertValidStCorpusId(pack?.id);
     const updatedAt = new Date().toISOString();
-    const metaRecord = {
-        id: cid,
-        config: normalizeCorpusConfig(pack.config, cid),
-        indexData: pack.indexData,
-        graphData: Array.isArray(pack.graphData) ? pack.graphData : [],
-        updatedAt,
-    };
+    let nextConfig = normalizeCorpusConfig(pack.config, cid);
+    let nextIndexData = pack.indexData;
+    let nextGraphData = Array.isArray(pack.graphData) ? pack.graphData : [];
     const textsData = pack.textsData || {};
     const textsFp = computeTextsFingerprint(textsData);
     const metaFileName = `${ST_FILES_PREFIX}meta__${cid}.json`;
     const textsFileName = `${ST_FILES_PREFIX}texts__${cid}.json`;
 
     return withStManifestLock(async () => {
-        const manifest = await stReadManifest();
-        const prev = manifest.corpora[cid] || {};
+        // Phase 1: pre-check remote revision & texts reuse before uploading large payloads.
+        const preManifest = await stReadManifest();
+        const preInfo = preManifest.corpora[cid] && !preManifest.corpora[cid].deleted
+            ? preManifest.corpora[cid]
+            : {};
+        const remoteRev = Number(preInfo.rev) || 0;
+        const hasBaseRev = typeof pack?._baseRev === 'number' && Number.isFinite(pack._baseRev);
+        let remoteMetaCache = null;
+
+        if (hasBaseRev && remoteRev > pack._baseRev && !pack._forceOverwrite) {
+            const remoteMetaPath = sanitizeStFilePath(preInfo.metaPath, metaFileName);
+            const remoteMeta = await stReadJsonFile(remoteMetaPath).catch(() => null);
+            remoteMetaCache = remoteMeta;
+            if (remoteMeta && typeof remoteMeta === 'object') {
+                const remoteGraph = Array.isArray(remoteMeta.graphData) ? remoteMeta.graphData : [];
+                const baseCfgHash = String(pack._baseConfigHash || '');
+                const baseIdxHash = String(pack._baseIndexHash || '');
+                const localCfgChanged = baseCfgHash ? computeJsonHash(nextConfig) !== baseCfgHash : true;
+                const localIdxChanged = baseIdxHash
+                    ? computeJsonHash({ indexData: nextIndexData, graphData: nextGraphData }) !== baseIdxHash
+                    : true;
+                const remoteIdxChanged = baseIdxHash
+                    ? computeJsonHash({ indexData: remoteMeta.indexData, graphData: remoteGraph }) !== baseIdxHash
+                    : true;
+
+                if (!localIdxChanged && remoteMeta.indexData) {
+                    // Local only modified config; preserve remote paid directory/graph.
+                    nextIndexData = remoteMeta.indexData;
+                    nextGraphData = remoteGraph;
+                    if (nextConfig.name && nextIndexData && typeof nextIndexData === 'object') {
+                        nextIndexData = { ...nextIndexData, corpus_name: nextConfig.name };
+                    }
+                } else if (!localCfgChanged && !remoteIdxChanged && remoteMeta.config) {
+                    // Local only modified directory/graph; preserve remote config edits.
+                    nextConfig = normalizeCorpusConfig(remoteMeta.config, cid);
+                } else {
+                    // Both sides modified directory/indexData: back up local copy and abort overwrite.
+                    const backupName = `${ST_FILES_PREFIX}conflict__${cid}__${Date.now().toString(36)}.json`;
+                    const backupRecord = {
+                        id: cid,
+                        baseRev: pack._baseRev,
+                        remoteRev,
+                        savedAt: updatedAt,
+                        config: nextConfig,
+                        indexData: nextIndexData,
+                        graphData: nextGraphData,
+                    };
+                    const backupPath = await stUploadJsonFile(backupName, backupRecord).catch(() => '');
+                    const err = new Error(
+                        `书库「${cid}」已被其他设备更新（远端版本 r${remoteRev} > 本地基线 r${pack._baseRev}），已中止覆盖以保护目录` +
+                        (backupPath ? `，本地修改已备份至 ${backupPath}` : '') +
+                        '，请刷新后重试'
+                    );
+                    err.code = 'ST_FILES_CONFLICT';
+                    err.corpusId = cid;
+                    err.baseRev = pack._baseRev;
+                    err.remoteRev = remoteRev;
+                    err.conflictBackupPath = backupPath;
+                    throw err;
+                }
+            }
+        }
+
+        const nextRev = remoteRev + 1;
+        const metaRecord = {
+            id: cid,
+            rev: nextRev,
+            config: nextConfig,
+            indexData: nextIndexData,
+            graphData: nextGraphData,
+            updatedAt,
+        };
+
         const cached = stSavedTextsRefMap.get(cid);
         const reuseTexts = Boolean(
             cached &&
             cached.ref === textsData &&
             cached.fp === textsFp &&
-            prev.textsPath &&
-            cached.path === prev.textsPath
+            preInfo.textsPath &&
+            cached.path === preInfo.textsPath
         );
 
         let uploadedTextsPath = null;
         let uploadedMetaPath = null;
+        let rollingBackupPath = null;
         try {
-            // Upload larger texts file first so HTTP 413 fails before overwriting metadata.
+            // Rolling pre-overwrite backup (keep last 3): snapshot remote meta before overwriting changed directory.
+            const nextIdxHash = computeJsonHash({ indexData: nextIndexData, graphData: nextGraphData });
+            const indexMayChange = !pack?._baseIndexHash || nextIdxHash !== String(pack._baseIndexHash);
+            if (preInfo.metaPath && indexMayChange) {
+                const prevMeta = remoteMetaCache || await stReadJsonFile(sanitizeStFilePath(preInfo.metaPath, metaFileName)).catch(() => null);
+                if (prevMeta && typeof prevMeta === 'object') {
+                    const prevIdxHash = computeJsonHash({
+                        indexData: prevMeta.indexData,
+                        graphData: Array.isArray(prevMeta.graphData) ? prevMeta.graphData : [],
+                    });
+                    if (prevIdxHash !== nextIdxHash) {
+                        const bakName = `${ST_FILES_PREFIX}bak__${cid}__${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.json`;
+                        rollingBackupPath = await stUploadJsonFile(bakName, prevMeta).catch(() => null);
+                    }
+                }
+            }
+
+            // Phase 2: upload payloads BEFORE committing manifest so manifest critical section stays tiny.
             const nextTextsPath = reuseTexts
-                ? prev.textsPath
+                ? preInfo.textsPath
                 : await stUploadJsonFile(textsFileName, { id: cid, textsData });
             if (!reuseTexts) uploadedTextsPath = nextTextsPath;
             const nextMetaPath = await stUploadJsonFile(metaFileName, metaRecord);
             uploadedMetaPath = nextMetaPath;
-            const nextTextsUpdatedAt = reuseTexts ? String(prev.textsUpdatedAt || prev.updatedAt || updatedAt) : updatedAt;
+            const nextTextsUpdatedAt = reuseTexts ? String(preInfo.textsUpdatedAt || preInfo.updatedAt || updatedAt) : updatedAt;
 
-            manifest.corpora[cid] = {
-                ...prev,
-                metaPath: nextMetaPath,
-                textsPath: nextTextsPath,
-                memoryPath: prev.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`,
-                updatedAt,
-                textsUpdatedAt: nextTextsUpdatedAt,
-            };
-            await stWriteManifest(manifest);
+            // Phase 3: re-read latest manifest, merge only this corpus entry, write & verify via read-back.
+            let prevCommitted = preInfo;
+            let evictedBackups = [];
+            await stCommitManifestEntry(cid, (latestPrev) => {
+                prevCommitted = latestPrev && !latestPrev.deleted ? latestPrev : preInfo;
+                const latestRev = Number(latestPrev?.rev) || 0;
+                const finalRev = Math.max(nextRev, latestRev + 1);
+                metaRecord.rev = finalRev;
+                const existingBaks = Array.isArray(prevCommitted.backupPaths) ? prevCommitted.backupPaths : [];
+                const mergedBaks = rollingBackupPath
+                    ? [...existingBaks.filter((p) => p && p !== rollingBackupPath), rollingBackupPath]
+                    : existingBaks;
+                evictedBackups = mergedBaks.length > ST_ROLLING_BACKUP_KEEP
+                    ? mergedBaks.slice(0, mergedBaks.length - ST_ROLLING_BACKUP_KEEP)
+                    : [];
+                const keptBaks = mergedBaks.slice(-ST_ROLLING_BACKUP_KEEP);
+                return {
+                    ...prevCommitted,
+                    deleted: false,
+                    rev: finalRev,
+                    metaPath: nextMetaPath,
+                    textsPath: nextTextsPath,
+                    memoryPath: prevCommitted.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`,
+                    backupPaths: keptBaks,
+                    updatedAt,
+                    textsUpdatedAt: nextTextsUpdatedAt,
+                };
+            });
+
+            // Sync new baseline back onto caller's pack so subsequent checkpoints stay conflict-free.
+            pack.rev = metaRecord.rev;
+            pack._baseRev = metaRecord.rev;
+            pack.config = nextConfig;
+            pack.indexData = nextIndexData;
+            pack.graphData = nextGraphData;
+            pack._baseConfigHash = computeJsonHash(nextConfig);
+            pack._baseIndexHash = nextIdxHash;
+
             stSavedTextsRefMap.set(cid, { ref: textsData, fp: textsFp, path: nextTextsPath });
             await stHotCachePut(cid, {
                 meta: metaRecord,
@@ -623,12 +892,15 @@ async function stFilesSaveCorpus(pack) {
                 textsUpdatedAt: nextTextsUpdatedAt,
             });
 
-            if (prev.metaPath && prev.metaPath !== nextMetaPath) await stDeleteJsonFile(prev.metaPath).catch(() => {});
-            if (prev.textsPath && prev.textsPath !== nextTextsPath) await stDeleteJsonFile(prev.textsPath).catch(() => {});
+            if (prevCommitted.metaPath && prevCommitted.metaPath !== nextMetaPath) await stDeleteJsonFile(prevCommitted.metaPath).catch(() => {});
+            if (prevCommitted.textsPath && prevCommitted.textsPath !== nextTextsPath) await stDeleteJsonFile(prevCommitted.textsPath).catch(() => {});
+            for (const oldBak of evictedBackups) {
+                await stDeleteJsonFile(oldBak).catch(() => {});
+            }
             return true;
         } catch (err) {
-            if (uploadedMetaPath && uploadedMetaPath !== prev.metaPath) await stDeleteJsonFile(uploadedMetaPath).catch(() => {});
-            if (uploadedTextsPath && uploadedTextsPath !== prev.textsPath) await stDeleteJsonFile(uploadedTextsPath).catch(() => {});
+            if (uploadedMetaPath && uploadedMetaPath !== preInfo.metaPath) await stDeleteJsonFile(uploadedMetaPath).catch(() => {});
+            if (uploadedTextsPath && uploadedTextsPath !== preInfo.textsPath) await stDeleteJsonFile(uploadedTextsPath).catch(() => {});
             stSavedTextsRefMap.delete(cid);
             throw err;
         }
@@ -638,15 +910,22 @@ async function stFilesSaveCorpus(pack) {
 async function stFilesDeleteCorpus(id) {
     const cid = assertValidStCorpusId(id);
     return withStManifestLock(async () => {
-        const manifest = await stReadManifest();
-        const prev = manifest.corpora[cid];
-        delete manifest.corpora[cid];
-        await stWriteManifest(manifest);
+        let prev = null;
+        await stCommitManifestEntry(cid, (latestPrev) => {
+            prev = latestPrev && !latestPrev.deleted ? latestPrev : null;
+            const nextRev = (Number(latestPrev?.rev) || 0) + 1;
+            return {
+                deleted: true,
+                rev: nextRev,
+                deletedAt: new Date().toISOString(),
+            };
+        });
         stSavedTextsRefMap.delete(cid);
         await stHotCacheDelete(cid);
         let firstErr = null;
         if (prev && typeof prev === 'object') {
-            for (const p of [prev.metaPath, prev.textsPath, prev.memoryPath, prev.vectorPath]) {
+            const bakPaths = Array.isArray(prev.backupPaths) ? prev.backupPaths : [];
+            for (const p of [prev.metaPath, prev.textsPath, prev.memoryPath, prev.vectorPath, ...bakPaths]) {
                 if (!p) continue;
                 try {
                     await stDeleteJsonFile(p);
@@ -665,6 +944,7 @@ async function stFilesGetLibrarianMemory(corpusId) {
     if (!isValidStCorpusId(cid)) return [];
     const manifest = await stReadManifest();
     const info = manifest.corpora?.[cid];
+    if (info?.deleted) return [];
     const memPath = sanitizeStFilePath(info?.memoryPath, `${ST_FILES_PREFIX}mem__${cid}.json`);
     const raw = await stReadJsonFile(memPath);
     return normalizeLibrarianMemoryInBrowser(raw);
@@ -673,20 +953,39 @@ async function stFilesGetLibrarianMemory(corpusId) {
 async function stFilesUpdateLibrarianMemory(corpusId, payload = {}) {
     const cid = assertValidStCorpusId(corpusId);
     return withStManifestLock(async () => {
-        const manifest = await stReadManifest();
-        const info = manifest.corpora?.[cid] || {};
-        const prevMemPath = info.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
+        const preManifest = await stReadManifest();
+        const preInfo = preManifest.corpora?.[cid] || {};
+        const prevMemPath = preInfo.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
         const currentRaw = await stReadJsonFile(prevMemPath);
         const current = normalizeLibrarianMemoryInBrowser(currentRaw);
         const res = applyLibrarianMemoryActionInBrowser(current, payload);
+
+        const action = String(payload?.action || '').trim().toLowerCase();
+        const nowIso = new Date().toISOString();
+        const extraTombstones = [];
+        const reviveIds = [];
+        if (action === 'delete' && payload?.id) {
+            extraTombstones.push({ id: String(payload.id).trim(), deleted: true, deleted_at: nowIso });
+        } else if (action === 'clear') {
+            const keptIds = new Set(res.notes.map((n) => n.id));
+            for (const n of current) {
+                if (!keptIds.has(n.id)) extraTombstones.push({ id: n.id, deleted: true, deleted_at: nowIso });
+            }
+        } else if (action === 'upsert' && res.note?.id) {
+            reviveIds.push(res.note.id);
+        }
+
+        const merged = mergeLibrarianMemoryPayload(currentRaw, res.notes, { extraTombstones, reviveIds });
         const memFileName = `${ST_FILES_PREFIX}mem__${cid}.json`;
-        const nextMemPath = await stUploadJsonFile(memFileName, res.notes);
-        if (manifest.corpora[cid] && manifest.corpora[cid].memoryPath !== nextMemPath) {
-            manifest.corpora[cid] = { ...manifest.corpora[cid], memoryPath: nextMemPath };
-            await stWriteManifest(manifest);
+        const nextMemPath = await stUploadJsonFile(memFileName, merged);
+        if (preInfo && !preInfo.deleted && preInfo.memoryPath !== nextMemPath) {
+            await stCommitManifestEntry(cid, (latestPrev) => {
+                if (!latestPrev || latestPrev.deleted || latestPrev.memoryPath === nextMemPath) return null;
+                return { ...latestPrev, memoryPath: nextMemPath };
+            });
             if (prevMemPath && prevMemPath !== nextMemPath) await stDeleteJsonFile(prevMemPath).catch(() => {});
         }
-        return { ok: true, corpus_id: cid, count: res.notes.length, changed: res.changed, notes: res.notes };
+        return { ok: true, corpus_id: cid, count: merged.notes.length, changed: res.changed, notes: merged.notes };
     });
 }
 
@@ -936,15 +1235,19 @@ export async function persistLibrarianMemory(corpusId, notes) {
     if (browserStorageMode === 'st-files') {
         const cid = assertValidStCorpusId(corpusId);
         await withStManifestLock(async () => {
-            const manifest = await stReadManifest();
-            const info = manifest.corpora?.[cid] || {};
-            const prevMemPath = info.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
+            const preManifest = await stReadManifest();
+            const preInfo = preManifest.corpora?.[cid] || {};
+            const prevMemPath = preInfo.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
+            const remoteRaw = await stReadJsonFile(prevMemPath).catch(() => null);
+            const mergedPayload = mergeLibrarianMemoryPayload(remoteRaw, notes);
             const memFileName = `${ST_FILES_PREFIX}mem__${cid}.json`;
-            const nextMemPath = await stUploadJsonFile(memFileName, notes);
-            if (manifest.corpora[cid] && manifest.corpora[cid].memoryPath !== nextMemPath) {
-                manifest.corpora[cid] = { ...manifest.corpora[cid], memoryPath: nextMemPath };
-                await stWriteManifest(manifest);
-                if (prevMemPath && prevMemPath !== nextMemPath) await stDeleteJsonFile(prevMemPath);
+            const nextMemPath = await stUploadJsonFile(memFileName, mergedPayload);
+            if (preInfo && !preInfo.deleted && preInfo.memoryPath !== nextMemPath) {
+                await stCommitManifestEntry(cid, (latestPrev) => {
+                    if (!latestPrev || latestPrev.deleted || latestPrev.memoryPath === nextMemPath) return null;
+                    return { ...latestPrev, memoryPath: nextMemPath };
+                });
+                if (prevMemPath && prevMemPath !== nextMemPath) await stDeleteJsonFile(prevMemPath).catch(() => {});
             }
         });
         return;
@@ -1001,6 +1304,7 @@ export async function idbGetTocVectors(corpusId) {
         try {
             const manifest = await stReadManifest();
             const info = manifest.corpora?.[cid];
+            if (info?.deleted) return null;
             const vecPath = sanitizeStFilePath(info?.vectorPath, `${ST_FILES_PREFIX}vec__${cid}.json`);
             const raw = await stReadJsonFile(vecPath);
             return raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw : null;
@@ -1019,14 +1323,18 @@ export async function idbSaveTocVectors(corpusId, vectorIndex) {
     if (browserStorageMode === 'st-files') {
         const validCid = assertValidStCorpusId(cid);
         return withStManifestLock(async () => {
-            const manifest = await stReadManifest();
-            const info = manifest.corpora[validCid];
-            const prevVecPath = info?.vectorPath || '';
+            const preManifest = await stReadManifest();
+            const preInfo = preManifest.corpora[validCid];
+            const prevVecPath = preInfo?.vectorPath || `/user/files/${ST_FILES_PREFIX}vec__${validCid}.json`;
+            const remoteVec = await stReadJsonFile(prevVecPath).catch(() => null);
+            const mergedVec = mergeTocVectorsUnion(remoteVec, vectorIndex);
             const vecFileName = `${ST_FILES_PREFIX}vec__${validCid}.json`;
-            const nextVecPath = await stUploadJsonFile(vecFileName, vectorIndex);
-            if (info && info.vectorPath !== nextVecPath) {
-                manifest.corpora[validCid] = { ...info, vectorPath: nextVecPath };
-                await stWriteManifest(manifest);
+            const nextVecPath = await stUploadJsonFile(vecFileName, mergedVec);
+            if (preInfo && !preInfo.deleted && preInfo.vectorPath !== nextVecPath) {
+                await stCommitManifestEntry(validCid, (latestPrev) => {
+                    if (!latestPrev || latestPrev.deleted || latestPrev.vectorPath === nextVecPath) return null;
+                    return { ...latestPrev, vectorPath: nextVecPath };
+                });
                 if (prevVecPath && prevVecPath !== nextVecPath) await stDeleteJsonFile(prevVecPath).catch(() => {});
             }
             return true;

@@ -183,7 +183,7 @@ export async function fetchHealth() {
   return {
     ok: true,
     engine: 'lorecodex-browser',
-    version: '3.2.1',
+    version: '3.2.2',
     mode: getStorageTag(),
     boot_ms: 1,
     defaultCorpus: active?.id || 'demo-chronicles',
@@ -265,7 +265,10 @@ export async function saveCorpusConfig(id, patch) {
       body: JSON.stringify(patch),
     });
   }
-  const { be, pack } = await getLocalAgentAndPack(id);
+  const be = await getBrowserEngine();
+  // Always re-read latest pack before patching config so stale UI cache cannot overwrite remote indexData.
+  const pack = await be.idbGetCorpus(id);
+  if (!pack) throw new Error(`找不到书库: ${id}`);
   const mergedConfig = { ...(pack.config || {}), ...(patch || {}), id: pack.id };
   const normalized = be.normalizeCorpusConfig(mergedConfig, pack.id);
   const lockedAliases = Array.isArray(mergedConfig.locked_aliases)

@@ -1795,6 +1795,8 @@ async function testMcpAndBrowserEngine() {
         seen.push({
           stream: body.stream === true,
           hasTools: Array.isArray(body.tools),
+          toolsCount: Array.isArray(body.tools) ? body.tools.length : 0,
+          toolChoice: body.tool_choice,
           sysPrompt: String(body.messages?.find((m) => m.role === 'system')?.content || ''),
           toolContent: String(body.messages?.find((m) => m.role === 'tool')?.content || ''),
         });
@@ -1850,6 +1852,24 @@ async function testMcpAndBrowserEngine() {
       assert.strictEqual(nOut.scenes[0].present, true, 'Node agent present must expand pov aliases (Zero-7 -> 苏璃)');
       assert(seen.every((x) => x.stream), 'Node agent must stream by default');
       assert.strictEqual(nOut.usage.prompt, 130, 'Node agent must read usage from the final stream chunk');
+
+      // Final-turn prompt-cache preservation: keep identical tools array and pass tool_choice='none'
+      seen.length = 0;
+      await localAgent.search({ ...q, maxTurns: 2 }, apiCfg);
+      assert.strictEqual(seen.length, 2, 'In-Browser agent maxTurns=2 should finish in 2 requests');
+      assert.strictEqual(seen[0].hasTools, true);
+      assert.strictEqual(seen[0].toolChoice, 'auto');
+      assert.strictEqual(seen[1].hasTools, true, 'In-Browser agent final turn must keep tools to preserve KV prompt cache');
+      assert.strictEqual(seen[1].toolsCount, seen[0].toolsCount, 'In-Browser agent final turn tools count must match turn 1');
+      assert.strictEqual(seen[1].toolChoice, 'none', 'In-Browser agent final turn must set tool_choice="none"');
+      seen.length = 0;
+      await nodeAgent.search({ ...q, maxTurns: 2 }, apiCfg);
+      assert.strictEqual(seen.length, 2, 'Node agent maxTurns=2 should finish in 2 requests');
+      assert.strictEqual(seen[0].hasTools, true);
+      assert.strictEqual(seen[0].toolChoice, 'auto');
+      assert.strictEqual(seen[1].hasTools, true, 'Node agent final turn must keep tools to preserve KV prompt cache');
+      assert.strictEqual(seen[1].toolsCount, seen[0].toolsCount, 'Node agent final turn tools count must match turn 1');
+      assert.strictEqual(seen[1].toolChoice, 'none', 'Node agent final turn must set tool_choice="none"');
 
       // v2.5 smoke: grep sort_by (diversity/rarity), offset, buckets, prompt_builder schema & glossary slimming
       const { buildTools, buildSystemPrompt } = require('../src/prompt_builder.js');
@@ -2070,6 +2090,7 @@ async function testMcpAndBrowserEngine() {
       let csrfVal = 'csrf_v1';
       let forceOne403 = true;
       let force413 = false;
+      let onUploadHook = null;
 
       globalThis.fetch = async (url, opts = {}) => {
         const u = String(url);
@@ -2094,6 +2115,9 @@ async function testMcpAndBrowserEngine() {
           const filePath = `/user/files/${body.name}`;
           stFiles.set(filePath, decoded);
           uploadCount += 1;
+          if (typeof onUploadHook === 'function') {
+            onUploadHook(filePath, decoded);
+          }
           return {
             ok: true,
             status: 200,
@@ -2135,7 +2159,7 @@ async function testMcpAndBrowserEngine() {
       };
 
       try {
-        beMod.setBrowserStorageMode('st-files', { baseUrl: 'http://st.local', getHeaders: null });
+        beMod.setBrowserStorageMode('st-files', { baseUrl: 'http://st.local', getHeaders: null, verifyDelayMs: 5 });
         assert.strictEqual(beMod.getBrowserStorageMode(), 'st-files');
 
         // Reject invalid / traversal / prototype-polluting corpus IDs
@@ -2235,6 +2259,185 @@ async function testMcpAndBrowserEngine() {
         assert(!stFiles.has('/user/files/lorecodex__meta__st_book_a.json'));
         assert(!stFiles.has('/user/files/lorecodex__texts__st_book_a.json'));
         assert(!stFiles.has('/user/files/lorecodex__mem__st_book_a.json'));
+
+        // P0-5 Cross-device concurrency & OCC regressions:
+        // (1) Peer device adds st_book_peer while st_book_slow is mid-upload; neither may be lost.
+        let injectedPeerDuringUpload = false;
+        onUploadHook = (filePath) => {
+          if (!injectedPeerDuringUpload && filePath === '/user/files/lorecodex__meta__st_book_slow.json') {
+            injectedPeerDuringUpload = true;
+            const peerMeta = {
+              id: 'st_book_peer',
+              rev: 1,
+              config: { id: 'st_book_peer', name: '另一设备导入的书' },
+              indexData: { corpus_name: '另一设备导入的书', arcs: [], stats: { arcs: 0, scenes: 0 } },
+              graphData: [],
+              updatedAt: '2026-12-01T10:00:00.000Z',
+            };
+            stFiles.set('/user/files/lorecodex__meta__st_book_peer.json', JSON.stringify(peerMeta));
+            stFiles.set('/user/files/lorecodex__texts__st_book_peer.json', JSON.stringify({ id: 'st_book_peer', textsData: {} }));
+            const curMan = JSON.parse(stFiles.get('/user/files/lorecodex__manifest.json'));
+            curMan.corpora.st_book_peer = {
+              rev: 1,
+              metaPath: '/user/files/lorecodex__meta__st_book_peer.json',
+              textsPath: '/user/files/lorecodex__texts__st_book_peer.json',
+              updatedAt: peerMeta.updatedAt,
+              textsUpdatedAt: peerMeta.updatedAt,
+            };
+            stFiles.set('/user/files/lorecodex__manifest.json', JSON.stringify(curMan));
+          }
+        };
+        await beMod.idbSaveCorpus({
+          id: 'st_book_slow',
+          config: { id: 'st_book_slow', name: '慢上传的书' },
+          indexData: { corpus_name: '慢上传的书', arcs: [], stats: { arcs: 0, scenes: 0 } },
+          textsData: { '0001': '慢上传正文' },
+          graphData: [],
+        });
+        onUploadHook = null;
+        assert.strictEqual(injectedPeerDuringUpload, true, 'hook must have injected peer corpus mid-upload');
+        assert(await beMod.idbGetCorpus('st_book_slow'), 'slow-uploaded corpus must exist in manifest');
+        assert(await beMod.idbGetCorpus('st_book_peer'), 'peer-added corpus must not be dropped by slow upload');
+
+        // (2) Simultaneous manifest clobber right after write -> read-back verification must retry & converge.
+        let clobberedOnce = false;
+        onUploadHook = (filePath) => {
+          if (!clobberedOnce && filePath === '/user/files/lorecodex__manifest.json') {
+            clobberedOnce = true;
+            const curMan = JSON.parse(stFiles.get(filePath));
+            delete curMan.corpora.st_book_retry;
+            stFiles.set(filePath, JSON.stringify(curMan));
+          }
+        };
+        await beMod.idbSaveCorpus({
+          id: 'st_book_retry',
+          config: { id: 'st_book_retry', name: '重试收敛测试书' },
+          indexData: { corpus_name: '重试收敛测试书', arcs: [], stats: { arcs: 0, scenes: 0 } },
+          textsData: { '0001': '正文' },
+          graphData: [],
+        });
+        onUploadHook = null;
+        assert.strictEqual(clobberedOnce, true, 'must simulate one manifest clobber');
+        assert(await beMod.idbGetCorpus('st_book_retry'), 'read-back verification must recover clobbered manifest entry');
+
+        // (3) OCC orthogonal merge: Device A holds stale pack and edits only config while Device B built paid indexData.
+        await beMod.idbSaveCorpus({
+          id: 'st_book_occ',
+          config: { id: 'st_book_occ', name: '原书名' },
+          indexData: { corpus_name: '原书名', arcs: [{ arc_id: 'a1', title: '第一章', scenes: [{ node_id: '0001', title: '开篇', summary: '初始摘要' }] }], stats: { arcs: 1, scenes: 1 } },
+          textsData: { '0001': '正文一' },
+          graphData: [],
+        });
+        const stalePackA = await beMod.idbGetCorpus('st_book_occ');
+        assert.strictEqual(stalePackA._baseRev, 1, 'loaded st-files pack must carry _baseRev');
+
+        // Simulate Device B completing paid LLM directory build (rev -> 2)
+        const remoteMetaB = JSON.parse(stFiles.get('/user/files/lorecodex__meta__st_book_occ.json'));
+        remoteMetaB.rev = 2;
+        remoteMetaB.indexData.arcs[0].scenes[0].summary = '付费生成的精细目录摘要';
+        remoteMetaB.updatedAt = '2026-12-01T11:00:00.000Z';
+        stFiles.set('/user/files/lorecodex__meta__st_book_occ.json', JSON.stringify(remoteMetaB));
+        const manOcc = JSON.parse(stFiles.get('/user/files/lorecodex__manifest.json'));
+        manOcc.corpora.st_book_occ.rev = 2;
+        manOcc.corpora.st_book_occ.updatedAt = remoteMetaB.updatedAt;
+        stFiles.set('/user/files/lorecodex__manifest.json', JSON.stringify(manOcc));
+
+        // Device A only changes config.name on stale pack -> must preserve Device B's paid summary!
+        stalePackA.config = { ...stalePackA.config, name: '改后的书名' };
+        await beMod.idbSaveCorpus(stalePackA);
+        const mergedOcc = await beMod.idbGetCorpus('st_book_occ');
+        assert.strictEqual(mergedOcc.config.name, '改后的书名', 'local config edit must be applied');
+        assert.strictEqual(
+          mergedOcc.indexData.arcs[0].scenes[0].summary,
+          '付费生成的精细目录摘要',
+          'orthogonal config save must preserve remote paid indexData'
+        );
+        assert.strictEqual(mergedOcc._baseRev, 3, 'merged save must advance rev monotonically');
+
+        // (4) OCC hard conflict: both sides modified indexData -> abort overwrite & save backup file.
+        const staleIndexPack = {
+          ...mergedOcc,
+          _baseRev: 1,
+          _baseIndexHash: 'stale_hash',
+          indexData: { corpus_name: '改后的书名', arcs: [{ arc_id: 'a1', title: '第一章', scenes: [{ node_id: '0001', title: '开篇', summary: '旧设备误覆盖摘要' }] }], stats: { arcs: 1, scenes: 1 } },
+        };
+        let conflictErr = null;
+        try {
+          await beMod.idbSaveCorpus(staleIndexPack);
+        } catch (e) {
+          conflictErr = e;
+        }
+        assert(conflictErr && conflictErr.code === 'ST_FILES_CONFLICT', 'conflicting indexData write must throw ST_FILES_CONFLICT');
+        assert(conflictErr.conflictBackupPath && stFiles.has(conflictErr.conflictBackupPath), 'conflict must persist a backup file');
+        const intactRemote = await beMod.idbGetCorpus('st_book_occ');
+        assert.strictEqual(
+          intactRemote.indexData.arcs[0].scenes[0].summary,
+          '付费生成的精细目录摘要',
+          'conflict abort must keep remote paid directory untouched'
+        );
+
+        // (5) Vector index checkpoint union merge across devices
+        stFiles.set('/user/files/lorecodex__vec__st_book_occ.json', JSON.stringify({
+          version: 1,
+          model: 'test-embed',
+          dims: 2,
+          items: [{ node_id: '0002', hash: 'h2', q8: 'AA==' }],
+        }));
+        await beMod.idbSaveTocVectors('st_book_occ', {
+          version: 1,
+          model: 'test-embed',
+          dims: 2,
+          items: [{ node_id: '0001', hash: 'h1', q8: 'AQ==' }],
+        });
+        const mergedVec = await beMod.idbGetTocVectors('st_book_occ');
+        assert.strictEqual(mergedVec?.items?.length, 2, 'vector checkpoint save must union-merge remote items');
+
+        // (6) Librarian note tombstone: deleted note must not resurrect when stale device persists old copy.
+        const storageMod = await import(new URL('../extension/st-tree-lore/engine/storage.js', import.meta.url).href);
+        const addKeep = await beMod.idbUpdateLibrarianMemory('st_book_occ', {
+          action: 'upsert',
+          note: { id: 'note_keep', topic: '保留笔记', summary: '应保留', triggers: ['保留'], refs: [{ node_id: '0001' }] },
+        });
+        assert.strictEqual(addKeep.count, 1);
+        const addDel = await beMod.idbUpdateLibrarianMemory('st_book_occ', {
+          action: 'upsert',
+          note: { id: 'note_del', topic: '待删笔记', summary: '将被删除', triggers: ['待删'], refs: [{ node_id: '0001' }] },
+        });
+        assert.strictEqual(addDel.count, 2);
+        const staleDeviceNotes = JSON.parse(JSON.stringify(addDel.notes));
+        const afterDel = await beMod.idbUpdateLibrarianMemory('st_book_occ', { action: 'delete', id: 'note_del' });
+        assert.strictEqual(afterDel.count, 1, 'deleted note must be removed immediately');
+        // Stale device persists its old 2-note snapshot -> tombstone must win over union merge!
+        await storageMod.persistLibrarianMemory('st_book_occ', staleDeviceNotes);
+        const notesAfterStalePersist = await beMod.idbGetLibrarianMemory('st_book_occ');
+        assert.strictEqual(notesAfterStalePersist.length, 1, 'tombstone must prevent deleted note from resurrecting');
+        assert.strictEqual(notesAfterStalePersist[0].id, 'note_keep');
+
+        // (7) Rolling pre-overwrite meta backups: keep last 3, evict oldest, and clean up on corpus delete.
+        let rollingPack = await beMod.idbGetCorpus('st_book_occ');
+        for (let step = 1; step <= 4; step++) {
+          rollingPack.indexData = {
+            ...rollingPack.indexData,
+            arcs: [{ arc_id: 'a1', title: '第一章', scenes: [{ node_id: '0001', title: '开篇', summary: `滚动目录版本_${step}` }] }],
+          };
+          await beMod.idbSaveCorpus(rollingPack);
+        }
+        const manAfterRolling = JSON.parse(stFiles.get('/user/files/lorecodex__manifest.json'));
+        const keptBaks = manAfterRolling.corpora.st_book_occ.backupPaths || [];
+        assert.strictEqual(keptBaks.length, 3, 'rolling pre-overwrite backups must keep exactly 3 snapshots');
+        for (const bp of keptBaks) {
+          assert(stFiles.has(bp), `rolling backup file must exist: ${bp}`);
+        }
+        const latestBakMeta = JSON.parse(stFiles.get(keptBaks[keptBaks.length - 1]));
+        assert.strictEqual(
+          latestBakMeta.indexData.arcs[0].scenes[0].summary,
+          '滚动目录版本_3',
+          'latest rolling backup must preserve pre-overwrite directory version'
+        );
+        await beMod.idbDeleteCorpus('st_book_occ');
+        for (const bp of keptBaks) {
+          assert(!stFiles.has(bp), `deleting corpus must clean up rolling backup: ${bp}`);
+        }
       } finally {
         beMod.setBrowserStorageMode('idb', { baseUrl: '', getHeaders: null });
         globalThis.fetch = origFetch;
@@ -2664,6 +2867,84 @@ async function testMcpAndBrowserEngine() {
         const repairedNode = nodeExtractJson(messyJson);
         assert.strictEqual(repairedNode?.skip, false, 'Node extractJsonObject must repair raw newline/tab inside string literals');
         assert(repairedNode?.guide?.includes('第一段\n\t第二段带制表符'), 'Node extractJsonObject must preserve repaired newline and tab content');
+
+        // 5l) Phase 2 Node shared ESM retrieval core: engine_bridge + Node low-cost + Node crossfire_search + spoiler gate
+        const { loadSharedEngine } = require(path.join(ROOT, 'src', 'engine_bridge.js'));
+        const shared = await loadSharedEngine();
+        assert.strictEqual(typeof shared.retrieval?.createBm25fIndex, 'function', 'engine_bridge must load retrieval.createBm25fIndex');
+        assert.strictEqual(typeof shared.coreUtils?.extractJsonObject, 'function', 'engine_bridge must load core_utils.extractJsonObject');
+
+        const { createTreeAgent: createNodeTreeAgent } = require(path.join(ROOT, 'src', 'tree_agent.js'));
+        const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
+        const demoCfg = JSON.parse(fs.readFileSync(path.join(demoDir, 'corpus.json'), 'utf8'));
+        const nodeAgent = createNodeTreeAgent({ corpusId: 'demo-chronicles', corpusDir: demoDir, corpusConfig: demoCfg });
+        let nodeLcTools = 'unset';
+        let nodeLcRerankHit = false;
+        let nodeLcUser = '';
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const body = JSON.parse(String(init?.body || '{}'));
+          if (u.endsWith('/rerank')) {
+            nodeLcRerankHit = true;
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({
+              results: docs.map((_, i) => ({ index: i, relevance_score: i === 0 ? 0.96 : 0.4 })),
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          nodeLcTools = body.tools;
+          nodeLcUser = body.messages?.[body.messages.length - 1]?.content || '';
+          const firstIdMatch = nodeLcUser.match(/\[node_id=([^\s\]]+)/);
+          const picked = firstIdMatch ? firstIdMatch[1] : '0001';
+          const payload = JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ skip: false, selected_nodes: [picked], guide: 'Node低成本精排命中。' }) } }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+        };
+        const nodeLcRes = await nodeAgent.search(
+          { query: '林渊 苏璃 银鸢号 灰烬星港 老铁匠卡伦', maxOrder: 4, retrievalMode: 'low-cost' },
+          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', rerankModel: 'bge-reranker-v2-m3', retrievalMode: 'low-cost', llmStream: false }
+        );
+        assert.strictEqual(nodeLcRes.turns, 1, 'Node low-cost mode must complete in 1 Chat turn');
+        assert.strictEqual(nodeLcTools, undefined, 'Node low-cost mode must omit tools parameter');
+        assert.strictEqual(nodeLcRerankHit, true, 'Node low-cost mode must invoke optional Rerank when configured');
+        assert(nodeLcRes.scenes.every((s) => s.order === null || s.order <= 4), 'Node low-cost mode must enforce maxOrder spoiler gate');
+
+        let nodeCfTurn = 0;
+        let nodeCfToolOut = '';
+        globalThis.fetch = async (url, init) => {
+          const body = JSON.parse(String(init?.body || '{}'));
+          nodeCfTurn += 1;
+          if (nodeCfTurn === 1) {
+            const payload = JSON.stringify({
+              choices: [{
+                message: {
+                  content: '',
+                  tool_calls: [{ id: 'ncf1', type: 'function', function: { name: 'crossfire_search', arguments: JSON.stringify({ query: '老铁匠卡伦 茶馆', limit: 999 }) } }],
+                },
+              }],
+              usage: { prompt_tokens: 80, completion_tokens: 15 },
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          const toolMsg = (body.messages || []).find((m) => m.role === 'tool' && m.tool_call_id === 'ncf1');
+          nodeCfToolOut = String(toolMsg?.content || '');
+          const m = nodeCfToolOut.match(/node_id=([^\s|\]]+)/);
+          const picked = m ? m[1] : '0001';
+          const payload = JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ skip: false, selected_nodes: [picked], guide: 'Node交火工具命中。' }) } }],
+            usage: { prompt_tokens: 90, completion_tokens: 20 },
+          });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+        };
+        const nodeCfRes = await nodeAgent.search(
+          { query: 'Zero-7 和老铁匠卡伦聊了什么？', maxOrder: 3, retrievalMode: 'agent' },
+          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', llmStream: false }
+        );
+        assert(nodeCfToolOut.includes('node_id='), 'Node Deep Agent crossfire_search must return candidate scenes');
+        assert(!nodeCfToolOut.includes('序4') && !nodeCfToolOut.includes('序5') && !nodeCfToolOut.includes('序6'), 'Node crossfire_search must respect maxOrder=3 spoiler gate');
+        assert(nodeCfRes.scenes.length >= 1, 'Node Deep Agent must hydrate scene selected via crossfire_search');
       } finally {
         globalThis.fetch = origFetch;
       }
