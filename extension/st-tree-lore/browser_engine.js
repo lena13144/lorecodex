@@ -1617,55 +1617,205 @@ function dotQueryUnitWithInt8(qUnit, q8) {
     return sum / 127;
 }
 
-function tokenizeCjkBm25(text) {
-    const normalized = String(text || '').toLowerCase();
-    const tokens = [];
-    const re = /[a-z0-9_]+|[\u3400-\u9fff]+/g;
-    let m;
-    while ((m = re.exec(normalized)) !== null) {
-        const part = m[0];
-        if (!part) continue;
-        if (/^[\u3400-\u9fff]+$/.test(part)) {
-            for (let i = 0; i < part.length; i++) tokens.push(part[i]);
-            for (let i = 0; i < part.length - 1; i++) tokens.push(part.slice(i, i + 2));
-        } else {
-            tokens.push(part);
+const BM25F_STOP_CHARS = new Set([
+    '的', '了', '在', '是', '我', '你', '他', '她', '它', '们', '这', '那', '有', '和', '与', '就',
+    '都', '也', '很', '吗', '呢', '吧', '啊', '呀', '哦', '嗯', '着', '过', '把', '被', '从', '到',
+    '对', '为', '不', '没', '说', '道', '看', '去', '来', '要', '会', '能', '可', '以', '个', '一',
+]);
+
+const BM25F_FIELDS = [
+    { key: 'characters', weight: 3.0, b: 0.2 },
+    { key: 'title', weight: 2.8, b: 0.35 },
+    { key: 'arc_title', weight: 1.8, b: 0.4 },
+    { key: 'summary', weight: 1.0, b: 0.75 },
+    { key: 'series', weight: 0.4, b: 0.5 },
+];
+
+function buildDomainTrie(corpusConfig, arcs) {
+    const terms = new Set();
+    for (const grp of corpusConfig?.aliases || []) {
+        if (!Array.isArray(grp)) continue;
+        for (const w of grp) {
+            const s = String(w || '').trim().toLowerCase();
+            if (s.length >= 2) terms.add(s);
         }
     }
-    return tokens;
+    for (const k of Object.keys(corpusConfig?.glossary || {})) {
+        const s = String(k || '').trim().toLowerCase();
+        if (s.length >= 2) terms.add(s);
+    }
+    const entityFreq = new Map();
+    const bump = (raw, maxLen = 10) => {
+        const s = String(raw || '').trim().toLowerCase();
+        if (s.length >= 2 && s.length <= maxLen) entityFreq.set(s, (entityFreq.get(s) || 0) + 1);
+    };
+    for (const a of arcs || []) {
+        for (const c of a.characters || []) bump(c, 12);
+        for (const it of a.key_items || []) bump(it, 8);
+        for (const sc of a.scenes || []) {
+            for (const c of sc.characters || []) bump(c, 12);
+        }
+    }
+    for (const [term, cnt] of entityFreq.entries()) {
+        if (cnt >= 2) terms.add(term);
+    }
+    const root = Object.create(null);
+    for (const term of terms) {
+        let node = root;
+        for (let i = 0; i < term.length; i++) {
+            const ch = term[i];
+            node = node[ch] || (node[ch] = Object.create(null));
+        }
+        node.$ = true;
+    }
+    return root;
 }
 
-function bm25RankDocuments(queryText, docs, limit = 15) {
-    const qTokens = [...new Set(tokenizeCjkBm25(queryText))];
-    if (!qTokens.length || !docs.length) return [];
-    const k1 = 1.5;
-    const b = 0.75;
-    const df = new Map();
-    const tokenized = docs.map((d) => {
-        const toks = tokenizeCjkBm25(d.text);
-        const tf = new Map();
-        for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
-        for (const t of tf.keys()) df.set(t, (df.get(t) || 0) + 1);
-        return { doc: d, len: toks.length, tf };
-    });
-    const avgLen = tokenized.reduce((s, x) => s + x.len, 0) / Math.max(1, tokenized.length);
-    const N = tokenized.length;
-    const scored = [];
-    for (const item of tokenized) {
-        if (!item.len) continue;
-        let score = 0;
-        for (const qt of qTokens) {
-            const f = item.tf.get(qt) || 0;
-            if (!f) continue;
-            const dFreq = df.get(qt) || 0;
-            const idf = Math.log(1 + (N - dFreq + 0.5) / (dFreq + 0.5));
-            const lenNorm = 1 - b + b * (item.len / Math.max(1, avgLen));
-            score += idf * ((f * (k1 + 1)) / (f + k1 * lenNorm));
+function createDomainTokenizer(trieRoot) {
+    return function tokenizeDomain(text) {
+        const s = String(text || '').toLowerCase();
+        const tokens = [];
+        const len = s.length;
+        let i = 0;
+        let cjkBuf = '';
+        const flushCjk = () => {
+            if (!cjkBuf) return;
+            if (cjkBuf.length === 1) {
+                if (!BM25F_STOP_CHARS.has(cjkBuf)) tokens.push(cjkBuf);
+            } else {
+                for (let k = 0; k < cjkBuf.length - 1; k++) {
+                    const a = cjkBuf[k];
+                    const b = cjkBuf[k + 1];
+                    if (BM25F_STOP_CHARS.has(a) && BM25F_STOP_CHARS.has(b)) continue;
+                    tokens.push(a + b);
+                }
+            }
+            cjkBuf = '';
+        };
+        while (i < len) {
+            let node = trieRoot;
+            let matchEnd = -1;
+            for (let j = i; j < len; j++) {
+                const next = node[s[j]];
+                if (!next) break;
+                node = next;
+                if (node.$) matchEnd = j + 1;
+            }
+            if (matchEnd > i) {
+                flushCjk();
+                const matched = s.slice(i, matchEnd);
+                tokens.push(matched);
+                // Keep embedded alphanumeric code (e.g. "404" in "404小队") so partial queries still match.
+                const alnum = matched.match(/[a-z0-9_]{2,}/g);
+                if (alnum) {
+                    for (const sub of alnum) {
+                        if (sub !== matched) tokens.push(sub);
+                    }
+                }
+                i = matchEnd;
+                continue;
+            }
+            const ch = s[i];
+            if (/[\u3400-\u9fff]/.test(ch)) {
+                cjkBuf += ch;
+                i += 1;
+            } else if (/[a-z0-9_]/.test(ch)) {
+                flushCjk();
+                let j = i + 1;
+                while (j < len && /[a-z0-9_-]/.test(s[j])) j++;
+                tokens.push(s.slice(i, j));
+                i = j;
+            } else {
+                flushCjk();
+                i += 1;
+            }
         }
-        if (score > 0) scored.push({ node_id: item.doc.node_id, score });
+        flushCjk();
+        return tokens;
+    };
+}
+
+export function createBm25fIndex(arcs, corpusConfig) {
+    const trieRoot = buildDomainTrie(corpusConfig, arcs);
+    const tokenize = createDomainTokenizer(trieRoot);
+    const docs = [];
+    for (const arc of arcs || []) {
+        for (const sc of arc.scenes || []) {
+            const nid = String(sc.node_id || '').trim();
+            if (!nid) continue;
+            const chars = Array.isArray(sc.characters) && sc.characters.length ? sc.characters : (arc.characters || []);
+            docs.push({
+                node_id: nid,
+                fields: {
+                    characters: chars.join(' '),
+                    title: String(sc.title || sc.group_title || ''),
+                    arc_title: String(arc.title || ''),
+                    summary: String(sc.summary || ''),
+                    series: String(arc.series || arc.category || ''),
+                },
+            });
+        }
     }
-    scored.sort((a, b2) => b2.score - a.score);
-    return scored.slice(0, limit);
+    const N = docs.length;
+    const k1 = 1.5;
+    const fieldAvg = {};
+    const fieldTokenized = Object.fromEntries(BM25F_FIELDS.map((f) => [f.key, new Array(N)]));
+    for (const f of BM25F_FIELDS) {
+        let sum = 0;
+        for (let i = 0; i < N; i++) {
+            const toks = tokenize(docs[i].fields[f.key]);
+            fieldTokenized[f.key][i] = toks;
+            sum += toks.length;
+        }
+        fieldAvg[f.key] = sum / Math.max(1, N);
+    }
+    const postings = new Map();
+    for (let i = 0; i < N; i++) {
+        const ptfMap = new Map();
+        for (const f of BM25F_FIELDS) {
+            const toks = fieldTokenized[f.key][i];
+            if (!toks.length) continue;
+            const tf = new Map();
+            for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
+            const avgL = fieldAvg[f.key];
+            const norm = avgL > 0 ? 1 - f.b + f.b * (toks.length / avgL) : 1;
+            const factor = f.weight / Math.max(0.1, norm);
+            for (const [t, c] of tf.entries()) {
+                ptfMap.set(t, (ptfMap.get(t) || 0) + c * factor);
+            }
+        }
+        for (const [t, ptf] of ptfMap.entries()) {
+            let arr = postings.get(t);
+            if (!arr) {
+                arr = [];
+                postings.set(t, arr);
+            }
+            arr.push({ docIdx: i, ptf });
+        }
+    }
+
+    function search(queryText, { allowedIds = null, limit = 60 } = {}) {
+        const qTokens = [...new Set(tokenize(queryText))];
+        if (!qTokens.length || !N) return [];
+        const scores = new Map();
+        for (const qt of qTokens) {
+            const list = postings.get(qt);
+            if (!list) continue;
+            const idf = Math.log(1 + (N - list.length + 0.5) / (list.length + 0.5));
+            for (let j = 0; j < list.length; j++) {
+                const { docIdx, ptf } = list[j];
+                if (allowedIds && !allowedIds.has(docs[docIdx].node_id)) continue;
+                const add = idf * ((ptf * (k1 + 1)) / (ptf + k1));
+                scores.set(docIdx, (scores.get(docIdx) || 0) + add);
+            }
+        }
+        return [...scores.entries()]
+            .sort((a, b) => b[1] - a[1])
+            .slice(0, limit)
+            .map(([docIdx, score]) => ({ node_id: docs[docIdx].node_id, score }));
+    }
+
+    return { tokenize, search };
 }
 
 function rrfFuseLists(lists, { rrfK = 60, limit = 12, pureTop = 0, maxPerArc = 0, arcOfId = null, maxPerSeries = 0, seriesOfId = null } = {}) {
@@ -3637,6 +3787,14 @@ export function createBrowserTreeAgent(pack) {
         .slice(0, 12)
         .map(([t]) => t);
 
+    let cachedBm25fIndex = null;
+    function getBm25fIndex() {
+        if (!cachedBm25fIndex) {
+            cachedBm25fIndex = createBm25fIndex(indexData.arcs || [], corpusConfig);
+        }
+        return cachedBm25fIndex;
+    }
+
     function resolveMaxOrder(rawMaxOrder) {
         if (rawMaxOrder === undefined || rawMaxOrder === null || rawMaxOrder === '') {
             return corpusConfig.spoiler_gate?.enabled
@@ -4058,14 +4216,23 @@ export function createBrowserTreeAgent(pack) {
             }
         }
 
-        // Route 2: Directory Obi CJK BM25 (with alias expansion)
+        // Route 2: Directory Obi Domain-Trie BM25F (pre-indexed, spoiler-gated, with alias expansion)
+        const bm25fIdx = getBm25fIndex();
+        const domainTerms = bm25fIdx.tokenize(queryContext);
         const rawTokens = queryContext.split(/[\s,，。？！?!、:：;；()（）\[\]【】「」『』]+/).filter((x) => x.length >= 2);
         const expandedTerms = [];
-        for (const tk of rawTokens.slice(0, 16)) {
-            for (const al of expandAliases(tk)) expandedTerms.push(al);
+        const seenExp = new Set();
+        for (const tk of [...domainTerms.slice(0, 24), ...rawTokens.slice(0, 12)]) {
+            for (const al of expandAliases(tk)) {
+                const low = al.toLowerCase();
+                if (!seenExp.has(low)) {
+                    seenExp.add(low);
+                    expandedTerms.push(al);
+                }
+            }
         }
-        const bm25Query = [onDemand || query, ...expandedTerms.slice(0, 24)].filter(Boolean).join(' ');
-        const bm25Hits = bm25RankDocuments(bm25Query, obiPool, 60);
+        const bm25Query = [onDemand || query, ...expandedTerms.slice(0, 28)].filter(Boolean).join(' ');
+        const bm25Hits = bm25fIdx.search(bm25Query, { allowedIds: obiById, limit: 60 });
 
         // Route 3: Alias Full-Text Grep + Librarian Memory refs
         const grepQueryTerms = [...new Set(rawTokens.filter((x) => x.length >= 2).slice(0, 4))].join(' ');

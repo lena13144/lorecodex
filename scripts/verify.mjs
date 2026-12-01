@@ -2393,6 +2393,44 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(rFallback.skip, false);
         assert.strictEqual(rFallback.scenes[0]?.node_id, '0001');
         assert(String(rFallback.trace?.[0]?.args?.vectorStatus || '').startsWith('fallback:'), 'must record graceful vector fallback');
+        // 5f) Domain-Trie BM25F unit regression: whole-word entity, alnum subtoken, stopword drop, field weights & allowedIds gate
+        const bmIdx = beMod.createBm25fIndex(
+          [
+            {
+              arc_id: 'a1', title: '日常', series: '卷1', order: 1, characters: ['路人'],
+              scenes: [{ node_id: 'n1', title: '茶馆闲聊', summary: '顺口提到了克罗丽科一次', characters: ['路人'] }],
+            },
+            {
+              arc_id: 'a2', title: '克罗丽科行动', series: '卷1', order: 2, characters: ['克罗丽科', '404小队'],
+              scenes: [{ node_id: 'n2', title: '404小队突袭', summary: '夜间侦查任务', characters: ['克罗丽科', '404小队'] }],
+            },
+            {
+              arc_id: 'a3', title: '终章剧透', series: '卷2', order: 9, characters: ['格琳娜'],
+              scenes: [{ node_id: 'n3', title: '格琳娜真相', summary: '终章机密', characters: ['格琳娜'] }],
+            },
+          ],
+          { aliases: [['克罗丽科', '小克'], ['404小队']], glossary: {} }
+        );
+        const toks = bmIdx.tokenize('404小队的克罗丽科在哪');
+        assert(toks.includes('404小队') && toks.includes('404') && toks.includes('克罗丽科'), 'Trie must keep whole entity and embedded alnum');
+        assert(!toks.includes('的'), 'stop char must not emit standalone token');
+        const ranked = bmIdx.search('克罗丽科', { allowedIds: new Set(['n1', 'n2']) });
+        assert.strictEqual(ranked[0]?.node_id, 'n2', 'BM25F must rank character/title hit above summary-only mention');
+        const gated = bmIdx.search('格琳娜', { allowedIds: new Set(['n1', 'n2']) });
+        assert.strictEqual(gated.length, 0, 'BM25F allowedIds gate must hide future chapters');
+
+        // 5g) Fail-closed lorepack order validation & orphan scene gate
+        assert.throws(
+          () => beMod.buildLoreCorpusInBrowser({ rawJson: { id: 'bad', indexData: { arcs: [{ arc_id: 'a1', title: 'Ch', order: '后期', scenes: [] }] }, textsData: {} }, corpusId: 'bad' }),
+          /非法章节序/,
+          'malformed non-numeric lorepack order must be rejected'
+        );
+        const orphanAgent = beMod.createBrowserTreeAgent({
+          id: 'orph', config: { id: 'orph', name: 'Orph' },
+          indexData: { arcs: [{ arc_id: 'a1', title: 'A1', order: 1, scenes: [{ node_id: '0001', title: 'S1', order: 1, summary: 'ok' }] }] },
+          textsData: { '0001': { text: 'ok' }, '9999': { text: 'orphan secret' } },
+        });
+        assert.strictEqual(orphanAgent.getSceneText('9999', { maxOrder: 1 })?.blocked, true, 'orphan scene must be blocked under spoiler gate');
       } finally {
         globalThis.fetch = origFetch;
       }
