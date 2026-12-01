@@ -135,6 +135,9 @@ async function getLocalApiConfig(be) {
     embedBase: cfg.embedBase || '',
     embedKey: cfg.embedKey || '',
     embedModel: cfg.embedModel || '',
+    rerankBase: cfg.rerankBase || '',
+    rerankKey: cfg.rerankKey || '',
+    rerankModel: cfg.rerankModel || '',
     retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
     maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
     temperature: parseOptionalTemp(cfg.temperature),
@@ -423,11 +426,17 @@ export async function saveConfig(patch) {
         ? cur.embedKey || ''
         : String(patch.embedKey).trim(),
     embedModel: patch.embedModel !== undefined ? String(patch.embedModel).trim() : cur.embedModel || '',
+    rerankBase: patch.rerankBase !== undefined ? String(patch.rerankBase).trim() : cur.rerankBase || '',
+    rerankKey:
+      patch.rerankKey === undefined || /^\*+$/.test(String(patch.rerankKey).trim())
+        ? cur.rerankKey || ''
+        : String(patch.rerankKey).trim(),
+    rerankModel: patch.rerankModel !== undefined ? String(patch.rerankModel).trim() : cur.rerankModel || '',
   };
   await be.idbSetMeta('local_api_config', next);
   return {
     ok: true,
-    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '' },
+    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '' },
   };
 }
 

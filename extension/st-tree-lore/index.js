@@ -68,6 +68,9 @@ const defaultSettings = {
     embedBase: '',
     embedKey: '',
     embedModel: '',
+    rerankBase: '',
+    rerankKey: '',
+    rerankModel: '',
     maxTokens: '',
     temperature: '',
     reasoningEffort: '',
@@ -109,6 +112,8 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         cfg.chatModel || '',
         cfg.embedModel || '',
         cfg.embedBase || '',
+        cfg.rerankModel || '',
+        cfg.rerankBase || '',
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
@@ -343,6 +348,9 @@ function buildApiConfig(cfg) {
     if (cfg.embedBase) out.embedBase = cfg.embedBase.trim();
     if (cfg.embedKey) out.embedKey = cfg.embedKey.trim();
     if (cfg.embedModel) out.embedModel = cfg.embedModel.trim();
+    if (cfg.rerankBase) out.rerankBase = cfg.rerankBase.trim();
+    if (cfg.rerankKey) out.rerankKey = cfg.rerankKey.trim();
+    if (cfg.rerankModel) out.rerankModel = cfg.rerankModel.trim();
     out.retrievalMode = cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
     const mt = Number(cfg.maxTokens);
     if (Number.isFinite(mt) && mt > 0) out.maxTokens = Math.floor(mt);
@@ -432,6 +440,9 @@ function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}
             embedBase: cfg.embedBase || '',
             embedKey: cfg.embedKey || '',
             embedModel: cfg.embedModel || '',
+            rerankBase: cfg.rerankBase || '',
+            rerankKey: cfg.rerankKey || '',
+            rerankModel: cfg.rerankModel || '',
             retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
             maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
             temperature: optionalTempOrNull(cfg.temperature),
@@ -1013,6 +1024,9 @@ jQuery(async () => {
             embedBase: cfg.embedBase || '',
             embedKey: cfg.embedKey ? '***' : '',
             embedModel: cfg.embedModel || '',
+            rerankBase: cfg.rerankBase || '',
+            rerankKey: cfg.rerankKey ? '***' : '',
+            rerankModel: cfg.rerankModel || '',
             ragServer: cfg.ragServer || 'http://127.0.0.1:5240',
             corpus: cfg.corpus || '',
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
@@ -1340,6 +1354,13 @@ jQuery(async () => {
                         else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
                     }
                     if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
+                    if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
+                    if (localCfg.rerankKey !== undefined) {
+                        const rk = String(localCfg.rerankKey || '').trim();
+                        if (!rk) cfg.rerankKey = '';
+                        else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
+                    }
+                    if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
                 } else {
                     if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
                         cfg.maxTokens = Number(localCfg.maxTokens);
@@ -1356,6 +1377,9 @@ jQuery(async () => {
                     if (!cfg.embedBase && localCfg.embedBase) cfg.embedBase = String(localCfg.embedBase).trim();
                     if (!cfg.embedKey && localCfg.embedKey && !/^\*+$/.test(localCfg.embedKey)) cfg.embedKey = String(localCfg.embedKey).trim();
                     if (!cfg.embedModel && localCfg.embedModel) cfg.embedModel = String(localCfg.embedModel).trim();
+                    if (!cfg.rerankBase && localCfg.rerankBase) cfg.rerankBase = String(localCfg.rerankBase).trim();
+                    if (!cfg.rerankKey && localCfg.rerankKey && !/^\*+$/.test(localCfg.rerankKey)) cfg.rerankKey = String(localCfg.rerankKey).trim();
+                    if (!cfg.rerankModel && localCfg.rerankModel) cfg.rerankModel = String(localCfg.rerankModel).trim();
                 }
             }
             return;
@@ -1664,6 +1688,13 @@ jQuery(async () => {
                     else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
                 }
                 if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
+                if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
+                if (localCfg.rerankKey !== undefined) {
+                    const rk = String(localCfg.rerankKey || '').trim();
+                    if (!rk) cfg.rerankKey = '';
+                    else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
+                }
+                if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
             }
         }
         lastRetrievalCache = null;
@@ -1698,6 +1729,13 @@ jQuery(async () => {
                 else if (!/^\*+$/.test(k)) cfg.embedKey = k;
             }
             if (p.embedModel !== undefined) cfg.embedModel = String(p.embedModel || '').trim();
+            if (p.rerankBase !== undefined) cfg.rerankBase = String(p.rerankBase || '').trim();
+            if (p.rerankKey !== undefined) {
+                const k = String(p.rerankKey || '').trim();
+                if (!k) cfg.rerankKey = '';
+                else if (!/^\*+$/.test(k)) cfg.rerankKey = k;
+            }
+            if (p.rerankModel !== undefined) cfg.rerankModel = String(p.rerankModel || '').trim();
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);

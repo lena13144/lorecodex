@@ -535,6 +535,20 @@ export async function openSettingsModal() {
                 <input id="cfgEmbedKey" type="password" value="" placeholder="${cfg.embedKey ? '已配置密钥（留空不变）' : '留空复用上方 Key（仅同域名）'}" />
               </div>
             </div>
+            <div class="fld-row-2">
+              <div class="fld-group">
+                <label class="fld">Rerank 模型名称（可选 · 正文精排）</label>
+                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（留空关闭）" />
+              </div>
+              <div class="fld-group">
+                <label class="fld">Rerank Base URL（留空复用上方 Base）</label>
+                <input id="cfgRerankBase" type="text" value="${esc(cfg.rerankBase || '')}" placeholder="如 https://api.siliconflow.cn/v1" />
+              </div>
+            </div>
+            <div class="fld-group">
+              <label class="fld">Rerank API Key（同域名可留空）</label>
+              <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Embedding/Chat Key'}" />
+            </div>
             ${
               vecStatus.supported && state.corpusId
                 ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
@@ -631,11 +645,15 @@ export async function openSettingsModal() {
           retrievalMode: $('#cfgRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
           embedBase: ($('#cfgEmbedBase')?.value || '').trim(),
           embedModel: ($('#cfgEmbedModel')?.value || '').trim(),
+          rerankBase: ($('#cfgRerankBase')?.value || '').trim(),
+          rerankModel: ($('#cfgRerankModel')?.value || '').trim(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
         const newEmbedKey = ($('#cfgEmbedKey')?.value || '').trim();
         if (newEmbedKey) patch.embedKey = newEmbedKey;
+        const newRerankKey = ($('#cfgRerankKey')?.value || '').trim();
+        if (newRerankKey) patch.rerankKey = newRerankKey;
         const res = await saveConfig(patch);
         state.modelName = res.config?.chatModel || patch.chatModel;
         actions.refreshModelMeta?.();
@@ -2244,6 +2262,18 @@ export async function openStSettingsModal() {
               <label class="fld">Embedding API Key（可选，留空沿用 Chat API Key）</label>
               <input id="stEmbedKey" type="password" value="${esc(st.embedKey || '')}" placeholder="留空沿用 Chat API Key" autocomplete="off" />
             </div>
+            <div class="fld-group">
+              <label class="fld">Rerank 模型名（可选 · 正文交叉精排，如 BAAI/bge-reranker-v2-m3）</label>
+              <input id="stRerankModel" type="text" value="${esc(st.rerankModel || '')}" placeholder="留空则跳过 Rerank，仅用四路交火" />
+            </div>
+            <div class="fld-group">
+              <label class="fld">Rerank API Base（可选，留空沿用 Embedding / Chat Base）</label>
+              <input id="stRerankBase" type="text" value="${esc(st.rerankBase || '')}" placeholder="例如：https://api.siliconflow.cn/v1" />
+            </div>
+            <div class="fld-group">
+              <label class="fld">Rerank API Key（可选，同域名留空复用）</label>
+              <input id="stRerankKey" type="password" value="${esc(st.rerankKey || '')}" placeholder="留空复用同域名 Embedding / Chat Key" autocomplete="off" />
+            </div>
             <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
               <button type="button" id="buildTocVectorsBtn" class="btn-sm">构建/更新书腰向量</button>
               <button type="button" id="importTocVectorsBtn" class="btn-sm">导入向量 JSON</button>
@@ -2427,6 +2457,9 @@ export async function openStSettingsModal() {
           embedModel: ($('#stEmbedModel')?.value || '').trim(),
           embedBase: ($('#stEmbedBase')?.value || '').trim(),
           embedKey: ($('#stEmbedKey')?.value || '').trim(),
+          rerankModel: ($('#stRerankModel')?.value || '').trim(),
+          rerankBase: ($('#stRerankBase')?.value || '').trim(),
+          rerankKey: ($('#stRerankKey')?.value || '').trim(),
           reuseOnReroll: $('#stReuseOnReroll').checked,
           ragServer: $('#stRagServer').value.trim() || 'http://127.0.0.1:5240',
           customXmlTag: $('#stXmlTag').value.trim(),
@@ -2439,9 +2472,14 @@ export async function openStSettingsModal() {
             retrievalMode: patch.retrievalMode,
             embedModel: patch.embedModel,
             embedBase: patch.embedBase,
+            rerankModel: patch.rerankModel,
+            rerankBase: patch.rerankBase,
           };
           if (!patch.embedKey || !/^\*+$/.test(patch.embedKey)) {
             localPatch.embedKey = patch.embedKey;
+          }
+          if (!patch.rerankKey || !/^\*+$/.test(patch.rerankKey)) {
+            localPatch.rerankKey = patch.rerankKey;
           }
           await saveConfig(localPatch).catch(() => {});
         }
