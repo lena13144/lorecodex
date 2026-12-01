@@ -612,9 +612,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       for (const sid of sids) {
         const item = Object.prototype.hasOwnProperty.call(textsData, sid) ? textsData[sid] : null;
         if (!item) continue;
-        const sm = sceneMetaMap.get(sid) || {};
+        const hasMeta = sceneMetaMap.has(sid);
+        const sm = hasMeta ? sceneMetaMap.get(sid) : {};
         const scOrder = sm.effective_order ?? null;
-        if (!isOrderAllowed(scOrder, maxOrder)) {
+        if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
           blockedCount += 1;
           out.push({ node_id: sid, error: 'blocked by spoiler gate' });
           continue;
@@ -884,9 +885,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const hydrateScene = (id) => {
       const item = Object.prototype.hasOwnProperty.call(textsData, id) ? textsData[id] : null;
       if (!item) return null;
-      const sm = sceneMetaMap.get(id) || {};
+      const hasMeta = sceneMetaMap.has(id);
+      const sm = hasMeta ? sceneMetaMap.get(id) : {};
       const scOrder = sm.effective_order ?? null;
-      if (!isOrderAllowed(scOrder, maxOrder)) return null;
+      if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) return null;
       const cleanText = stripMarkup(item.text);
       return {
         node_id: id,
@@ -1393,11 +1395,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       const id = String(nodeId || '').trim();
       const item = Object.prototype.hasOwnProperty.call(textsData, id) ? textsData[id] : null;
       if (!item) return null;
-      const sm = sceneMetaMap.get(id) || {};
+      const hasMeta = sceneMetaMap.has(id);
+      const sm = hasMeta ? sceneMetaMap.get(id) : {};
       const arc = arcMap.get(item.arc_id) || {};
       const scOrder = sm.effective_order ?? null;
       const maxOrder = resolveMaxOrder(rawMaxOrder);
-      if (!isOrderAllowed(scOrder, maxOrder)) {
+      if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
         return { blocked: true, order: scOrder, max_order: maxOrder };
       }
       const clean = stripMarkup(item.text);

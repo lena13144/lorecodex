@@ -86,9 +86,11 @@ function normalizeOrder(val) {
 function isOrderAllowed(order, maxOrder) {
   const limit = normalizeOrder(maxOrder);
   if (limit === null) return true;
-  if (order === null || order === undefined || order === '') return true;
+  // Null/undefined explicitly marks timeless worldbook/lore entries without a chapter order.
+  if (order === null || order === undefined) return true;
+  if (order === '') return false;
   const n = Number(order);
-  if (!Number.isFinite(n)) return true;
+  if (!Number.isFinite(n) || n <= 0) return false;
   return n <= limit;
 }
 

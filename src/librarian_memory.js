@@ -215,9 +215,13 @@ function matchLibrarianNotes(notes, queryText, { expandAliases = null, maxOrder 
   const maxOut = Math.max(1, limit);
   const hasGate = maxOrder !== null && maxOrder !== undefined;
   const direct = scored.slice(0, maxOut).map((x) => {
-    const trimmed = hasGate && (x.visibleRefs.length < (x.note.refs || []).length || x.visibleArcRefs.length < (x.note.arc_refs || []).length);
+    const trimmed =
+      hasGate &&
+      (x.visibleRefs.length < (x.note.refs || []).length || x.visibleArcRefs.length < (x.note.arc_refs || []).length);
     return {
       ...x.note,
+      // Redact both topic and summary when future refs were trimmed so mixed notes never leak spoiler titles.
+      topic: trimmed ? (x.visibleRefs[0]?.title || '已解锁相关线索') : x.note.topic,
       summary: trimmed ? '' : x.note.summary,
       refs: x.visibleRefs,
       arc_refs: x.visibleArcRefs,
@@ -238,8 +242,11 @@ function matchLibrarianNotes(notes, queryText, { expandAliases = null, maxOrder 
         const visibleRefs = filterRefsByOrder(target.refs || [], maxOrder);
         if (!visibleRefs.length) continue;
         const visibleArcRefs = filterRefsByOrder(target.arc_refs || [], maxOrder);
+        const linkedTrimmed =
+          hasGate &&
+          (visibleRefs.length < (target.refs || []).length || visibleArcRefs.length < (target.arc_refs || []).length);
         linkedCandidates.push({
-          note: target,
+          note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '' } : target,
           visibleRefs,
           visibleArcRefs,
           weight,

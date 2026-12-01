@@ -32,12 +32,12 @@ function createLangDetectors(corpusConfig) {
     {
       kw: /^(?:法语|法文|french)$/i,
       label: 'French',
-      re: /(?:[A-Za-z]*[\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017FœŒ]+[A-Za-z\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017FœŒ]*|\b(?:bonjour|merci|au\s+revoir|mademoiselle|monsieur|voil[àa])\b)/gi,
+      re: /(?:[\u00C0-\u00D6\u00D8-\u00F6\u00F8-\u017FœŒ]+|\b(?:bonjour|merci|au\s+revoir|mademoiselle|monsieur|voil[àa])\b)/gi,
     },
     {
       kw: /^(?:德语|德文|german)$/i,
       label: 'German',
-      re: /(?:[A-Za-z]*[äöüßÄÖÜ]+[A-Za-zäöüßÄÖÜ]*|\b(?:danke|guten|jawohl|auf\s+wiedersehen)\b)/gi,
+      re: /(?:[äöüßÄÖÜ]+|\b(?:danke|guten|jawohl|auf\s+wiedersehen)\b)/gi,
     },
     {
       kw: /^(?:意大利语|意大利文|意语|italian)$/i,
