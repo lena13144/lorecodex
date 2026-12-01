@@ -183,7 +183,7 @@ export async function fetchHealth() {
   return {
     ok: true,
     engine: 'lorecodex-browser',
-    version: '3.2.0',
+    version: '3.2.1',
     mode: getStorageTag(),
     boot_ms: 1,
     defaultCorpus: active?.id || 'demo-chronicles',
