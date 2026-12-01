@@ -135,7 +135,7 @@ npm run build:releases
 
 ---
 
-## Why no vector DB—and why the backend disappeared too
+## From Vector RAG to Pure Tree Search—and Back to Optional Cross-Fire
 
 This project did not start out trying to be vectorless or serverless. It started as a textbook vector RAG pipeline, and took almost every detour along the way:
 
@@ -145,6 +145,9 @@ This project did not start out trying to be vectorless or serverless. It started
    Inspired by PageIndex, we added an LLM-built three-level TOC, an alias table, and in-memory alias search—but kept the vector tool around just in case. After running it for a while, we checked the retrieval logs and had to laugh: once the tree and alias search were there, the model did not touch the vector tool in 99.9% of retrievals. The heaviest part of the stack was sitting completely idle.
 3. **Stage 3: Drop vectors, then realize the backend isn't needed either.**  
    The moment we deleted the vector layer, it clicked: everything left (`tree_index.json`, `tree_texts.json`, alias search, multi-turn tool calls) was just JSON and string operations. There was no real reason to make desktop and mobile users keep a `127.0.0.1:5240` server alive for that. So we moved the whole pipeline—building (GB18030 decoding, `.epub` extraction, parallel LLM indexing with checkpoints), search, retrieval agent, and workbench—straight into the browser on IndexedDB. Along the way we also removed the early guardrails we had put on the model: no hardcoded `max_tokens`, no disabled thinking, parallel first-turn tool calls, and batched `read_scene`. Give the model a clean table of contents and a fast search tool, and let it look things up itself.
+4. **Stage 4 (v3.2): We never opposed vectors—only losing the source text.**  
+   After months on multi-million-character corpora, two real needs surfaced: low-RPM or non-tool-calling relays needed a fast single-turn mode, while multi-turn agents occasionally spent extra turns guessing literal keywords for fuzzy or paraphrased memories—yet blindly injecting Turn-0 vectors caused anchoring noise.  
+   So we settled on a clean division of labor: **keep the narrative TOC tree and lossless full scenes as the backbone, and bring back vectors and reranking strictly as optional lenses**. Compact Int8 TOC vectors (never chunking source text), Domain-Trie BM25F, full-text grep snippets, and optional full-body Cross-Encoder Rerank now power Cross-Fire 2.0—driving tool-free single-turn `low-cost` mode (~90% fewer tokens) and serving as an on-demand `crossfire_search` tool for `agent` mode without Turn-0 noise. By now, LoreCodex has grown into a dedicated **lossless source-text memory database and retrieval agent** for long-form roleplay: summaries and guides for orientation, and verbatim original scenes whenever it counts.
 
 ## Inspiration & Acknowledgements
 
