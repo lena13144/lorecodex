@@ -715,9 +715,11 @@ function normalizeOrder(val) {
 function isOrderAllowed(order, maxOrder) {
     const limit = normalizeOrder(maxOrder);
     if (limit === null) return true;
-    if (order === null || order === undefined || order === '') return true;
+    // Null/undefined explicitly marks timeless worldbook/lore entries without a chapter order.
+    if (order === null || order === undefined) return true;
+    if (order === '') return false;
     const n = Number(order);
-    if (!Number.isFinite(n)) return true;
+    if (!Number.isFinite(n) || n <= 0) return false;
     return n <= limit;
 }
 
@@ -1209,8 +1211,17 @@ export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases =
     const maxOut = Math.max(1, limit);
     const hasGate = maxOrder !== null && maxOrder !== undefined;
     const direct = scored.slice(0, maxOut).map((x) => {
-        const trimmed = hasGate && (x.visibleRefs.length < (x.note.refs || []).length || x.visibleArcRefs.length < (x.note.arc_refs || []).length);
-        return { ...x.note, summary: trimmed ? '' : x.note.summary, refs: x.visibleRefs, arc_refs: x.visibleArcRefs, _score: x.score };
+        const trimmed =
+            hasGate &&
+            (x.visibleRefs.length < (x.note.refs || []).length || x.visibleArcRefs.length < (x.note.arc_refs || []).length);
+        return {
+            ...x.note,
+            topic: trimmed ? (x.visibleRefs[0]?.title || '已解锁相关线索') : x.note.topic,
+            summary: trimmed ? '' : x.note.summary,
+            refs: x.visibleRefs,
+            arc_refs: x.visibleArcRefs,
+            _score: x.score,
+        };
     });
     if (direct.length > 0 && direct.length < maxOut) {
         const pickedIds = new Set(direct.map((n) => n.id));
@@ -1228,7 +1239,16 @@ export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases =
                 const visibleArcRefs = !hasGate
                     ? target.arc_refs || []
                     : (target.arc_refs || []).filter((a) => isOrderAllowed(a.order, maxOrder));
-                linkedCandidates.push({ note: target, visibleRefs, visibleArcRefs, weight, fromTopic: src.topic });
+                const linkedTrimmed =
+                    hasGate &&
+                    (visibleRefs.length < (target.refs || []).length || visibleArcRefs.length < (target.arc_refs || []).length);
+                linkedCandidates.push({
+                    note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '' } : target,
+                    visibleRefs,
+                    visibleArcRefs,
+                    weight,
+                    fromTopic: src.topic,
+                });
                 pickedIds.add(targetId);
             }
         }
@@ -1883,6 +1903,7 @@ export async function buildBrowserTocVectorIndex(pack, embedCfg = {}, { batchSiz
     const size = Math.min(Math.max(Number(batchSize) || 32, 1), 64);
     let dims = existing && existing.model === model && kept.length > 0 ? Number(existing.dims) || 0 : 0;
     const newlyBuilt = [];
+    let batchesSinceSave = 0;
     for (let i = 0; i < todo.length; i += size) {
         if (signal?.aborted) break;
         const batch = todo.slice(i, i + size);
@@ -1898,6 +1919,20 @@ export async function buildBrowserTocVectorIndex(pack, embedCfg = {}, { batchSiz
                 hash: batch[j].hash,
                 q8: quantizeUnitVectorToBase64(v),
             });
+        }
+        batchesSinceSave += 1;
+        if (batchesSinceSave >= 2 && i + size < todo.length) {
+            // Checkpoint progress incrementally so a crash/abort does not lose paid embeddings.
+            const partialIdx = {
+                version: 1,
+                model,
+                dims,
+                updatedAt: new Date().toISOString(),
+                items: [...kept, ...newlyBuilt],
+            };
+            pack.tocVectors = partialIdx;
+            await idbSaveTocVectors(cid, partialIdx).catch(() => {});
+            batchesSinceSave = 0;
         }
         if (typeof onProgress === 'function') {
             onProgress({
@@ -2002,16 +2037,32 @@ function parseZipEntries(bytes) {
         ptr += 46 + nameLen + extraLen + commentLen;
     }
 
+    const MAX_ENTRY_UNCOMP_BYTES = 20 * 1024 * 1024;
+    const MAX_TOTAL_UNCOMP_BYTES = 200 * 1024 * 1024;
+    let totalReadUncompBytes = 0;
+
     const readEntryBytes = async (entry) => {
+        if (entry.uncompSize > MAX_ENTRY_UNCOMP_BYTES) {
+            throw new Error(`EPUB 条目过大（>${Math.round(MAX_ENTRY_UNCOMP_BYTES / 1048576)}MB），已拒绝解压: ${entry.name}`);
+        }
         const lh = entry.localHeaderOffset;
         if (view.getUint32(lh, true) !== 0x04034b50) throw new Error(`损坏的 ZIP 条目: ${entry.name}`);
         const lNameLen = view.getUint16(lh + 26, true);
         const lExtraLen = view.getUint16(lh + 28, true);
         const dataStart = lh + 30 + lNameLen + lExtraLen;
         const rawSlice = bytes.subarray(dataStart, dataStart + entry.compSize);
-        if (entry.method === 0) return rawSlice;
-        if (entry.method === 8) return await inflateRawBytes(rawSlice);
-        throw new Error(`不支持的 EPUB 压缩算法 method=${entry.method}`);
+        let out;
+        if (entry.method === 0) out = rawSlice;
+        else if (entry.method === 8) out = await inflateRawBytes(rawSlice);
+        else throw new Error(`不支持的 EPUB 压缩算法 method=${entry.method}`);
+        if (out.byteLength > MAX_ENTRY_UNCOMP_BYTES) {
+            throw new Error(`EPUB 条目解压后超出大小限制（>${Math.round(MAX_ENTRY_UNCOMP_BYTES / 1048576)}MB）: ${entry.name}`);
+        }
+        totalReadUncompBytes += out.byteLength;
+        if (totalReadUncompBytes > MAX_TOTAL_UNCOMP_BYTES) {
+            throw new Error(`EPUB 总解压体积超出安全上限（>${Math.round(MAX_TOTAL_UNCOMP_BYTES / 1048576)}MB）`);
+        }
+        return out;
     };
 
     return { entries, readEntryBytes };
@@ -2949,6 +3000,23 @@ export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '
             throw new Error('不能将完整 .lorepack.json 书库包直接追加到现有书库，请作为新书库导入');
         }
         const packId = String(corpusId || parsed.id || parsed.indexData.corpus_id || 'imported-pack').trim();
+        // Validate order fields on imported lorepacks so malformed non-numeric values cannot bypass spoiler gating.
+        for (const a of parsed.indexData.arcs || []) {
+            if (a && a.order !== null && a.order !== undefined) {
+                const n = Number(a.order);
+                if (a.order === '' || !Number.isFinite(n) || n <= 0) {
+                    throw new Error(`导入失败：篇章「${a.title || a.arc_id || '?'}」包含非法章节序 order=${JSON.stringify(a.order)}`);
+                }
+            }
+            for (const s of a?.scenes || []) {
+                if (s && s.order !== null && s.order !== undefined) {
+                    const n = Number(s.order);
+                    if (s.order === '' || !Number.isFinite(n) || n <= 0) {
+                        throw new Error(`导入失败：场景「${s.title || s.node_id || '?'}」包含非法章节序 order=${JSON.stringify(s.order)}`);
+                    }
+                }
+            }
+        }
         return {
             id: packId,
             config: normalizeCorpusConfig(parsed.config || { id: packId, name: name || parsed.indexData.corpus_name || packId }, packId),
@@ -3683,11 +3751,12 @@ export function createBrowserTreeAgent(pack) {
         const id = String(nodeId || '').trim();
         const item = textsData[id];
         if (!item) return null;
-        const sm = sceneMetaMap.get(id) || {};
+        const hasMeta = sceneMetaMap.has(id);
+        const sm = hasMeta ? sceneMetaMap.get(id) : {};
         const arc = arcMap.get(item.arc_id) || {};
         const scOrder = sm.effective_order ?? null;
         const maxOrder = resolveMaxOrder(rawMaxOrder);
-        if (!isOrderAllowed(scOrder, maxOrder)) {
+        if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
             return { blocked: true, order: scOrder, max_order: maxOrder };
         }
         const clean = stripMarkup(item.text);
@@ -3857,7 +3926,7 @@ export function createBrowserTreeAgent(pack) {
         };
     }
 
-    async function callChat({ base, key, model, messages, tools, maxTokens, temperature, reasoningEffort, stream = true, onDelta = null }) {
+    async function callChat({ base, key, model, messages, tools, maxTokens, temperature, reasoningEffort, stream = true, onDelta = null, signal = null }) {
         const cleanBase = String(base || '')
             .trim()
             .replace(/\/+$/, '')
@@ -3878,14 +3947,21 @@ export function createBrowserTreeAgent(pack) {
         // stream=true: SSE assembled back into one message, idle timeout instead of a total timeout.
         const maxAttempts = 2;
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
+            if (signal?.aborted) throw new Error('检索请求已中止');
             try {
-                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, stream: stream !== false, idleMs: 90000, onDelta });
+                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, stream: stream !== false, idleMs: 90000, signal, onDelta });
             } catch (err) {
+                if (signal?.aborted) throw err;
                 const status = Number(err?.status) || 0;
                 const isTransient = [429, 502, 503, 504].includes(status);
                 if (isTransient && attempt + 1 < maxAttempts) {
                     const waitMs = err.retryAfterMs ? Math.min(5000, Math.max(500, err.retryAfterMs)) : 1500;
-                    await new Promise((r) => setTimeout(r, waitMs));
+                    await new Promise((resolve, reject) => {
+                        if (signal?.aborted) { reject(new Error('检索请求已中止')); return; }
+                        const onAbort = () => { clearTimeout(tm); reject(new Error('检索请求已中止')); };
+                        const tm = setTimeout(() => { signal?.removeEventListener?.('abort', onAbort); resolve(); }, waitMs);
+                        signal?.addEventListener?.('abort', onAbort, { once: true });
+                    });
                     continue;
                 }
                 throw err && err.status ? new Error(`LLM ${err.message.slice(0, 170)}`) : err;
@@ -3893,7 +3969,7 @@ export function createBrowserTreeAgent(pack) {
         }
     }
 
-    async function searchLowCost(payload, apiCfg, { onProgress = null, t0, maxOrder, maxScenes, pov, visibleArcs }) {
+    async function searchLowCost(payload, apiCfg, { onProgress = null, signal = null, t0, maxOrder, maxScenes, pov, visibleArcs }) {
         const query = String(payload.query || '').trim();
         const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
         const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
@@ -3963,7 +4039,7 @@ export function createBrowserTreeAgent(pack) {
                         embedKey: apiCfg.embedKey || '',
                         chatKey: apiCfg.chatKey || '',
                         embedModel,
-                    });
+                    }, { signal });
                     if (qVec && (!vecIdx.dims || qVec.length === vecIdx.dims)) {
                         const scored = [];
                         for (const it of vecIdx.items) {
@@ -4121,6 +4197,7 @@ export function createBrowserTreeAgent(pack) {
             reasoningEffort: apiCfg.reasoningEffort,
             stream: apiCfg.llmStream !== false,
             onDelta: typeof onProgress === 'function' ? (d) => onProgress({ turn: 1, ...d }) : null,
+            signal,
         });
 
         const rawAnswer = String(res?.choices?.[0]?.message?.content || res?.message?.content || '').trim();
@@ -4154,7 +4231,7 @@ export function createBrowserTreeAgent(pack) {
                         arc_id: rec.arc_id || key,
                         title: rec.arc_title || arcObj.title || rec.title,
                         category: rec.series || arcObj.series || arcObj.category || '',
-                        description: String(arcObj.summary || '').slice(0, 140),
+                        description: String(arcObj.description || arcObj.summary || '').slice(0, 140),
                         lines: [],
                     });
                 }
@@ -4231,7 +4308,7 @@ export function createBrowserTreeAgent(pack) {
         };
     }
 
-    async function search(payload, apiCfg, { onProgress = null } = {}) {
+    async function search(payload, apiCfg, { onProgress = null, signal = null } = {}) {
         const t0 = Date.now();
         const maxOrder = resolveMaxOrder(payload.maxOrder);
         const maxTurns = Math.min(Math.max(Number(payload.maxTurns) || 8, 2), 12);
@@ -4253,7 +4330,7 @@ export function createBrowserTreeAgent(pack) {
 
         const retrievalMode = String(payload.retrievalMode || apiCfg?.retrievalMode || 'agent').trim().toLowerCase();
         if (retrievalMode === 'low-cost') {
-            return searchLowCost(payload, apiCfg, { onProgress, t0, maxOrder, maxScenes, pov, visibleArcs });
+            return searchLowCost(payload, apiCfg, { onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs });
         }
         const visibleSeriesList = buildSeriesListFromVisible(visibleArcs, maxOrder);
 
@@ -4422,7 +4499,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                         embedKey: apiCfg.embedKey || '',
                         chatKey: apiCfg.chatKey || '',
                         embedModel,
-                    });
+                    }, { signal });
                     if (qVec && (!vecIdx.dims || qVec.length === vecIdx.dims)) {
                         const scored = [];
                         for (const it of vecIdx.items) {
@@ -4729,6 +4806,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
                 stream: apiCfg.llmStream !== false,
                 onDelta: onProgress ? (d) => onProgress({ turn, ...d }) : null,
+                signal,
             });
             const reqMs = Date.now() - tReq;
             if (resp?.usage) {
@@ -4803,6 +4881,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
                 stream: apiCfg.llmStream !== false,
                 onDelta: onProgress ? (d) => onProgress({ turn: maxTurns + 1, ...d }) : null,
+                signal,
             });
             const finalMs = Date.now() - tFinal;
             if (finalResp?.usage) {
@@ -4932,7 +5011,8 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
             }
         }
 
-        const guide = (parsed && typeof parsed.guide === 'string' ? parsed.guide : rawAnswer).trim();
+        // Do not inject unparsed raw LLM prose as a verified guide when JSON parsing fails.
+        const guide = parsed && typeof parsed.guide === 'string' ? parsed.guide.trim() : '';
         let savedMemory = null;
         const forcedFinal = steps.some((s) => s.kind === 'final_forced');
         if (finalScenes.length > 0 && payload.disableMemoryWrite !== true) {
@@ -5427,9 +5507,11 @@ function createChatStreamAccumulator(onDelta) {
                     if (!tc) continue;
                     let idx = Number.isInteger(tc.index) ? tc.index : -1;
                     if (idx < 0) {
-                        // Some relays omit `index`: a new id starts a new call, otherwise append to the last one.
+                        // Some relays omit `index`: a new id or new function name starts a new call, otherwise append to the last one.
                         const last = tools.length - 1;
-                        idx = last < 0 || (tc.id && tools[last].id && tools[last].id !== tc.id) ? tools.length : last;
+                        const newId = tc.id && tools[last]?.id && tools[last].id !== tc.id;
+                        const newFn = !tc.id && tc.function?.name && tools[last]?.function?.name;
+                        idx = last < 0 || newId || newFn ? tools.length : last;
                     }
                     const slot = tools[idx] || (tools[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } });
                     if (tc.id) slot.id = tc.id;

@@ -721,14 +721,14 @@ function renderLastPreview(cfg) {
     );
 }
 
-async function executeTreeSearchRequest(cfg, payload, { onProgress = null } = {}) {
+async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null } = {}) {
     const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
         const localAgent = await getLocalAgent(cid);
         if (!localAgent) {
             throw new Error(`内置免服务端引擎中尚未导入书库 "${cid || '空'}"，请在下方「免服务端内置书库管理」导入小说或世界书`);
         }
-        const out = await localAgent.search(payload, buildApiConfig(cfg), { onProgress });
+        const out = await localAgent.search(payload, buildApiConfig(cfg), { onProgress, signal });
         const run = await idbRecordRun(payload, out).catch(() => null);
         return run ? { ...out, run_id: run.id } : out;
     }
@@ -737,6 +737,7 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null } = {}
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
+        signal: signal || undefined,
     });
     if (!resp.ok) {
         const errBody = await resp.json().catch(() => ({}));
@@ -745,7 +746,13 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null } = {}
     return await resp.json();
 }
 
-async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '' }) {
+function escapeClosingXmlTag(text, xmlTag) {
+    const safeTag = String(xmlTag || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    if (!safeTag) return String(text || '');
+    return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
+}
+
+async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '' }) {
     const depth = normalizeDepth(cfg.depth);
     const recentChat = collectRecentChat(chat, cfg.recentTurns || 5);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
@@ -767,11 +774,15 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             },
             maxScenes: normalizeMaxScenes(cfg.maxScenes),
             maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            maxOrder: maxOrder || undefined,
+            maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
-        }, { onProgress: updateRetrievalProgress });
+        }, { onProgress: updateRetrievalProgress, signal });
     } catch (err) {
+        if (signal?.aborted) {
+            clear();
+            return;
+        }
         const errMsg = err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
         clear();
@@ -789,6 +800,12 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
         };
         renderLastPreview(cfg);
         if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
+        return;
+    }
+    // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
+    const currentChatId = getContext()?.chatId ?? '';
+    if (signal?.aborted || (chatIdAtStart && currentChatId && currentChatId !== chatIdAtStart)) {
+        clear();
         return;
     }
     const scenes = Array.isArray(data.scenes) ? data.scenes : [];
@@ -851,7 +868,9 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
     const framing = getEffectiveFraming(activeMeta, cfg);
     const spoilerNote = data.max_order ? `\n【防剧透进度锁定】当前仅解锁至进度序 <= ${data.max_order} 的已知章节，请严守角色当下认知边界。` : '';
 
-    const promptText = `<${framing.xmlTag}>\n${framing.header}\n${framing.priorityRule}${spoilerNote}${guideBlock}${outlineBlock}${profBlock}${sceneBlock}${chunkBlock}${relBlock}\n</${framing.xmlTag}>`;
+    const rawBody = `${framing.header}\n${framing.priorityRule}${spoilerNote}${guideBlock}${outlineBlock}${profBlock}${sceneBlock}${chunkBlock}${relBlock}`;
+    const safeBody = escapeClosingXmlTag(rawBody, framing.xmlTag);
+    const promptText = `<${framing.xmlTag}>\n${safeBody}\n</${framing.xmlTag}>`;
 
     lastInjectionSnapshot = {
         corpus_id: data.corpus_id || corpusId,
@@ -900,18 +919,27 @@ function buildRetrievalInput(chat) {
 }
 
 let loreRagRunning = false;
+let activeRetrievalAbort = null;
+const RETRIEVAL_TIMEOUT_MS = 90000;
 async function runLoreRetrieval(chat) {
     const cfg = getSettings();
     if (!cfg.enabled) { clearInjection(cfg); return; }
     if (loreRagRunning) {
-        // 上一轮还没结束：不要让旧注入跟着这次生成走。
+        // Abort stale in-flight retrieval instead of silently dropping the new turn.
+        if (activeRetrievalAbort) {
+            try { activeRetrievalAbort.abort(); } catch (_) {}
+        }
         clearInjection(cfg);
         return;
     }
     loreRagRunning = true;
+    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    activeRetrievalAbort = ctrl;
+    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), RETRIEVAL_TIMEOUT_MS) : null;
     const clear = () => clearInjection(cfg);
     try {
         const ctx = getContext();
+        const chatIdAtStart = ctx?.chatId ?? '';
         // 读原始聊天记录：interceptor 传入的 chat 已套用仅作用于提示词的正则并拼入附件，内容和用户原话不一定一致。
         const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
         const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs);
@@ -927,7 +955,7 @@ async function runLoreRetrieval(chat) {
         }
         lastRetrievalCache = null;
         startRetrievalProgress(cfg);
-        await runTreeRetrieval(cfg, ctx, msgs, { query, onDemand, sessionRecall, clear, cacheKey });
+        await runTreeRetrieval(cfg, ctx, msgs, { query, onDemand, sessionRecall, clear, cacheKey, signal: ctrl?.signal || null, chatIdAtStart });
     } catch (err) {
         console.warn('[LoreCodex] retrieval failed:', err);
         lastRetrievalCache = null;
@@ -947,6 +975,8 @@ async function runLoreRetrieval(chat) {
         };
         renderLastPreview(cfg);
     } finally {
+        if (timeoutId) clearTimeout(timeoutId);
+        if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
         stopRetrievalProgress();
         loreRagRunning = false;
     }
@@ -1181,7 +1211,11 @@ jQuery(async () => {
         updateBindingButton();
     };
 
+    let unboundBaseline = null;
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        if (activeRetrievalAbort) {
+            try { activeRetrievalAbort.abort(); } catch (_) {}
+        }
         clearInjection(cfg);
         lastInjectionSnapshot = null;
         lastRetrievalCache = null;
@@ -1189,9 +1223,21 @@ jQuery(async () => {
         const charKey = getActiveCharKey();
         const b = charKey ? cfg.charBindings?.[charKey] : null;
         if (b) {
+            if (!unboundBaseline) {
+                unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
+            }
             if (b.corpus !== undefined) cfg.corpus = b.corpus;
             if (b.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(b.maxOrder);
             if (b.pov !== undefined) cfg.pov = b.pov;
+            saveSettingsDebounced();
+            syncUiFromCfg();
+            renderStaticLlmWidget();
+        } else if (unboundBaseline) {
+            // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
+            cfg.corpus = unboundBaseline.corpus;
+            cfg.maxOrder = unboundBaseline.maxOrder;
+            cfg.pov = unboundBaseline.pov;
+            unboundBaseline = null;
             saveSettingsDebounced();
             syncUiFromCfg();
             renderStaticLlmWidget();
@@ -1237,6 +1283,11 @@ jQuery(async () => {
         returns: '防剧透章节序上限',
         callback: (_args, value) => {
             const raw = String(value || '').trim().toLowerCase();
+            if (!raw) {
+                const msg = cfg.maxOrder > 0 ? `序 <= ${cfg.maxOrder}` : '已关闭（全库开放）';
+                toastr.info(`LoreCodex 当前防剧透上限：${msg}`);
+                return String(cfg.maxOrder);
+            }
             cfg.maxOrder = raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw);
             saveSettingsDebounced();
             syncUiFromCfg();

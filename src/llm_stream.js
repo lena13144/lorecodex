@@ -213,9 +213,11 @@ function createChatStreamAccumulator(onDelta) {
                     if (!tc) continue;
                     let idx = Number.isInteger(tc.index) ? tc.index : -1;
                     if (idx < 0) {
-                        // Some relays omit `index`: a new id starts a new call, otherwise append to the last one.
+                        // Some relays omit `index`: a new id or new function name starts a new call, otherwise append to the last one.
                         const last = tools.length - 1;
-                        idx = last < 0 || (tc.id && tools[last].id && tools[last].id !== tc.id) ? tools.length : last;
+                        const newId = tc.id && tools[last]?.id && tools[last].id !== tc.id;
+                        const newFn = !tc.id && tc.function?.name && tools[last]?.function?.name;
+                        idx = last < 0 || newId || newFn ? tools.length : last;
                     }
                     const slot = tools[idx] || (tools[idx] = { id: '', type: 'function', function: { name: '', arguments: '' } });
                     if (tc.id) slot.id = tc.id;
