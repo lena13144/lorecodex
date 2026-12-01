@@ -180,7 +180,7 @@ export async function fetchHealth() {
   return {
     ok: true,
     engine: 'lorecodex-browser',
-    version: '3.1.0',
+    version: '3.1.1',
     mode: getStorageTag(),
     boot_ms: 1,
     defaultCorpus: active?.id || 'demo-chronicles',

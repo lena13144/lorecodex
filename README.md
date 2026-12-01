@@ -127,10 +127,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v3.1.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v3.1.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v3.1.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v3.1.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v3.1.1.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v3.1.1.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v3.1.1.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v3.1.1.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 
@@ -184,8 +184,10 @@ dsh plugin --profile web add "github:lena13144/lorecodex"
 如果你需要脱离酒馆在浏览器里使用工作台（`http://127.0.0.1:5240`）、绕过部分中转站的浏览器 CORS 限制，或者把书库存在本地磁盘 `corpora/` 下供 MCP 和酒馆共享：
 
 ```bash
-# 启动独立 HTTP 服务（局域网访问可加 --host 0.0.0.0）
+# 启动独立 HTTP 服务（仅本机 127.0.0.1；若需局域网绑定 --host 0.0.0.0 必须同时配置 --token 或 API_TOKEN 环境变量）
 node src/server.js
+# 局域网安全启动示例：
+# API_TOKEN=your-secret-token node src/server.js --host 0.0.0.0
 
 # 命令行离线切树（自带网页/MediaWiki 噪声清洗与预检；支持 --h1-is-volume / --strip-block / --allow-noisy）
 python3 builders/build_novel.py --input path/to/novel.txt --corpus-id my-novel --name "我的小说" --no-llm
