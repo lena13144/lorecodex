@@ -272,21 +272,20 @@ function renderCoverSheet(sheet) {
       <span>LoreCodex v3.0 · 模型 ${esc(state.modelName)}</span>
     </div>
     <div class="cover-hero">
-      <h1 class="book-h1" style="font-size:28px;">${esc(corpusName())}</h1>
-      <p class="prose" style="max-width:560px;margin:8px auto 0;text-align:center;color:var(--ink-soft);font-size:14px;">${esc(desc)}</p>
-      <div class="cover-ornament"></div>
+      <h1 class="book-h1">${esc(corpusName())}</h1>
+      <p class="cover-desc">${esc(desc)}</p>
 
-      <div class="kpi-grid">
-        <div class="kpi-card"><div class="kpi-val">${Number(st.arcs) || 0}</div><div class="kpi-lbl">收录篇章卷宗</div></div>
-        <div class="kpi-card"><div class="kpi-val">${Number(totalScenes) || 0}</div><div class="kpi-lbl">无截断原场景幕</div></div>
-        <div class="kpi-card"><div class="kpi-val">${fmtChars(st.total_chars || 0)}</div><div class="kpi-lbl">典籍总字数</div></div>
-        <div class="kpi-card"><div class="kpi-val">${Number(llmScenes) || 0}/${Number(totalScenes) || 0}</div><div class="kpi-lbl">LLM 智能目录覆盖</div></div>
+      <div class="cover-meta-line">
+        <span><strong>${Number(st.arcs) || 0}</strong> 卷宗</span>
+        <span><strong>${Number(totalScenes) || 0}</strong> 场景幕</span>
+        <span><strong>${fmtChars(st.total_chars || 0)}</strong> 总字数</span>
+        <span><strong>${Number(llmScenes) || 0}/${Number(totalScenes) || 0}</strong> 智能目录</span>
       </div>
 
       <div class="quick-actions">
         ${firstArc ? `<button id="covReadBtn" class="btn-seal">开始阅读</button>` : ''}
-        <button id="covUpgradeBtn" class="${pendingLlm > 0 && !firstArc ? 'btn-seal' : ''}">${esc(llmBtnLabel)}</button>
-        <button id="covManageBtn" class="btn-ghost" title="管理全部书库、导出或删除">管理 / 删除书库</button>
+        <button id="covUpgradeBtn" class="${pendingLlm > 0 && !firstArc ? 'btn-seal' : 'text-action'}">${esc(llmBtnLabel)}</button>
+        <button id="covManageBtn" class="text-action" title="管理全部书库、导出或删除">管理书库</button>
       </div>
 
       <div class="vol-grid">${cards}</div>
@@ -320,12 +319,12 @@ function renderArcOverviewSheet(sheet, arc) {
       return `
       <div class="arc-scene-card ${cls}" data-nid="${esc(s.node_id)}">
         <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:4px;flex-wrap:wrap;">
-          <span style="font-family:var(--heading-font);font-weight:700;font-size:14.5px;">第 ${i + 1} 幕 · ${esc(s.title || s.group_title)}</span>
-          <span style="font-family:var(--mono);font-size:11px;color:var(--ink-muted);display:flex;gap:5px;align-items:center;">
+          <span style="font-family:var(--heading-font);font-weight:700;font-size:var(--text-body);">第 ${i + 1} 幕 · ${esc(s.title || s.group_title)}</span>
+          <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;display:flex;gap:6px;align-items:center;">
             ${tones}${stamp} ${esc(s.node_id)} · ${Number(s.chars) || 0} 字
           </span>
         </div>
-        <div style="font-size:12.5px;line-height:1.6;color:var(--ink-soft);">${esc(s.summary)}</div>
+        <div style="font-size:var(--text-ui);line-height:1.65;color:var(--ink-soft);">${esc(s.summary)}</div>
       </div>
     `;
     })
@@ -396,15 +395,15 @@ async function renderSingleSceneSheet(sheet, nid, arc, seq = ++stageRenderSeq) {
         <span><a href="javascript:void(0)" id="crumbArc" style="color:var(--ink-soft);text-decoration:none;">${esc(sc.category)} · ${esc(sc.arc_title)}</a></span>
         <span>${idx >= 0 ? `第 ${idx + 1} / ${scenes.length} 幕 · ` : ''}节点 ${esc(sc.node_id)} · ${Number(sc.chars) || 0} 字</span>
       </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:6px;flex-wrap:wrap;">
-        <span style="font-family:var(--mono);font-size:11.5px;color:var(--ink-muted);">${sc.order != null ? `ORDER ${esc(sc.order)} · ` : ''}GROUP ${esc(sc.group)} ${sc.group_title && sc.group_title !== sc.group ? '· ' + esc(sc.group_title) : ''}</span>
-        <div style="display:flex;gap:6px;align-items:center;">
-          ${tones}${stamp}
+      <h1 class="book-h1">${esc(sc.title)}</h1>
+      <div class="scene-meta-line">
+        <span>${sc.order != null ? `序 ${esc(sc.order)} · ` : ''}分组 ${esc(sc.group)}${sc.group_title && sc.group_title !== sc.group ? ' · ' + esc(sc.group_title) : ''}${tones ? ' · ' + tones : ''}</span>
+        <div style="display:flex;gap:8px;align-items:center;">
+          ${stamp}
           ${parentArc ? `<button id="switchContBtn" class="btn-sm">连读整卷</button>` : ''}
         </div>
       </div>
-      <h1 class="book-h1">${esc(sc.title)}</h1>
-      ${sc.summary ? `<div class="colophon-box" style="margin-top:12px;"><strong>幕要：</strong>${esc(sc.summary)}</div>` : '<div style="height:10px;"></div>'}
+      ${sc.summary ? `<div class="colophon-box"><strong>幕要：</strong>${esc(sc.summary)}</div>` : ''}
 
       <div id="hitNavBar" class="hit-nav-bar">
         <span id="hitNavLabel">命中 0 处</span>
@@ -556,14 +555,14 @@ function renderDossierSheet(sheet) {
       return `
       <div class="excerpt-block" id="dossier-scene-${esc(s.node_id)}">
         <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
-          <span style="font-family:var(--mono);font-size:11px;color:var(--ink-muted);">摘录 ${idx + 1} · 节点 ${esc(s.node_id)} · ${esc(s.category)}${s.order != null ? ` · 序${esc(s.order)}` : ''} · ${Number(s.chars) || 0} 字 ${tones} ${povNote}</span>
+          <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;">摘录 ${idx + 1} · 节点 ${esc(s.node_id)} · ${esc(s.category)}${s.order != null ? ` · 序 ${esc(s.order)}` : ''} · ${Number(s.chars) || 0} 字${tones ? ' · ' + tones : ''} ${povNote}</span>
           <div style="display:flex;gap:6px;">
             <button class="dos-open-scene btn-sm" data-nid="${esc(s.node_id)}" data-aid="${esc(s.arc_id)}">单幕阅读</button>
             <button class="dos-open-arc btn-sm" data-aid="${esc(s.arc_id)}">连读整卷 →</button>
           </div>
         </div>
         <h2 class="chapter-break-title" style="margin-bottom:4px;">${esc(s.title)}</h2>
-        <div style="font-size:12px;color:var(--ink-muted);margin-bottom:14px;">出处：[${esc(s.arc_id)}] ${esc(s.arc_title)}</div>
+        <div style="font-size:var(--text-meta);color:var(--ink-muted);margin-bottom:14px;">出处：[${esc(s.arc_id)}] ${esc(s.arc_title)}</div>
         <div class="prose">${formatProse(s.text)}</div>
       </div>
     `;

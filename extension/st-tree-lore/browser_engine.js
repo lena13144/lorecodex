@@ -1,9 +1,690 @@
 const IDB_NAME = 'lorecodex_browser_store_v2';
-const IDB_VERSION = 3;
+const IDB_VERSION = 4;
 const IDB_LEGACY_STORE = 'corpora';
 const IDB_CORPUS_META_STORE = 'corpora_meta';
 const IDB_CORPUS_TEXTS_STORE = 'corpora_texts';
 const IDB_META_STORE = 'runtime_meta';
+const IDB_ST_CACHE_STORE = 'st_files_cache';
+
+const ST_FILES_PREFIX = 'lorecodex__';
+const ST_MANIFEST_NAME = `${ST_FILES_PREFIX}manifest.json`;
+const ST_CORPUS_ID_RE = /^[a-z0-9][a-z0-9_-]{0,47}$/i;
+const ST_RESERVED_IDS = new Set(['__proto__', 'constructor', 'prototype']);
+const ST_SAFE_FILENAME_RE = /^lorecodex__[a-z0-9_.-]+\.json$/i;
+const ST_USER_FILE_PATH_RE = /^\/?user\/files\/(lorecodex__[a-z0-9_.-]+\.json)$/i;
+const ST_HOT_CACHE_MAX_BYTES = 64 * 1024 * 1024;
+const ST_HOT_CACHE_TRIM_THROTTLE_MS = 5000;
+
+let browserStorageMode = 'idb'; // 'idb' | 'st-files'
+let stStorageConfig = { baseUrl: '', getHeaders: null };
+let cachedCsrfToken = null;
+let cachedCsrfPreferred = false;
+let stManifestLock = Promise.resolve();
+let stPreferredDeleteFormat = null;
+let stLastCacheTrimAt = 0;
+const stSavedTextsRefMap = new Map();
+const stHotCacheMem = new Map();
+
+function computeTextsFingerprint(textsData) {
+    if (!textsData || typeof textsData !== 'object') return '0:0:0';
+    const keys = Object.keys(textsData);
+    let totalChars = 0;
+    let hash = 2166136261;
+    for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const v = textsData[k];
+        const txt = typeof v === 'string' ? v : (typeof v?.text === 'string' ? v.text : '');
+        totalChars += txt.length;
+        // Sample head/mid/tail so in-place edits of equal length still invalidate the fingerprint.
+        const sample = `${k}:${txt.length}:${txt.slice(0, 24)}:${txt.slice(Math.floor(txt.length / 2), Math.floor(txt.length / 2) + 24)}:${txt.slice(-24)}`;
+        for (let j = 0; j < sample.length; j++) {
+            hash ^= sample.charCodeAt(j);
+            hash = Math.imul(hash, 16777619);
+        }
+    }
+    return `${keys.length}:${totalChars}:${(hash >>> 0).toString(16)}`;
+}
+
+export function normalizeBrowserStorageMode(mode) {
+    return String(mode || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb';
+}
+
+export function getBrowserStorageMode() {
+    return browserStorageMode;
+}
+
+export function setBrowserStorageMode(mode, opts = {}) {
+    const next = normalizeBrowserStorageMode(mode);
+    if (next !== browserStorageMode) {
+        stSavedTextsRefMap.clear();
+        stHotCacheMem.clear();
+        cachedCsrfToken = null;
+        cachedCsrfPreferred = false;
+        stPreferredDeleteFormat = null;
+    }
+    browserStorageMode = next;
+    if (opts && typeof opts === 'object') {
+        if (typeof opts.baseUrl === 'string') {
+            stStorageConfig.baseUrl = opts.baseUrl.trim().replace(/\/+$/, '');
+        }
+        if (typeof opts.getHeaders === 'function' || opts.getHeaders === null) {
+            stStorageConfig.getHeaders = opts.getHeaders;
+        }
+    }
+    return browserStorageMode;
+}
+
+function isValidStCorpusId(id) {
+    const cid = String(id || '').trim();
+    return ST_CORPUS_ID_RE.test(cid) && !ST_RESERVED_IDS.has(cid.toLowerCase());
+}
+
+function assertValidStCorpusId(id) {
+    const cid = String(id || '').trim();
+    if (!isValidStCorpusId(cid)) {
+        throw new Error(`书库 ID 不合法（仅支持字母、数字、下划线与连字符）: ${cid || '(空)'}`);
+    }
+    return cid;
+}
+
+function sanitizeStFilePath(rawPath, fallbackName = '') {
+    const candidate = String(rawPath || '').trim() || (fallbackName ? `/user/files/${fallbackName}` : '');
+    const m = candidate.match(ST_USER_FILE_PATH_RE);
+    if (!m) {
+        throw new Error(`非法的酒馆文件路径: ${candidate}`);
+    }
+    return `/user/files/${m[1]}`;
+}
+
+function stUrl(relPath) {
+    const base = stStorageConfig.baseUrl || '';
+    const p = relPath.startsWith('/') ? relPath : `/${relPath}`;
+    return `${base}${p}`;
+}
+
+function utf8ToBase64(text) {
+    const bytes = new TextEncoder().encode(String(text || ''));
+    // Chunk size divisible by 3 avoids intermediate '=' padding and prevents call-stack overflow on large books.
+    const CHUNK = 0x6000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+        const sub = bytes.subarray(i, i + CHUNK);
+        let bin = '';
+        for (let j = 0; j < sub.length; j++) bin += String.fromCharCode(sub[j]);
+        parts.push(btoa(bin));
+    }
+    return parts.join('');
+}
+
+async function resolveStRequestHeaders({ forceRefreshCsrf = false } = {}) {
+    let baseHeaders = {};
+    try {
+        if (typeof stStorageConfig.getHeaders === 'function') {
+            const h = stStorageConfig.getHeaders();
+            if (h && typeof h === 'object') baseHeaders = { ...h };
+        }
+    } catch (_) {}
+    if (!Object.keys(baseHeaders).length) {
+        try {
+            const ownHeaders = globalThis?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+            if (ownHeaders && typeof ownHeaders === 'object') baseHeaders = { ...ownHeaders };
+        } catch (_) {}
+    }
+    if (!Object.keys(baseHeaders).length) {
+        try {
+            if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+                const parentHeaders = window.parent.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+                if (parentHeaders && typeof parentHeaders === 'object') baseHeaders = { ...parentHeaders };
+            }
+        } catch (_) {}
+    }
+    const hasCsrf = Boolean(baseHeaders['X-CSRF-Token'] || baseHeaders['x-csrf-token']);
+    if (forceRefreshCsrf) {
+        cachedCsrfToken = null;
+        cachedCsrfPreferred = false;
+        delete baseHeaders['X-CSRF-Token'];
+        delete baseHeaders['x-csrf-token'];
+    }
+    if (forceRefreshCsrf || (!hasCsrf && !cachedCsrfToken)) {
+        try {
+            const r = await fetch(stUrl('/csrf-token'), { cache: 'no-store' });
+            if (r.ok) {
+                const j = await r.json().catch(() => null);
+                if (j && typeof j.token === 'string' && j.token) {
+                    cachedCsrfToken = j.token;
+                    if (forceRefreshCsrf) cachedCsrfPreferred = true;
+                }
+            }
+        } catch (_) {}
+    }
+    const headers = { ...baseHeaders, 'Content-Type': 'application/json' };
+    if (cachedCsrfToken && (forceRefreshCsrf || cachedCsrfPreferred || !hasCsrf)) {
+        delete headers['x-csrf-token'];
+        headers['X-CSRF-Token'] = cachedCsrfToken;
+    }
+    return headers;
+}
+
+async function stPostJson(endpoint, bodyObj, retried = false) {
+    const headers = await resolveStRequestHeaders({ forceRefreshCsrf: retried });
+    const res = await fetch(stUrl(endpoint), {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(bodyObj),
+    });
+    if (res.status === 403 && !retried) {
+        return stPostJson(endpoint, bodyObj, true);
+    }
+    if (res.status === 413) {
+        throw new Error('SillyTavern 后端拒绝了该文件（HTTP 413 体积超限），请调大服务器请求体上限或切回浏览器 IndexedDB');
+    }
+    if (!res.ok) {
+        const errText = await res.text().catch(() => '');
+        throw new Error(`SillyTavern 后端存储请求失败 (${endpoint} HTTP ${res.status})${errText ? ': ' + errText.slice(0, 120) : ''}`);
+    }
+    const ct = res.headers?.get?.('content-type') || '';
+    if (ct.includes('application/json')) {
+        return res.json().catch(() => ({}));
+    }
+    return {};
+}
+
+async function stUploadJsonFile(fileName, dataObj) {
+    if (!ST_SAFE_FILENAME_RE.test(fileName)) {
+        throw new Error(`非法的酒馆存储文件名: ${fileName}`);
+    }
+    const base64 = utf8ToBase64(JSON.stringify(dataObj));
+    const result = await stPostJson('/api/files/upload', { name: fileName, data: base64 });
+    return sanitizeStFilePath(result?.path, fileName);
+}
+
+function stFileNameFromSafePath(safePath) {
+    const m = String(safePath || '').match(ST_USER_FILE_PATH_RE);
+    if (!m) throw new Error(`非法的酒馆文件路径: ${safePath}`);
+    return m[1];
+}
+
+function stCacheBustUrl(safePath) {
+    const nonce = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    return `${stUrl(safePath)}?v=${nonce}`;
+}
+
+async function stReadHeaders() {
+    const h = await resolveStRequestHeaders();
+    delete h['Content-Type'];
+    return {
+        ...h,
+        'Cache-Control': 'no-store',
+        Pragma: 'no-cache',
+    };
+}
+
+async function stFileExists(safePath) {
+    try {
+        const res = await fetch(stCacheBustUrl(safePath), {
+            method: 'GET',
+            headers: await stReadHeaders(),
+            cache: 'no-store',
+        });
+        if (res.status === 404) return false;
+        return res.ok;
+    } catch (_) {
+        return false;
+    }
+}
+
+function buildStDeleteCandidates(fileName) {
+    // Different SillyTavern builds accept different relative roots for /api/files/delete.
+    const all = [
+        { label: 'user-files', path: `user/files/${fileName}` },
+        { label: 'abs-user-files', path: `/user/files/${fileName}` },
+        { label: 'files', path: `files/${fileName}` },
+        { label: 'filename', path: fileName },
+    ];
+    if (!stPreferredDeleteFormat) return all;
+    const pref = all.find((c) => c.label === stPreferredDeleteFormat);
+    return pref ? [pref, ...all.filter((c) => c.label !== stPreferredDeleteFormat)] : all;
+}
+
+async function stDeleteJsonFile(filePath) {
+    if (!filePath) return;
+    const safePath = sanitizeStFilePath(filePath);
+    const fileName = stFileNameFromSafePath(safePath);
+    let notFoundSeen = false;
+    let lastStatus = 0;
+    let lastErr = null;
+    for (const candidate of buildStDeleteCandidates(fileName)) {
+        try {
+            const headers = await resolveStRequestHeaders();
+            let res = await fetch(stUrl('/api/files/delete'), {
+                method: 'POST',
+                headers,
+                body: JSON.stringify({ path: candidate.path }),
+            });
+            if (res.status === 403) {
+                res = await fetch(stUrl('/api/files/delete'), {
+                    method: 'POST',
+                    headers: await resolveStRequestHeaders({ forceRefreshCsrf: true }),
+                    body: JSON.stringify({ path: candidate.path }),
+                });
+            }
+            if (res.ok) {
+                stPreferredDeleteFormat = candidate.label;
+                return;
+            }
+            lastStatus = res.status;
+            if (res.status === 404) {
+                notFoundSeen = true;
+            }
+        } catch (e) {
+            lastErr = e;
+        }
+    }
+    if (notFoundSeen && !(await stFileExists(safePath))) {
+        return;
+    }
+    throw new Error(
+        `删除酒馆后端文件失败 (${safePath}${lastStatus ? ` HTTP ${lastStatus}` : lastErr ? `: ${lastErr.message || lastErr}` : ''})`
+    );
+}
+
+async function stReadJsonFile(filePath) {
+    const safePath = sanitizeStFilePath(filePath);
+    const res = await fetch(stCacheBustUrl(safePath), {
+        method: 'GET',
+        headers: await stReadHeaders(),
+        cache: 'no-store',
+    });
+    if (res.status === 404) return null;
+    if (!res.ok) {
+        throw new Error(`读取酒馆后端文件失败 (${safePath} HTTP ${res.status})`);
+    }
+    return res.json();
+}
+
+function estimateStCacheEntryBytes(entry) {
+    try {
+        let bytes = 0;
+        if (entry?.meta) bytes += JSON.stringify(entry.meta).length * 2;
+        if (entry?.textsData && typeof entry.textsData === 'object') {
+            for (const v of Object.values(entry.textsData)) {
+                if (typeof v === 'string') bytes += v.length * 2;
+                else if (v && typeof v === 'object') {
+                    if (typeof v.text === 'string') bytes += v.text.length * 2 + 128;
+                    else bytes += JSON.stringify(v).length * 2;
+                }
+            }
+        }
+        return bytes;
+    } catch (_) {
+        return 0;
+    }
+}
+
+async function stHotCacheGet(cid) {
+    const mem = stHotCacheMem.get(cid);
+    if (mem) {
+        mem.lastAccessAt = Date.now();
+        return mem;
+    }
+    if (typeof indexedDB === 'undefined') return null;
+    try {
+        const db = await openIdb();
+        if (!db.objectStoreNames.contains(IDB_ST_CACHE_STORE)) return null;
+        const row = await new Promise((resolve) => {
+            const tx = db.transaction(IDB_ST_CACHE_STORE, 'readonly');
+            const req = tx.objectStore(IDB_ST_CACHE_STORE).get(cid);
+            req.onsuccess = () => resolve(req.result || null);
+            req.onerror = () => resolve(null);
+        });
+        if (row) {
+            row.lastAccessAt = Date.now();
+            stHotCacheMem.set(cid, row);
+        }
+        return row;
+    } catch (_) {
+        return null;
+    }
+}
+
+async function stHotCacheTrimIdb() {
+    const now = Date.now();
+    if (now - stLastCacheTrimAt < ST_HOT_CACHE_TRIM_THROTTLE_MS) return;
+    stLastCacheTrimAt = now;
+    if (typeof indexedDB === 'undefined') return;
+    try {
+        const db = await openIdb();
+        if (!db.objectStoreNames.contains(IDB_ST_CACHE_STORE)) return;
+        const rows = await new Promise((resolve) => {
+            const tx = db.transaction(IDB_ST_CACHE_STORE, 'readonly');
+            const req = tx.objectStore(IDB_ST_CACHE_STORE).getAll();
+            req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+            req.onerror = () => resolve([]);
+        });
+        let totalBytes = 0;
+        for (const r of rows) totalBytes += Math.max(0, Number(r?.byteSize) || 0);
+        if (totalBytes <= ST_HOT_CACHE_MAX_BYTES) return;
+        rows.sort((a, b) => (Number(a?.lastAccessAt) || 0) - (Number(b?.lastAccessAt) || 0));
+        let toFree = totalBytes - ST_HOT_CACHE_MAX_BYTES;
+        const evictIds = [];
+        for (const r of rows) {
+            if (toFree <= 0) break;
+            evictIds.push(r.id);
+            toFree -= Math.max(0, Number(r?.byteSize) || 0);
+        }
+        if (!evictIds.length) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction(IDB_ST_CACHE_STORE, 'readwrite');
+            const st = tx.objectStore(IDB_ST_CACHE_STORE);
+            for (const eid of evictIds) {
+                st.delete(eid);
+                stHotCacheMem.delete(eid);
+            }
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        });
+    } catch (_) {}
+}
+
+async function stHotCachePut(cid, patch) {
+    const prev = (await stHotCacheGet(cid)) || { id: cid };
+    const next = {
+        ...prev,
+        ...patch,
+        id: cid,
+        lastAccessAt: Date.now(),
+    };
+    next.byteSize = estimateStCacheEntryBytes(next);
+    stHotCacheMem.set(cid, next);
+    if (typeof indexedDB === 'undefined') return;
+    try {
+        const db = await openIdb();
+        if (!db.objectStoreNames.contains(IDB_ST_CACHE_STORE)) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction(IDB_ST_CACHE_STORE, 'readwrite');
+            tx.objectStore(IDB_ST_CACHE_STORE).put(next);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        });
+        stHotCacheTrimIdb().catch(() => {});
+    } catch (_) {}
+}
+
+async function stHotCacheDelete(cid) {
+    stHotCacheMem.delete(cid);
+    if (typeof indexedDB === 'undefined') return;
+    try {
+        const db = await openIdb();
+        if (!db.objectStoreNames.contains(IDB_ST_CACHE_STORE)) return;
+        await new Promise((resolve) => {
+            const tx = db.transaction(IDB_ST_CACHE_STORE, 'readwrite');
+            tx.objectStore(IDB_ST_CACHE_STORE).delete(cid);
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        });
+    } catch (_) {}
+}
+
+function withStManifestLock(fn) {
+    const runLocal = () => {
+        const run = stManifestLock.then(fn, fn);
+        stManifestLock = run.then(() => undefined, () => undefined);
+        return run;
+    };
+    if (typeof navigator !== 'undefined' && navigator?.locks && typeof navigator.locks.request === 'function') {
+        return navigator.locks.request('lorecodex_st_manifest_lock', runLocal);
+    }
+    return runLocal();
+}
+
+async function stReadManifest() {
+    const raw = await stReadJsonFile(`/user/files/${ST_MANIFEST_NAME}`).catch((e) => {
+        if (String(e?.message || '').includes('404')) return null;
+        throw e;
+    });
+    const safeCorpora = Object.create(null);
+    if (raw && typeof raw === 'object' && raw.corpora && typeof raw.corpora === 'object') {
+        for (const [k, v] of Object.entries(raw.corpora)) {
+            if (isValidStCorpusId(k) && v && typeof v === 'object') {
+                safeCorpora[k] = v;
+            }
+        }
+    }
+    return {
+        version: Number(raw?.version) || 1,
+        updatedAt: String(raw?.updatedAt || ''),
+        corpora: safeCorpora,
+    };
+}
+
+async function stWriteManifest(manifest) {
+    const payload = {
+        version: 1,
+        updatedAt: new Date().toISOString(),
+        corpora: manifest.corpora || {},
+    };
+    await stUploadJsonFile(ST_MANIFEST_NAME, payload);
+    return payload;
+}
+
+export async function probeStFilesStorage() {
+    try {
+        const res = await fetch(stCacheBustUrl(`/user/files/${ST_MANIFEST_NAME}`), {
+            headers: await stReadHeaders(),
+            cache: 'no-store',
+        });
+        if (res.ok || res.status === 404) {
+            return { ok: true, hasManifest: res.ok };
+        }
+        return { ok: false, error: `HTTP ${res.status}` };
+    } catch (e) {
+        return { ok: false, error: e?.message || String(e) };
+    }
+}
+
+async function stFilesListCorpora() {
+    const manifest = await stReadManifest();
+    const entries = Object.entries(manifest.corpora);
+    if (!entries.length) return [];
+    const rows = await Promise.all(
+        entries.map(async ([cid, info]) => {
+            if (!isValidStCorpusId(cid) || !info || typeof info !== 'object') return null;
+            try {
+                const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
+                const remoteUpdatedAt = String(info.updatedAt || '');
+                const cached = await stHotCacheGet(cid);
+                if (cached?.meta && remoteUpdatedAt && cached.updatedAt === remoteUpdatedAt && cached.metaPath === metaPath) {
+                    return cached.meta;
+                }
+                const meta = await stReadJsonFile(metaPath);
+                if (!meta || !meta.id) return null;
+                await stHotCachePut(cid, {
+                    meta,
+                    metaPath,
+                    updatedAt: remoteUpdatedAt || String(meta.updatedAt || ''),
+                });
+                return meta;
+            } catch (_) {
+                return null;
+            }
+        })
+    );
+    return rows.filter(Boolean);
+}
+
+async function stFilesGetCorpus(id) {
+    const cid = String(id || '').trim();
+    if (!isValidStCorpusId(cid)) return null;
+    const manifest = await stReadManifest();
+    const info = manifest.corpora[cid];
+    if (!info || typeof info !== 'object') return null;
+    const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
+    const textsPath = sanitizeStFilePath(info.textsPath, `${ST_FILES_PREFIX}texts__${cid}.json`);
+    const remoteUpdatedAt = String(info.updatedAt || '');
+    const remoteTextsUpdatedAt = String(info.textsUpdatedAt || remoteUpdatedAt);
+
+    const cached = await stHotCacheGet(cid);
+    const metaHit = Boolean(cached?.meta && remoteUpdatedAt && cached.updatedAt === remoteUpdatedAt && cached.metaPath === metaPath);
+    const textsHit = Boolean(
+        cached?.textsData &&
+        remoteTextsUpdatedAt &&
+        cached.textsUpdatedAt === remoteTextsUpdatedAt &&
+        cached.textsPath === textsPath
+    );
+
+    const [meta, texts] = await Promise.all([
+        metaHit ? Promise.resolve(cached.meta) : stReadJsonFile(metaPath),
+        textsHit ? Promise.resolve({ textsData: cached.textsData }) : stReadJsonFile(textsPath),
+    ]);
+    if (!meta) return null;
+    const hasTextsObj = Boolean(texts && typeof texts === 'object');
+    const textsData = hasTextsObj ? (texts.textsData || {}) : {};
+    if (hasTextsObj && (!metaHit || !textsHit)) {
+        await stHotCachePut(cid, {
+            meta,
+            metaPath,
+            textsData,
+            textsPath,
+            updatedAt: remoteUpdatedAt || String(meta.updatedAt || ''),
+            textsUpdatedAt: remoteTextsUpdatedAt,
+        });
+    }
+    if (hasTextsObj) {
+        stSavedTextsRefMap.set(cid, { ref: textsData, fp: computeTextsFingerprint(textsData), path: textsPath });
+    }
+    return {
+        ...meta,
+        textsData,
+    };
+}
+
+async function stFilesSaveCorpus(pack) {
+    const cid = assertValidStCorpusId(pack?.id);
+    const updatedAt = new Date().toISOString();
+    const metaRecord = {
+        id: cid,
+        config: normalizeCorpusConfig(pack.config, cid),
+        indexData: pack.indexData,
+        graphData: Array.isArray(pack.graphData) ? pack.graphData : [],
+        updatedAt,
+    };
+    const textsData = pack.textsData || {};
+    const textsFp = computeTextsFingerprint(textsData);
+    const metaFileName = `${ST_FILES_PREFIX}meta__${cid}.json`;
+    const textsFileName = `${ST_FILES_PREFIX}texts__${cid}.json`;
+
+    return withStManifestLock(async () => {
+        const manifest = await stReadManifest();
+        const prev = manifest.corpora[cid] || {};
+        const cached = stSavedTextsRefMap.get(cid);
+        const reuseTexts = Boolean(
+            cached &&
+            cached.ref === textsData &&
+            cached.fp === textsFp &&
+            prev.textsPath &&
+            cached.path === prev.textsPath
+        );
+
+        let uploadedTextsPath = null;
+        let uploadedMetaPath = null;
+        try {
+            // Upload larger texts file first so HTTP 413 fails before overwriting metadata.
+            const nextTextsPath = reuseTexts
+                ? prev.textsPath
+                : await stUploadJsonFile(textsFileName, { id: cid, textsData });
+            if (!reuseTexts) uploadedTextsPath = nextTextsPath;
+            const nextMetaPath = await stUploadJsonFile(metaFileName, metaRecord);
+            uploadedMetaPath = nextMetaPath;
+            const nextTextsUpdatedAt = reuseTexts ? String(prev.textsUpdatedAt || prev.updatedAt || updatedAt) : updatedAt;
+
+            manifest.corpora[cid] = {
+                ...prev,
+                metaPath: nextMetaPath,
+                textsPath: nextTextsPath,
+                memoryPath: prev.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`,
+                updatedAt,
+                textsUpdatedAt: nextTextsUpdatedAt,
+            };
+            await stWriteManifest(manifest);
+            stSavedTextsRefMap.set(cid, { ref: textsData, fp: textsFp, path: nextTextsPath });
+            await stHotCachePut(cid, {
+                meta: metaRecord,
+                metaPath: nextMetaPath,
+                textsData,
+                textsPath: nextTextsPath,
+                updatedAt,
+                textsUpdatedAt: nextTextsUpdatedAt,
+            });
+
+            if (prev.metaPath && prev.metaPath !== nextMetaPath) await stDeleteJsonFile(prev.metaPath).catch(() => {});
+            if (prev.textsPath && prev.textsPath !== nextTextsPath) await stDeleteJsonFile(prev.textsPath).catch(() => {});
+            return true;
+        } catch (err) {
+            if (uploadedMetaPath && uploadedMetaPath !== prev.metaPath) await stDeleteJsonFile(uploadedMetaPath).catch(() => {});
+            if (uploadedTextsPath && uploadedTextsPath !== prev.textsPath) await stDeleteJsonFile(uploadedTextsPath).catch(() => {});
+            stSavedTextsRefMap.delete(cid);
+            throw err;
+        }
+    });
+}
+
+async function stFilesDeleteCorpus(id) {
+    const cid = assertValidStCorpusId(id);
+    return withStManifestLock(async () => {
+        const manifest = await stReadManifest();
+        const prev = manifest.corpora[cid];
+        delete manifest.corpora[cid];
+        await stWriteManifest(manifest);
+        stSavedTextsRefMap.delete(cid);
+        await stHotCacheDelete(cid);
+        let firstErr = null;
+        if (prev && typeof prev === 'object') {
+            for (const p of [prev.metaPath, prev.textsPath, prev.memoryPath, prev.vectorPath]) {
+                if (!p) continue;
+                try {
+                    await stDeleteJsonFile(p);
+                } catch (e) {
+                    if (!firstErr) firstErr = e;
+                }
+            }
+        }
+        if (firstErr) throw firstErr;
+        return true;
+    });
+}
+
+async function stFilesGetLibrarianMemory(corpusId) {
+    const cid = String(corpusId || '').trim();
+    if (!isValidStCorpusId(cid)) return [];
+    const manifest = await stReadManifest();
+    const info = manifest.corpora?.[cid];
+    const memPath = sanitizeStFilePath(info?.memoryPath, `${ST_FILES_PREFIX}mem__${cid}.json`);
+    const raw = await stReadJsonFile(memPath);
+    return normalizeLibrarianMemoryInBrowser(raw);
+}
+
+async function stFilesUpdateLibrarianMemory(corpusId, payload = {}) {
+    const cid = assertValidStCorpusId(corpusId);
+    return withStManifestLock(async () => {
+        const manifest = await stReadManifest();
+        const info = manifest.corpora?.[cid] || {};
+        const prevMemPath = info.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
+        const currentRaw = await stReadJsonFile(prevMemPath);
+        const current = normalizeLibrarianMemoryInBrowser(currentRaw);
+        const res = applyLibrarianMemoryActionInBrowser(current, payload);
+        const memFileName = `${ST_FILES_PREFIX}mem__${cid}.json`;
+        const nextMemPath = await stUploadJsonFile(memFileName, res.notes);
+        if (manifest.corpora[cid] && manifest.corpora[cid].memoryPath !== nextMemPath) {
+            manifest.corpora[cid] = { ...manifest.corpora[cid], memoryPath: nextMemPath };
+            await stWriteManifest(manifest);
+            if (prevMemPath && prevMemPath !== nextMemPath) await stDeleteJsonFile(prevMemPath).catch(() => {});
+        }
+        return { ok: true, corpus_id: cid, count: res.notes.length, changed: res.changed, notes: res.notes };
+    });
+}
 
 const DEFAULT_STAGE_PATTERNS = [
     '(?:世界|城市|模拟器|舞台|总览|合集|世界书|沙盒|sandbox|world|city|simulator)',
@@ -143,6 +824,10 @@ function openIdb() {
             if (!db.objectStoreNames.contains(IDB_META_STORE)) {
                 db.createObjectStore(IDB_META_STORE, { keyPath: 'key' });
             }
+            if (!db.objectStoreNames.contains(IDB_ST_CACHE_STORE)) {
+                const stCache = db.createObjectStore(IDB_ST_CACHE_STORE, { keyPath: 'id' });
+                stCache.createIndex('lastAccessAt', 'lastAccessAt', { unique: false });
+            }
             if (db.objectStoreNames.contains(IDB_LEGACY_STORE) && tx) {
                 const legacyStore = tx.objectStore(IDB_LEGACY_STORE);
                 const metaStore = tx.objectStore(IDB_CORPUS_META_STORE);
@@ -248,6 +933,9 @@ export async function idbListRuns(corpusId = '') {
 }
 
 export async function idbListCorpora() {
+    if (browserStorageMode === 'st-files') {
+        return stFilesListCorpora();
+    }
     const db = await openIdb();
     return new Promise((resolve, reject) => {
         const tx = db.transaction(IDB_CORPUS_META_STORE, 'readonly');
@@ -262,6 +950,9 @@ export async function idbListCorpora() {
 }
 
 export async function idbGetCorpus(id) {
+    if (browserStorageMode === 'st-files') {
+        return stFilesGetCorpus(id);
+    }
     const cid = String(id || '').trim();
     if (!cid) return null;
     const db = await openIdb();
@@ -304,6 +995,9 @@ export async function idbGetCorpus(id) {
 }
 
 export async function idbSaveCorpus(pack) {
+    if (browserStorageMode === 'st-files') {
+        return stFilesSaveCorpus(pack);
+    }
     const db = await openIdb();
     const hasLegacy = db.objectStoreNames.contains(IDB_LEGACY_STORE);
     const stores = hasLegacy
@@ -730,7 +1424,11 @@ export function applyLibrarianMemoryActionInBrowser(notes, payload = {}) {
 }
 
 export async function idbGetLibrarianMemory(corpusId) {
-    if (!corpusId || typeof indexedDB === 'undefined') return [];
+    if (!corpusId) return [];
+    if (browserStorageMode === 'st-files') {
+        return stFilesGetLibrarianMemory(corpusId);
+    }
+    if (typeof indexedDB === 'undefined') return [];
     try {
         const raw = await idbGetMeta(`librarian_memory:${corpusId}`);
         return normalizeLibrarianMemoryInBrowser(raw);
@@ -739,7 +1437,33 @@ export async function idbGetLibrarianMemory(corpusId) {
     }
 }
 
+async function persistLibrarianMemory(corpusId, notes) {
+    if (!corpusId) return;
+    if (browserStorageMode === 'st-files') {
+        const cid = assertValidStCorpusId(corpusId);
+        await withStManifestLock(async () => {
+            const manifest = await stReadManifest();
+            const info = manifest.corpora?.[cid] || {};
+            const prevMemPath = info.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`;
+            const memFileName = `${ST_FILES_PREFIX}mem__${cid}.json`;
+            const nextMemPath = await stUploadJsonFile(memFileName, notes);
+            if (manifest.corpora[cid] && manifest.corpora[cid].memoryPath !== nextMemPath) {
+                manifest.corpora[cid] = { ...manifest.corpora[cid], memoryPath: nextMemPath };
+                await stWriteManifest(manifest);
+                if (prevMemPath && prevMemPath !== nextMemPath) await stDeleteJsonFile(prevMemPath);
+            }
+        });
+        return;
+    }
+    if (typeof indexedDB !== 'undefined') {
+        await idbSetMeta(`librarian_memory:${corpusId}`, notes);
+    }
+}
+
 export async function idbUpdateLibrarianMemory(corpusId, payload = {}) {
+    if (browserStorageMode === 'st-files') {
+        return stFilesUpdateLibrarianMemory(corpusId, payload);
+    }
     const current = await idbGetLibrarianMemory(corpusId);
     const res = applyLibrarianMemoryActionInBrowser(current, payload);
     if (typeof indexedDB !== 'undefined') {
@@ -749,6 +1473,9 @@ export async function idbUpdateLibrarianMemory(corpusId, payload = {}) {
 }
 
 export async function idbDeleteCorpus(id) {
+    if (browserStorageMode === 'st-files') {
+        return stFilesDeleteCorpus(id);
+    }
     const db = await openIdb();
     const hasLegacy = db.objectStoreNames.contains(IDB_LEGACY_STORE);
     const hasMeta = db.objectStoreNames.contains(IDB_META_STORE);
@@ -764,11 +1491,446 @@ export async function idbDeleteCorpus(id) {
         }
         if (hasMeta) {
             tx.objectStore(IDB_META_STORE).delete(`librarian_memory:${id}`);
+            tx.objectStore(IDB_META_STORE).delete(`toc_vectors:${id}`);
         }
         tx.oncomplete = () => resolve(true);
         tx.onerror = () => reject(tx.error);
         tx.onabort = () => reject(tx.error || new Error('IndexedDB 事务中止'));
     });
+}
+
+// ---- Directory-level Obi Vector Index (zero-chunking) + CJK BM25 + RRF ----
+
+function fnv1aHex(str) {
+    let h = 0x811c9dc5;
+    const s = String(str || '');
+    for (let i = 0; i < s.length; i++) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, '0');
+}
+
+export function buildSceneObiText(arc, scene) {
+    const parts = [];
+    const series = String(arc?.series || arc?.category || '').trim();
+    const arcTitle = String(arc?.title || '').trim();
+    const scTitle = String(scene?.title || scene?.group_title || '').trim();
+    const head = [series ? `[${series}]` : '', arcTitle, scTitle && scTitle !== arcTitle ? `/ ${scTitle}` : '']
+        .filter(Boolean)
+        .join(' ');
+    if (head) parts.push(head);
+    const chars = Array.isArray(scene?.characters) && scene.characters.length
+        ? scene.characters
+        : (Array.isArray(arc?.characters) ? arc.characters : []);
+    if (chars.length) parts.push(`人物:${chars.slice(0, 12).join('、')}`);
+    const tones = Array.isArray(scene?.tone_tags) && scene.tone_tags.length
+        ? scene.tone_tags
+        : (Array.isArray(arc?.tone_tags) ? arc.tone_tags : []);
+    if (tones.length) parts.push(`基调:${tones.slice(0, 6).join('、')}`);
+    const summary = String(scene?.summary || arc?.summary || '').trim();
+    if (summary) parts.push(summary);
+    return parts.join(' | ').slice(0, 600);
+}
+
+function l2NormalizeVector(vec) {
+    if (!Array.isArray(vec) || !vec.length) return null;
+    let sumSq = 0;
+    const out = new Float32Array(vec.length);
+    for (let i = 0; i < vec.length; i++) {
+        const v = Number(vec[i]);
+        if (!Number.isFinite(v)) return null;
+        out[i] = v;
+        sumSq += v * v;
+    }
+    const norm = Math.sqrt(sumSq);
+    if (!(norm > 0)) return null;
+    for (let i = 0; i < out.length; i++) out[i] /= norm;
+    return out;
+}
+
+function quantizeUnitVectorToBase64(unitVec) {
+    const u8 = new Uint8Array(unitVec.length);
+    for (let i = 0; i < unitVec.length; i++) {
+        const q = Math.max(-127, Math.min(127, Math.round(unitVec[i] * 127)));
+        u8[i] = q & 0xff;
+    }
+    const CHUNK = 0x6000;
+    const parts = [];
+    for (let i = 0; i < u8.length; i += CHUNK) {
+        const sub = u8.subarray(i, i + CHUNK);
+        let bin = '';
+        for (let j = 0; j < sub.length; j++) bin += String.fromCharCode(sub[j]);
+        parts.push(btoa(bin));
+    }
+    return parts.join('');
+}
+
+const tocVecDecodeCache = new WeakMap();
+
+function getDecodedInt8Vector(item) {
+    let q8 = tocVecDecodeCache.get(item);
+    if (!q8) {
+        q8 = decodeBase64ToInt8(item.q8);
+        tocVecDecodeCache.set(item, q8);
+    }
+    return q8;
+}
+
+function decodeBase64ToInt8(b64) {
+    const bin = atob(String(b64 || ''));
+    const out = new Int8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+        const b = bin.charCodeAt(i);
+        out[i] = b > 127 ? b - 256 : b;
+    }
+    return out;
+}
+
+function dotQueryUnitWithInt8(qUnit, q8) {
+    const len = Math.min(qUnit.length, q8.length);
+    if (!len) return 0;
+    let sum = 0;
+    for (let i = 0; i < len; i++) {
+        sum += qUnit[i] * q8[i];
+    }
+    return sum / 127;
+}
+
+function tokenizeCjkBm25(text) {
+    const normalized = String(text || '').toLowerCase();
+    const tokens = [];
+    const re = /[a-z0-9_]+|[\u3400-\u9fff]+/g;
+    let m;
+    while ((m = re.exec(normalized)) !== null) {
+        const part = m[0];
+        if (!part) continue;
+        if (/^[\u3400-\u9fff]+$/.test(part)) {
+            for (let i = 0; i < part.length; i++) tokens.push(part[i]);
+            for (let i = 0; i < part.length - 1; i++) tokens.push(part.slice(i, i + 2));
+        } else {
+            tokens.push(part);
+        }
+    }
+    return tokens;
+}
+
+function bm25RankDocuments(queryText, docs, limit = 15) {
+    const qTokens = [...new Set(tokenizeCjkBm25(queryText))];
+    if (!qTokens.length || !docs.length) return [];
+    const k1 = 1.5;
+    const b = 0.75;
+    const df = new Map();
+    const tokenized = docs.map((d) => {
+        const toks = tokenizeCjkBm25(d.text);
+        const tf = new Map();
+        for (const t of toks) tf.set(t, (tf.get(t) || 0) + 1);
+        for (const t of tf.keys()) df.set(t, (df.get(t) || 0) + 1);
+        return { doc: d, len: toks.length, tf };
+    });
+    const avgLen = tokenized.reduce((s, x) => s + x.len, 0) / Math.max(1, tokenized.length);
+    const N = tokenized.length;
+    const scored = [];
+    for (const item of tokenized) {
+        if (!item.len) continue;
+        let score = 0;
+        for (const qt of qTokens) {
+            const f = item.tf.get(qt) || 0;
+            if (!f) continue;
+            const dFreq = df.get(qt) || 0;
+            const idf = Math.log(1 + (N - dFreq + 0.5) / (dFreq + 0.5));
+            const lenNorm = 1 - b + b * (item.len / Math.max(1, avgLen));
+            score += idf * ((f * (k1 + 1)) / (f + k1 * lenNorm));
+        }
+        if (score > 0) scored.push({ node_id: item.doc.node_id, score });
+    }
+    scored.sort((a, b2) => b2.score - a.score);
+    return scored.slice(0, limit);
+}
+
+function rrfFuseLists(lists, { rrfK = 60, limit = 12, pureTop = 0, maxPerArc = 0, arcOfId = null, maxPerSeries = 0, seriesOfId = null } = {}) {
+    const byId = new Map();
+    for (const { source, items, weight = 1 } of lists) {
+        if (!Array.isArray(items)) continue;
+        items.forEach((item, idx) => {
+            const id = String(item?.node_id || '').trim();
+            if (!id) return;
+            const prev = byId.get(id) || { node_id: id, rrfScore: 0, sources: [], denseScore: null, bm25Score: null };
+            prev.rrfScore += weight / (rrfK + idx + 1);
+            if (!prev.sources.includes(source)) prev.sources.push(source);
+            if (source === 'vector' && typeof item.score === 'number') prev.denseScore = item.score;
+            if (source === 'bm25' && typeof item.score === 'number') prev.bm25Score = item.score;
+            byId.set(id, prev);
+        });
+    }
+    const sorted = [...byId.values()].sort((a, b) => b.rrfScore - a.rrfScore);
+    const useArcCap = maxPerArc > 0 && typeof arcOfId === 'function';
+    const useSeriesCap = maxPerSeries > 0 && typeof seriesOfId === 'function';
+    if (!useArcCap && !useSeriesCap) {
+        return sorted.slice(0, limit);
+    }
+    const arcCounts = new Map();
+    const seriesCounts = new Map();
+    const picked = [];
+    const pickedIds = new Set();
+    // Phase 1: Pure relevance fast-lane so focused single-arc queries (e.g. a specific battle) keep all top scenes.
+    const directCount = Math.min(Math.max(0, Math.floor(Number(pureTop) || 0)), limit, sorted.length);
+    for (let i = 0; i < directCount; i++) {
+        const item = sorted[i];
+        picked.push(item);
+        pickedIds.add(item.node_id);
+        const aid = useArcCap ? String(arcOfId(item.node_id) || '') : '';
+        const sid = useSeriesCap ? String(seriesOfId(item.node_id) || '') : '';
+        if (aid) arcCounts.set(aid, (arcCounts.get(aid) || 0) + 1);
+        if (sid) seriesCounts.set(sid, (seriesCounts.get(sid) || 0) + 1);
+    }
+    // Phase 2: Diversity-balanced slots to surface cross-series / late-story arcs for broad queries.
+    const overflow = [];
+    for (const item of sorted) {
+        if (picked.length >= limit) break;
+        if (pickedIds.has(item.node_id)) continue;
+        const aid = useArcCap ? String(arcOfId(item.node_id) || '') : '';
+        const sid = useSeriesCap ? String(seriesOfId(item.node_id) || '') : '';
+        if ((aid && (arcCounts.get(aid) || 0) >= maxPerArc) || (sid && (seriesCounts.get(sid) || 0) >= maxPerSeries)) {
+            overflow.push(item);
+            continue;
+        }
+        if (aid) arcCounts.set(aid, (arcCounts.get(aid) || 0) + 1);
+        if (sid) seriesCounts.set(sid, (seriesCounts.get(sid) || 0) + 1);
+        picked.push(item);
+        pickedIds.add(item.node_id);
+    }
+    for (const item of overflow) {
+        if (picked.length >= limit) break;
+        picked.push(item);
+    }
+    return picked;
+}
+
+function resolveEmbedEndpoint(rawBase) {
+    const clean = String(rawBase || '')
+        .trim()
+        .replace(/\/+$/, '')
+        .replace(/\/(?:chat\/completions|models)$/i, '')
+        .replace(/\/+$/, '');
+    if (!clean) return '';
+    return /\/embeddings$/i.test(clean) ? clean : `${clean}/embeddings`;
+}
+
+export async function requestTocEmbeddings(texts, embedCfg = {}, { signal = null } = {}) {
+    const list = Array.isArray(texts) ? texts.map((t) => String(t || '').trim()).filter(Boolean) : [];
+    if (!list.length) return [];
+    const rawEmbedBase = String(embedCfg.embedBase || '').trim();
+    const rawChatBase = String(embedCfg.chatBase || '').trim();
+    const endpoint = resolveEmbedEndpoint(rawEmbedBase || rawChatBase);
+    const hasExplicitEmbedKey = Boolean(String(embedCfg.embedKey || '').trim());
+    let sameOriginAsChat = !rawEmbedBase || !rawChatBase;
+    if (!sameOriginAsChat) {
+        try {
+            sameOriginAsChat = new URL(resolveEmbedEndpoint(rawEmbedBase)).origin === new URL(resolveEmbedEndpoint(rawChatBase)).origin;
+        } catch (_) {
+            sameOriginAsChat = false;
+        }
+    }
+    if (rawEmbedBase && !sameOriginAsChat && !hasExplicitEmbedKey) {
+        throw new Error('自定义不同域名的 Embedding API Base 时请同时填写对应的 Embedding API Key（防止 Chat API Key 发送至第三方地址）');
+    }
+    const apiKey = String(embedCfg.embedKey || (sameOriginAsChat ? embedCfg.chatKey : '') || '').trim();
+    const model = String(embedCfg.embedModel || '').trim();
+    if (!endpoint || !apiKey || !model) {
+        throw new Error('请先配置 Embedding 模型（embedModel）及 API Base / Key');
+    }
+    let parsedUrl;
+    try {
+        parsedUrl = new URL(endpoint);
+    } catch (_) {
+        throw new Error('Embedding API Base URL 格式不合法');
+    }
+    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+        throw new Error('Embedding API Base URL 仅支持 http/https');
+    }
+    const maxAttempts = 2;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${apiKey}`,
+            },
+            body: JSON.stringify({ model, input: list }),
+            signal: signal || undefined,
+        });
+        if (!res.ok) {
+            const rawErr = await res.text().catch(() => '');
+            const retryable = res.status === 429 || res.status === 408 || res.status >= 500;
+            if (retryable && attempt + 1 < maxAttempts && !signal?.aborted) {
+                const ra = Number(res.headers?.get?.('retry-after'));
+                const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(5000, ra * 1000) : 1200;
+                await new Promise((resolve, reject) => {
+                    if (signal?.aborted) {
+                        reject(new Error('Embedding 请求已中止'));
+                        return;
+                    }
+                    const onAbort = () => {
+                        clearTimeout(timer);
+                        reject(new Error('Embedding 请求已中止'));
+                    };
+                    const timer = setTimeout(() => {
+                        signal?.removeEventListener?.('abort', onAbort);
+                        resolve();
+                    }, waitMs);
+                    signal?.addEventListener?.('abort', onAbort, { once: true });
+                });
+                continue;
+            }
+            throw new Error(`Embedding HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+        }
+        const j = await res.json();
+        const rawArr = Array.isArray(j?.data) ? j.data : Array.isArray(j?.embeddings) ? j.embeddings : [];
+        const sorted = rawArr
+            .map((it, idx) => ({
+                index: Number.isInteger(it?.index) ? it.index : idx,
+                vec: l2NormalizeVector(it?.embedding ?? it),
+            }))
+            .filter((x) => x.vec !== null)
+            .sort((a, b) => a.index - b.index);
+        if (sorted.length !== list.length) {
+            throw new Error(`Embedding 返回条数不匹配（预期 ${list.length}，实际 ${sorted.length}）`);
+        }
+        return sorted.map((x) => x.vec);
+    }
+    return [];
+}
+
+export async function idbGetTocVectors(corpusId) {
+    const cid = String(corpusId || '').trim();
+    if (!cid) return null;
+    if (browserStorageMode === 'st-files') {
+        if (!isValidStCorpusId(cid)) return null;
+        try {
+            const manifest = await stReadManifest();
+            const info = manifest.corpora?.[cid];
+            const vecPath = sanitizeStFilePath(info?.vectorPath, `${ST_FILES_PREFIX}vec__${cid}.json`);
+            const raw = await stReadJsonFile(vecPath);
+            return raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw : null;
+        } catch (_) {
+            return null;
+        }
+    }
+    if (typeof indexedDB === 'undefined') return null;
+    const raw = await idbGetMeta(`toc_vectors:${cid}`, null);
+    return raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw : null;
+}
+
+export async function idbSaveTocVectors(corpusId, vectorIndex) {
+    const cid = String(corpusId || '').trim();
+    if (!cid || !vectorIndex || typeof vectorIndex !== 'object') return false;
+    if (browserStorageMode === 'st-files') {
+        const validCid = assertValidStCorpusId(cid);
+        return withStManifestLock(async () => {
+            const manifest = await stReadManifest();
+            const info = manifest.corpora[validCid];
+            const prevVecPath = info?.vectorPath || '';
+            const vecFileName = `${ST_FILES_PREFIX}vec__${validCid}.json`;
+            const nextVecPath = await stUploadJsonFile(vecFileName, vectorIndex);
+            if (info && info.vectorPath !== nextVecPath) {
+                manifest.corpora[validCid] = { ...info, vectorPath: nextVecPath };
+                await stWriteManifest(manifest);
+                if (prevVecPath && prevVecPath !== nextVecPath) await stDeleteJsonFile(prevVecPath).catch(() => {});
+            }
+            return true;
+        });
+    }
+    if (typeof indexedDB === 'undefined') return false;
+    return idbSetMeta(`toc_vectors:${cid}`, vectorIndex);
+}
+
+export async function buildBrowserTocVectorIndex(pack, embedCfg = {}, { batchSize = 32, force = false, signal = null, onProgress = null } = {}) {
+    const t0 = Date.now();
+    const cid = String(pack?.id || pack?.config?.id || '').trim();
+    if (!cid) throw new Error('书库 ID 为空');
+    const model = String(embedCfg?.embedModel || '').trim();
+    if (!model) throw new Error('请先填写 Embedding 模型名称（如 BAAI/bge-m3、text-embedding-3-small）');
+
+    const arcs = pack?.indexData?.arcs || [];
+    const entries = [];
+    for (const arc of arcs) {
+        for (const sc of arc.scenes || []) {
+            const nid = String(sc.node_id || '').trim();
+            if (!nid) continue;
+            const obi = buildSceneObiText(arc, sc);
+            if (!obi) continue;
+            entries.push({ node_id: nid, obi, hash: fnv1aHex(obi) });
+        }
+    }
+
+    const existing = force ? null : (pack.tocVectors || (await idbGetTocVectors(cid)));
+    const prevById = new Map();
+    if (existing && existing.model === model && Array.isArray(existing.items)) {
+        for (const it of existing.items) {
+            if (it?.node_id && it?.hash && it?.q8) prevById.set(it.node_id, it);
+        }
+    }
+
+    const todo = [];
+    const kept = [];
+    for (const e of entries) {
+        const prev = prevById.get(e.node_id);
+        if (prev && prev.hash === e.hash) kept.push({ node_id: prev.node_id, hash: prev.hash, q8: prev.q8 });
+        else todo.push(e);
+    }
+
+    const size = Math.min(Math.max(Number(batchSize) || 32, 1), 64);
+    let dims = existing && existing.model === model && kept.length > 0 ? Number(existing.dims) || 0 : 0;
+    const newlyBuilt = [];
+    for (let i = 0; i < todo.length; i += size) {
+        if (signal?.aborted) break;
+        const batch = todo.slice(i, i + size);
+        const vecs = await requestTocEmbeddings(batch.map((x) => x.obi), embedCfg, { signal });
+        for (let j = 0; j < batch.length; j++) {
+            const v = vecs[j];
+            if (!dims) dims = v.length;
+            else if (v.length !== dims) {
+                throw new Error(`Embedding 维度不一致（预期 ${dims}，实际 ${v.length}），请勾选强制重建`);
+            }
+            newlyBuilt.push({
+                node_id: batch[j].node_id,
+                hash: batch[j].hash,
+                q8: quantizeUnitVectorToBase64(v),
+            });
+        }
+        if (typeof onProgress === 'function') {
+            onProgress({
+                done: kept.length + newlyBuilt.length,
+                total: entries.length,
+                embedded: newlyBuilt.length,
+                skipped: kept.length,
+                percent: entries.length ? Math.round(((kept.length + newlyBuilt.length) / entries.length) * 100) : 100,
+            });
+        }
+    }
+
+    const vectorIndex = {
+        version: 1,
+        model,
+        dims,
+        updatedAt: new Date().toISOString(),
+        items: [...kept, ...newlyBuilt],
+    };
+    pack.tocVectors = vectorIndex;
+    await idbSaveTocVectors(cid, vectorIndex);
+    return {
+        ok: true,
+        corpus_id: cid,
+        model,
+        dims,
+        total: entries.length,
+        embedded: newlyBuilt.length,
+        skipped: kept.length,
+        aborted: Boolean(signal?.aborted),
+        elapsedMs: Date.now() - t0,
+        vectorIndex,
+    };
 }
 
 /**
@@ -1009,6 +2171,52 @@ function parseChineseOrArabicInt(raw) {
         }
     }
     return total + cur || null;
+}
+
+const ALLOWED_TONE_TAGS = ['战斗/危机', '温情/日常', '心理/独白', '权谋/悬疑', '设定/档案', '叙事/剧情'];
+const TONE_TAG_KEYWORDS = [
+    ['战斗/危机', ['战斗', '危机', '打斗', '交锋', '激战', '追杀', '遇袭', '生死', '斗法']],
+    ['温情/日常', ['温情', '日常', '温馨', '休闲', '治愈', '相处', '轻松', '欢快']],
+    ['心理/独白', ['心理', '独白', '内心', '回忆', '情感', '情绪', '纠葛', '纠结', '迷惘', '感伤', '暧昧']],
+    ['权谋/悬疑', ['权谋', '悬疑', '阴谋', '暗流', '谜团', '揭秘', '推理', '秘密', '密谋', '侦查', '诡秘']],
+    ['设定/档案', ['设定', '档案', '世界观', '背景', '资料', '科普', '说明', '介绍']],
+    ['叙事/剧情', ['叙事', '剧情', '主线', '推进', '过渡', '转折', '发展']],
+];
+
+function normalizeToneTags(raw, fallback = null, limit = 2) {
+    const rawItems = typeof raw === 'string' ? [raw] : Array.isArray(raw) ? raw : [];
+    const items = [];
+    for (const entry of rawItems) {
+        const str = String(entry || '').trim();
+        if (!str) continue;
+        for (const part of str.split(/[,，、;；|]+/)) {
+            const p = part.trim();
+            if (p) items.push(p);
+        }
+    }
+    const out = [];
+    for (const s of items) {
+        let matched = null;
+        if (ALLOWED_TONE_TAGS.includes(s)) {
+            matched = s;
+        } else {
+            for (const [canon, kws] of TONE_TAG_KEYWORDS) {
+                if (kws.some((k) => s.includes(k))) {
+                    matched = canon;
+                    break;
+                }
+            }
+        }
+        if (matched && !out.includes(matched)) {
+            out.push(matched);
+            if (out.length >= limit) break;
+        }
+    }
+    if (!out.length) {
+        const fb = fallback ? normalizeToneTags(fallback, null, limit) : [];
+        return fb.length ? fb : ['叙事/剧情'];
+    }
+    return out.slice(0, limit);
 }
 
 function inferToneTags(text) {
@@ -1634,6 +2842,13 @@ export function buildNovelCorpusInBrowser({ rawText, corpusId, name, category = 
     const existingStats = existingPack?.indexData?.stats || {};
     const totalChars = (Number(existingStats.total_chars) || 0) + newChars;
 
+    const existingLlmScenes = typeof existingStats.llm_scenes === 'number'
+        ? existingStats.llm_scenes
+        : existingArcs.reduce((sum, a) => sum + (a.scenes || []).filter((s) => s._llm_done === true).length, 0);
+    const existingLlmArcs = typeof existingStats.llm_arcs === 'number'
+        ? existingStats.llm_arcs
+        : existingArcs.filter((a) => a._llm_done === true).length;
+
     const indexData = {
         version: 2,
         corpus_id: corpusId,
@@ -1644,8 +2859,8 @@ export function buildNovelCorpusInBrowser({ rawText, corpusId, name, category = 
             scenes: Object.keys(textsData).length,
             total_chars: totalChars,
             max_order: arcs.reduce((m, a) => Math.max(m, Number(a?.order) || 0), 0),
-            llm_scenes: Number(existingStats.llm_scenes) || 0,
-            llm_arcs: Number(existingStats.llm_arcs) || 0,
+            llm_scenes: existingLlmScenes,
+            llm_arcs: existingLlmArcs,
         },
         series_summaries: { ...(existingPack?.indexData?.series_summaries || {}) },
         arcs,
@@ -1868,6 +3083,18 @@ export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '
     const totalChars = baseArcs.reduce((a, x) => a + (Number(x.total_chars) || 0), 0);
     const maxOrder = baseArcs.reduce((m, x) => (x.order != null && x.order > m ? x.order : m), 0);
 
+    const existingLoreStats = existingPack?.indexData?.stats || {};
+    const existingLoreLlmScenes = !existingPack
+        ? 0
+        : (typeof existingLoreStats.llm_scenes === 'number'
+            ? existingLoreStats.llm_scenes
+            : baseArcs.reduce((sum, a) => sum + (a.scenes || []).filter((s) => s._llm_done === true).length, 0));
+    const existingLoreLlmArcs = !existingPack
+        ? 0
+        : (typeof existingLoreStats.llm_arcs === 'number'
+            ? existingLoreStats.llm_arcs
+            : baseArcs.filter((a) => a._llm_done === true).length);
+
     const indexData = {
         version: 2,
         corpus_id: targetId,
@@ -1878,8 +3105,8 @@ export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '
             scenes: totalScenes,
             total_chars: totalChars,
             max_order: maxOrder,
-            llm_scenes: existingPack ? Number(existingPack.indexData?.stats?.llm_scenes || 0) : 0,
-            llm_arcs: existingPack ? Number(existingPack.indexData?.stats?.llm_arcs || 0) : 0,
+            llm_scenes: existingLoreLlmScenes,
+            llm_arcs: existingLoreLlmArcs,
         },
         series_summaries: existingPack?.indexData?.series_summaries || {},
         arcs: baseArcs,
@@ -2156,6 +3383,19 @@ export function normalizeSessionRecall(raw) {
     return out;
 }
 
+function cleanRecentMessageText(raw) {
+    let s = String(raw || '');
+    const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
+    if (taggedUser) s = taggedUser[1];
+    return s
+        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<([a-z0-9_]+_source_reference)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/```html[\s\S]*?```/gi, '')
+        .replace(/<[^>]+>/g, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+}
+
 export function createBrowserTreeAgent(pack) {
     const corpusId = pack.id;
     const corpusConfig = normalizeCorpusConfig(pack.config, corpusId);
@@ -2171,7 +3411,11 @@ export function createBrowserTreeAgent(pack) {
     const sceneSearchHayMap = new Map();
     const searchableScenes = [];
     const categorySet = new Set();
-    const toneSet = new Set();
+    const toneCounts = new Map();
+    const bumpTone = (t) => {
+        if (!t) return;
+        toneCounts.set(t, (toneCounts.get(t) || 0) + 1);
+    };
     const seriesStatsMap = new Map();
     let maxOrderAvailable = 0;
 
@@ -2196,13 +3440,16 @@ export function createBrowserTreeAgent(pack) {
         return null;
     };
 
+    let summarizedScenes = 0;
+    let summarizedArcs = 0;
+
     for (const arc of indexData.arcs || []) {
         arcMap.set(arc.arc_id, arc);
         const arcSeries = String(arc.series || '').trim();
         const arcCat = String(arc.category || '').trim();
         if (arcCat) categorySet.add(arcCat);
         const arcTones = Array.isArray(arc.tone_tags) ? arc.tone_tags.map(String).filter(Boolean) : [];
-        arcTones.forEach((t) => toneSet.add(t));
+        arcTones.forEach(bumpTone);
         if (arc.order != null && Number.isFinite(Number(arc.order))) {
             maxOrderAvailable = Math.max(maxOrderAvailable, Number(arc.order));
         }
@@ -2237,13 +3484,18 @@ export function createBrowserTreeAgent(pack) {
         arcBaseHayMap.set(arc.arc_id, arcBaseHay);
         const arcSceneHays = [];
 
-        for (const sc of arc.scenes || []) {
+        const arcScenes = arc.scenes || [];
+        let arcAllScenesDone = arcScenes.length > 0;
+        for (const sc of arcScenes) {
+            const scDone = sc._llm_done === true || (sc._llm_done !== false && Boolean(String(sc.summary || '').trim()));
+            if (scDone) summarizedScenes += 1;
+            else arcAllScenesDone = false;
             const scOrder = effectiveSceneOrder(sc, arc);
             if (scOrder !== null && Number.isFinite(scOrder)) {
                 maxOrderAvailable = Math.max(maxOrderAvailable, scOrder);
             }
             const scTones = Array.isArray(sc.tone_tags) && sc.tone_tags.length ? sc.tone_tags : arcTones;
-            scTones.forEach((t) => toneSet.add(t));
+            scTones.forEach(bumpTone);
             const scHay = `${sc.title || ''} ${sc.summary || ''}`.toLowerCase();
             sceneSearchHayMap.set(sc.node_id, scHay);
             arcSceneHays.push(scHay);
@@ -2282,16 +3534,28 @@ export function createBrowserTreeAgent(pack) {
                 });
             }
         }
+        if (arc._llm_done === true || (arc._llm_done !== false && arcAllScenesDone && arcScenes.length > 0)) {
+            summarizedArcs += 1;
+        }
         arcFullHayMap.set(arc.arc_id, `${arcBaseHay} ${arcSceneHays.join(' ')}`);
     }
+
+    const explicitLlmScenes = typeof indexData.stats?.llm_scenes === 'number' ? indexData.stats.llm_scenes : null;
+    const explicitLlmArcs = typeof indexData.stats?.llm_arcs === 'number' ? indexData.stats.llm_arcs : null;
+    const resolvedLlmScenes = explicitLlmScenes !== null
+        ? explicitLlmScenes
+        : (explicitLlmArcs === 0 ? 0 : summarizedScenes);
+    const resolvedLlmArcs = explicitLlmArcs !== null
+        ? explicitLlmArcs
+        : (explicitLlmScenes === 0 ? 0 : summarizedArcs);
 
     const stats = {
         arcs: indexData.stats?.arcs || (indexData.arcs || []).length,
         scenes: indexData.stats?.scenes || sceneMetaMap.size,
         total_chars: indexData.stats?.total_chars || searchableScenes.reduce((a, s) => a + s.chars, 0),
         max_order: maxOrderAvailable,
-        llm_scenes: Number(indexData.stats?.llm_scenes || 0),
-        llm_arcs: Number(indexData.stats?.llm_arcs || 0),
+        llm_scenes: resolvedLlmScenes,
+        llm_arcs: resolvedLlmArcs,
     };
     const categories = [...categorySet];
     const seriesList = [...seriesStatsMap.values()].map((s) => ({
@@ -2299,7 +3563,11 @@ export function createBrowserTreeAgent(pack) {
         categories: [...s.categories],
         summary: String(seriesSummaries[s.series] || '').trim(),
     }));
-    const toneTags = [...toneSet];
+    // Cap to top 12 by frequency so legacy corpora with unconstrained tags do not bloat agent prompts.
+    const toneTags = [...toneCounts.entries()]
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 12)
+        .map(([t]) => t);
 
     function resolveMaxOrder(rawMaxOrder) {
         if (rawMaxOrder === undefined || rawMaxOrder === null || rawMaxOrder === '') {
@@ -2625,6 +3893,344 @@ export function createBrowserTreeAgent(pack) {
         }
     }
 
+    async function searchLowCost(payload, apiCfg, { onProgress = null, t0, maxOrder, maxScenes, pov, visibleArcs }) {
+        const query = String(payload.query || '').trim();
+        const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
+        const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
+        const onDemand = String(payload.onDemand || '').trim();
+        const trace = [];
+        const steps = [];
+
+        // Build visible obi pool (strictly filtered by maxOrder spoiler gate)
+        const obiPool = [];
+        const obiById = new Map();
+        for (const { arc, scenes } of visibleArcs) {
+            for (const sc of scenes) {
+                const nid = String(sc.node_id || '').trim();
+                if (!nid) continue;
+                const scOrder = effectiveSceneOrder(sc, arc);
+                const obi = buildSceneObiText(arc, sc);
+                const rec = {
+                    node_id: nid,
+                    arc_id: arc.arc_id,
+                    arc_title: arc.title || '',
+                    series: arc.series || arc.category || '',
+                    title: sc.title || sc.group_title || '',
+                    summary: sc.summary || '',
+                    characters: Array.isArray(sc.characters) && sc.characters.length ? sc.characters : (arc.characters || []),
+                    order: scOrder,
+                    text: obi,
+                };
+                obiPool.push(rec);
+                obiById.set(nid, rec);
+            }
+        }
+
+        // Load librarian memory & match hints (update outer closure variable, never shadow)
+        try {
+            librarianNotes = await idbGetLibrarianMemory(corpusId);
+            pack.librarianMemory = librarianNotes;
+        } catch (_) {
+            librarianNotes = Array.isArray(pack.librarianMemory) ? pack.librarianMemory : librarianNotes;
+        }
+        const recentSnippet = recentChat
+            .slice(-3)
+            .map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || ''))
+            .filter(Boolean)
+            .join('\n');
+        const queryContext = [onDemand, query, recentSnippet.slice(0, 300)].filter(Boolean).join('\n');
+        const matchedNotes = matchLibrarianNotesInBrowser(librarianNotes, queryContext, { expandAliases, maxOrder });
+
+        // Route 1: Directory Obi Vector Search (optional, graceful fallback if unavailable)
+        let vectorHits = [];
+        let vectorStatus = 'skipped';
+        const vecIdx = pack.tocVectors || (await idbGetTocVectors(corpusId));
+        if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
+            pack.tocVectors = vecIdx;
+            const embedModel = String(apiCfg.embedModel || vecIdx.model || '').trim();
+            const hasEmbedEndpoint = Boolean(String(apiCfg.embedBase || apiCfg.chatBase || '').trim());
+            const hasAnyKey = Boolean(String(apiCfg.embedKey || apiCfg.chatKey || '').trim());
+            if (embedModel && hasEmbedEndpoint && hasAnyKey && vecIdx.model === embedModel) {
+                try {
+                    const qText = [onDemand || query, recentChat.slice(-2).map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 120)).join(' ')]
+                        .filter(Boolean)
+                        .join(' ')
+                        .slice(0, 600);
+                    // Pass embedBase/chatBase and embedKey/chatKey separately so requestTocEmbeddings enforces same-origin key isolation.
+                    const [qVec] = await requestTocEmbeddings([qText], {
+                        embedBase: apiCfg.embedBase || '',
+                        chatBase: apiCfg.chatBase || '',
+                        embedKey: apiCfg.embedKey || '',
+                        chatKey: apiCfg.chatKey || '',
+                        embedModel,
+                    });
+                    if (qVec && (!vecIdx.dims || qVec.length === vecIdx.dims)) {
+                        const scored = [];
+                        for (const it of vecIdx.items) {
+                            if (!obiById.has(it.node_id) || !it.q8) continue;
+                            const q8 = getDecodedInt8Vector(it);
+                            const score = dotQueryUnitWithInt8(qVec, q8);
+                            scored.push({ node_id: it.node_id, score });
+                        }
+                        scored.sort((a, b) => b.score - a.score);
+                        vectorHits = scored.slice(0, 80);
+                        vectorStatus = `ok:${vectorHits.length}`;
+                    }
+                } catch (e) {
+                    vectorStatus = `fallback:${e?.message || 'embed_err'}`;
+                }
+            }
+        }
+
+        // Route 2: Directory Obi CJK BM25 (with alias expansion)
+        const rawTokens = queryContext.split(/[\s,，。？！?!、:：;；()（）\[\]【】「」『』]+/).filter((x) => x.length >= 2);
+        const expandedTerms = [];
+        for (const tk of rawTokens.slice(0, 16)) {
+            for (const al of expandAliases(tk)) expandedTerms.push(al);
+        }
+        const bm25Query = [onDemand || query, ...expandedTerms.slice(0, 24)].filter(Boolean).join(' ');
+        const bm25Hits = bm25RankDocuments(bm25Query, obiPool, 60);
+
+        // Route 3: Alias Full-Text Grep + Librarian Memory refs
+        const grepQueryTerms = [...new Set(rawTokens.filter((x) => x.length >= 2).slice(0, 4))].join(' ');
+        const grepRes = grepQueryTerms ? grepScenes(grepQueryTerms, { limit: 10, maxOrder }) : { hits: [] };
+        const grepHits = (grepRes.hits || []).filter((h) => obiById.has(h.node_id)).map((h) => ({ node_id: h.node_id }));
+        const memHits = [];
+        const seenMem = new Set();
+        for (const n of matchedNotes) {
+            for (const r of n.refs || []) {
+                if (r?.node_id && obiById.has(r.node_id) && !seenMem.has(r.node_id)) {
+                    seenMem.add(r.node_id);
+                    memHits.push({ node_id: r.node_id });
+                }
+            }
+        }
+
+        const distinctSeriesCount = new Set(obiPool.map((x) => x.series).filter(Boolean)).size;
+        const fused = rrfFuseLists(
+            [
+                { source: 'vector', items: vectorHits, weight: 1.2 },
+                { source: 'bm25', items: bm25Hits, weight: 1.0 },
+                { source: 'grep', items: grepHits, weight: 1.0 },
+                { source: 'memory', items: memHits, weight: 1.1 },
+            ],
+            {
+                rrfK: 60,
+                limit: 24,
+                pureTop: 12,
+                maxPerArc: 2,
+                arcOfId: (id) => obiById.get(id)?.arc_id,
+                maxPerSeries: distinctSeriesCount >= 4 ? 5 : 0,
+                seriesOfId: (id) => obiById.get(id)?.series,
+            }
+        );
+        const candidates = fused.map((f) => ({ ...obiById.get(f.node_id), _rrf: f })).filter((x) => x && x.node_id);
+
+        const prefilterPreview = `候选书腰 ${candidates.length} 条（向量 ${vectorStatus} / BM25 ${bm25Hits.length} / grep ${grepHits.length} / 笔记 ${memHits.length}）:\n` +
+            candidates.slice(0, 8).map((c) => `- [${c.node_id}] ${c.arc_title} · ${c.title}`).join('\n');
+        trace.push({
+            turn: 0,
+            tool: 'low_cost_prefilter',
+            args: { vectorStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length },
+            result_preview: prefilterPreview,
+        });
+        steps.push({
+            turn: 0,
+            kind: 'tools',
+            llm_ms: 0,
+            tool_ms: Date.now() - t0,
+            reasoning: '',
+            calls: [{
+                name: 'low_cost_prefilter',
+                args: { vectorStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length },
+                summary: `混合预筛：向量(${vectorStatus}) + BM25(${bm25Hits.length}) + grep(${grepHits.length}) → ${candidates.length}条书腰`,
+                result_preview: prefilterPreview,
+                meta: {},
+            }],
+        });
+
+        if (!candidates.length) {
+            return {
+                ok: true,
+                corpus_id: corpusId,
+                corpus_name: corpusConfig.name,
+                retrieval_mode: 'low-cost',
+                max_order: maxOrder,
+                skip: true,
+                reason: '无匹配候选目录',
+                took_ms: Date.now() - t0,
+                turns: 0,
+                trace,
+                steps,
+                traversal: { series_listed: false, listed_arcs: [], expanded_arcs: [], read_scenes: [], selected_nodes: [], greps: [] },
+                prompts: { system: '', user: '' },
+                raw_answer: '',
+                usage: { prompt: 0, completion: 0 },
+                timeline_note: '',
+                guide: '',
+                scenes: [],
+                outlines: [],
+                relations: [],
+                librarian_memory: { matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })), saved: null },
+            };
+        }
+
+        // Single-round lightweight LLM final decision (NO tools -> guaranteed 1 turn)
+        if (typeof onProgress === 'function') {
+            onProgress({ turn: 1, kind: 'content', toolNames: [] });
+        }
+        const candBlock = candidates
+            .map((c, idx) => `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''} ${c.text}`)
+            .join('\n');
+        const recentBlock = recentChat
+            .slice(-5)
+            .map((m) => {
+                const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 240);
+                return txt ? `${m.role === 'user' ? '用户' : (m.name || '角色')}: ${txt}` : '';
+            })
+            .filter(Boolean)
+            .join('\n');
+        const normRecall = normalizeSessionRecall(sessionRecall);
+        const repLimit = Math.min(maxScenes, 3);
+        const sysPrompt =
+            `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由书腰向量与别名检索为你初筛出最多 24 条跨卷候选目录书腰。\n` +
+            `请先通览全部候选书腰把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
+            `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
+            `规则：\n` +
+            `1) 若当前消息只是纯日常闲聊、无需翻查原著过往剧情或设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
+            `2) 不必塞满原文：scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段的节点放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文），从而兼顾完整覆盖与上下文精简。\n` +
+            `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
+            (pov ? `4) 当前检索视角角色：${pov}。\n` : '');
+        const userPrompt =
+            (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
+            (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
+            `【本轮用户输入】\n${query || onDemand}\n\n` +
+            `【候选目录书腰（仅可从中挑选 node_id）】\n${candBlock}`;
+
+        const res = await callChat({
+            base: apiCfg.chatBase,
+            key: apiCfg.chatKey,
+            model: apiCfg.chatModel || 'deepseek-chat',
+            messages: [
+                { role: 'system', content: sysPrompt },
+                { role: 'user', content: userPrompt },
+            ],
+            tools: null,
+            maxTokens: apiCfg.maxTokens,
+            temperature: apiCfg.temperature,
+            reasoningEffort: apiCfg.reasoningEffort,
+            stream: apiCfg.llmStream !== false,
+            onDelta: typeof onProgress === 'function' ? (d) => onProgress({ turn: 1, ...d }) : null,
+        });
+
+        const rawAnswer = String(res?.choices?.[0]?.message?.content || res?.message?.content || '').trim();
+        const promptTokens = Number(res?.usage?.prompt_tokens) || 0;
+        const completionTokens = Number(res?.usage?.completion_tokens) || 0;
+        const parsed = extractJsonObject(rawAnswer) || {};
+        const allowedIds = new Set(candidates.map((c) => c.node_id));
+        const pickedIds = Array.isArray(parsed.scene_node_ids)
+            ? [...new Set(parsed.scene_node_ids.map((x) => String(x || '').trim()).filter((id) => allowedIds.has(id)))].slice(0, maxScenes)
+            : [];
+        const pickedSet = new Set(pickedIds);
+        const outlineIds = Array.isArray(parsed.outline_node_ids)
+            ? [...new Set(parsed.outline_node_ids.map((x) => String(x || '').trim()).filter((id) => allowedIds.has(id) && !pickedSet.has(id)))].slice(0, 8)
+            : [];
+        const shouldSkip = Boolean(parsed.skip) || (pickedIds.length === 0 && outlineIds.length === 0);
+        const finalScenes = [];
+        const finalOutlines = [];
+        if (!shouldSkip) {
+            for (const nid of pickedIds) {
+                const sc = getSceneText(nid, { maxOrder });
+                if (sc && !sc.blocked) finalScenes.push(sc);
+            }
+            const byArc = new Map();
+            for (const nid of outlineIds) {
+                const rec = obiById.get(nid);
+                if (!rec) continue;
+                const key = String(rec.arc_id || nid);
+                if (!byArc.has(key)) {
+                    const arcObj = arcMap.get(rec.arc_id) || {};
+                    byArc.set(key, {
+                        arc_id: rec.arc_id || key,
+                        title: rec.arc_title || arcObj.title || rec.title,
+                        category: rec.series || arcObj.series || arcObj.category || '',
+                        description: String(arcObj.summary || '').slice(0, 140),
+                        lines: [],
+                    });
+                }
+                byArc.get(key).lines.push(`- [${rec.node_id}] ${rec.title}${rec.summary ? '：' + rec.summary : ''}`);
+            }
+            for (const o of byArc.values()) {
+                finalOutlines.push({
+                    arc_id: o.arc_id,
+                    title: o.title,
+                    category: o.category,
+                    scene_count: o.lines.length,
+                    description: o.description,
+                    outline_text: o.lines.join('\n'),
+                });
+            }
+        }
+        const guide = shouldSkip ? '' : String(parsed.guide || '').trim();
+        const reason = shouldSkip ? String(parsed.reason || '本轮无需翻查原著').trim() : '';
+
+        let savedMemory = null;
+        if (finalScenes.length > 0) {
+            try {
+                const candidate = deriveLibrarianNoteInBrowser(
+                    { query: onDemand || query, sceneAnchor: payload.sceneAnchor },
+                    { guide, scenes: finalScenes },
+                    corpusConfig
+                );
+                if (candidate) {
+                    const readSet = new Set(finalScenes.map((s) => s.node_id));
+                    const usedMatchedIds = matchedNotes
+                        .filter((n) => (n.refs || []).some((r) => readSet.has(r.node_id)))
+                        .map((n) => n.id);
+                    const memRes = recordLibrarianNoteInBrowser(librarianNotes, candidate, { matchedIds: usedMatchedIds });
+                    librarianNotes = memRes.notes;
+                    pack.librarianMemory = librarianNotes;
+                    savedMemory = memRes.saved;
+                    persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
+                }
+            } catch (_) {}
+        }
+
+        return {
+            ok: true,
+            corpus_id: corpusId,
+            corpus_name: corpusConfig.name,
+            retrieval_mode: 'low-cost',
+            max_order: maxOrder,
+            skip: !finalScenes.length && !finalOutlines.length && !guide,
+            reason: !finalScenes.length && !finalOutlines.length && !guide ? (reason || '无命中片段') : '',
+            took_ms: Date.now() - t0,
+            turns: 1,
+            trace,
+            steps,
+            traversal: {
+                series_listed: false,
+                listed_arcs: [...new Set(candidates.map((c) => c.arc_id).filter(Boolean))],
+                expanded_arcs: [...new Set([...finalScenes, ...finalOutlines].map((s) => s.arc_id).filter(Boolean))],
+                read_scenes: finalScenes.map((s) => s.node_id),
+                selected_nodes: [...new Set([...finalScenes.map((s) => s.node_id), ...finalOutlines.map((o) => o.node_id)])],
+                greps: grepQueryTerms ? [grepQueryTerms] : [],
+            },
+            prompts: { system: sysPrompt, user: userPrompt },
+            raw_answer: rawAnswer,
+            usage: { prompt: promptTokens, completion: completionTokens },
+            timeline_note: '',
+            guide,
+            scenes: finalScenes,
+            outlines: finalOutlines,
+            relations: [],
+            librarian_memory: {
+                matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })),
+                saved: savedMemory,
+            },
+        };
+    }
+
     async function search(payload, apiCfg, { onProgress = null } = {}) {
         const t0 = Date.now();
         const maxOrder = resolveMaxOrder(payload.maxOrder);
@@ -2644,6 +4250,11 @@ export function createBrowserTreeAgent(pack) {
                 scenes: (a.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, a), maxOrder)),
             }))
             .filter((x) => x.scenes.length > 0);
+
+        const retrievalMode = String(payload.retrievalMode || apiCfg?.retrievalMode || 'agent').trim().toLowerCase();
+        if (retrievalMode === 'low-cost') {
+            return searchLowCost(payload, apiCfg, { onProgress, t0, maxOrder, maxScenes, pov, visibleArcs });
+        }
         const visibleSeriesList = buildSeriesListFromVisible(visibleArcs, maxOrder);
 
         const hasSeriesTool = visibleSeriesList.length >= 2;
@@ -2766,6 +4377,101 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
         });
         const librarianHints = formatLibrarianHintsInBrowser(matchedNotes);
 
+        // Optional Turn-0 directory obi vector roadmap for deep agent (zero extra tools, strictly obeys maxOrder)
+        let vectorRoadmapHint = '';
+        let vecTraceInfo = null;
+        const tVec0 = Date.now();
+        try {
+            const vecIdx = pack.tocVectors || (await idbGetTocVectors(corpusId));
+            if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
+                pack.tocVectors = vecIdx;
+                const embedModel = String(apiCfg.embedModel || vecIdx.model || '').trim();
+                const embedBase = String(apiCfg.embedBase || apiCfg.chatBase || '').trim();
+                const embedKey = String(apiCfg.embedKey || apiCfg.chatKey || '').trim();
+                const qText = [payload.onDemand || payload.query || '', ...(Array.isArray(payload.recentChat) ? payload.recentChat.slice(-2).map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 120)) : [])]
+                    .filter(Boolean)
+                    .join(' ')
+                    .slice(0, 600);
+                if (!qText || !embedModel || !embedBase || !embedKey) {
+                    vecTraceInfo = {
+                        status: 'skipped',
+                        model: embedModel || vecIdx.model || '',
+                        ms: Date.now() - tVec0,
+                        summary: `书腰向量路标跳过（缺少${!embedKey ? ' API Key' : !embedBase ? ' Base URL' : !embedModel ? ' 模型名' : ' 查询文本'}）`,
+                        preview: `已加载 ${vecIdx.items.length} 幕向量 (${vecIdx.model})，但未配置完整 Embedding 接口`,
+                    };
+                } else if (vecIdx.model !== embedModel) {
+                    vecTraceInfo = {
+                        status: 'model_mismatch',
+                        model: embedModel,
+                        ms: Date.now() - tVec0,
+                        summary: `书腰向量路标跳过（模型不匹配：向量为 ${vecIdx.model}，配置为 ${embedModel}）`,
+                        preview: `请将 Embedding 模型名改为 ${vecIdx.model} 或重新构建向量`,
+                    };
+                } else {
+                    const visibleMap = new Map();
+                    for (const { arc, scenes } of visibleArcs) {
+                        for (const sc of scenes) {
+                            const nid = String(sc.node_id || '').trim();
+                            if (nid) visibleMap.set(nid, { arc, sc, order: effectiveSceneOrder(sc, arc) });
+                        }
+                    }
+                    const [qVec] = await requestTocEmbeddings([qText], {
+                        embedBase: apiCfg.embedBase || '',
+                        chatBase: apiCfg.chatBase || '',
+                        embedKey: apiCfg.embedKey || '',
+                        chatKey: apiCfg.chatKey || '',
+                        embedModel,
+                    });
+                    if (qVec && (!vecIdx.dims || qVec.length === vecIdx.dims)) {
+                        const scored = [];
+                        for (const it of vecIdx.items) {
+                            if (!visibleMap.has(it.node_id) || !it.q8) continue;
+                            const q8 = getDecodedInt8Vector(it);
+                            scored.push({ node_id: it.node_id, score: dotQueryUnitWithInt8(qVec, q8) });
+                        }
+                        scored.sort((a, b) => b.score - a.score);
+                        const arcCnt = new Map();
+                        const top = [];
+                        for (const s of scored) {
+                            const info = visibleMap.get(s.node_id);
+                            const aid = String(info?.arc?.arc_id || '');
+                            if (aid && (arcCnt.get(aid) || 0) >= 2) continue;
+                            if (aid) arcCnt.set(aid, (arcCnt.get(aid) || 0) + 1);
+                            top.push({ ...s, info });
+                            if (top.length >= 8) break;
+                        }
+                        if (top.length) {
+                            const lines = top.map((x) => {
+                                const { arc, sc, order } = x.info;
+                                const obi = buildSceneObiText(arc, sc).slice(0, 180);
+                                return `- [${x.node_id}]${order ? `(序${order})` : ''} ${obi}`;
+                            });
+                            vectorRoadmapHint =
+                                `【目录书腰语义路标】（由书腰向量按当前语义预筛出的跨卷候选，可直接调用 read_scene 核实原文，也可结合目录/grep 补充；纯闲聊请直接跳过）\n` +
+                                lines.join('\n');
+                            vecTraceInfo = {
+                                status: 'ok',
+                                model: embedModel,
+                                ms: Date.now() - tVec0,
+                                summary: `书腰向量路标命中 ${top.length} 条跨卷候选 (${embedModel})`,
+                                preview: lines.join('\n'),
+                            };
+                        }
+                    }
+                }
+            }
+        } catch (err) {
+            console.warn('[LoreCodex][toc_vector_roadmap]', err);
+            vecTraceInfo = {
+                status: 'error',
+                model: String(apiCfg.embedModel || '').trim(),
+                ms: Date.now() - tVec0,
+                summary: `书腰向量路标失败（已自动回退纯树检索）：${err?.message || err}`,
+                preview: String(err?.message || err),
+            };
+        }
+
         const userParts = [];
         const anchorBits = [];
         if (payload.sceneAnchor?.charName) anchorBits.push(`当前角色：${payload.sceneAnchor.charName} | 用户：${payload.sceneAnchor.userName || '旅人'}`);
@@ -2774,8 +4480,17 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
         const sessionRecall = normalizeSessionRecall(payload.sessionRecall);
         if (sessionRecall.length) userParts.push(`【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解对话里的指代，不要据此去原作里找本局独有的事件）\n${sessionRecall.join('\n')}`);
         if (librarianHints) userParts.push(librarianHints);
+        if (vectorRoadmapHint) userParts.push(vectorRoadmapHint);
         if (Array.isArray(payload.recentChat) && payload.recentChat.length) {
-            userParts.push(`【最近对话】\n` + payload.recentChat.map((m) => `[${m.name || m.role}]: ${m.text}`).join('\n'));
+            const cleanLines = payload.recentChat
+                .map((m) => {
+                    const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '');
+                    return txt ? `[${m.name || m.role}]: ${txt}` : '';
+                })
+                .filter(Boolean);
+            if (cleanLines.length) {
+                userParts.push(`【最近对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n` + cleanLines.join('\n'));
+            }
         }
         if (payload.onDemand) userParts.push(`【显式检索】\n${payload.onDemand}`);
         if (payload.query) userParts.push(`【当前输入】\n${payload.query}`);
@@ -2789,6 +4504,23 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
         const readScenesMap = new Map();
         const trace = [];
         const steps = [];
+        if (vecTraceInfo) {
+            trace.push(`T0(${vecTraceInfo.ms}ms): toc_vector_roadmap -> ${vecTraceInfo.summary}`);
+            steps.push({
+                turn: 0,
+                kind: 'tools',
+                llm_ms: 0,
+                tool_ms: vecTraceInfo.ms,
+                reasoning: '',
+                calls: [{
+                    name: 'toc_vector_roadmap',
+                    args: { status: vecTraceInfo.status, model: vecTraceInfo.model },
+                    summary: vecTraceInfo.summary,
+                    result_preview: vecTraceInfo.preview,
+                    meta: {},
+                }],
+            });
+        }
         const listedArcsSet = new Set();
         const expandedArcsSet = new Set();
         const readNodesSet = new Set();
@@ -3222,9 +4954,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                     librarianNotes = memRes.notes;
                     pack.librarianMemory = librarianNotes;
                     savedMemory = memRes.saved;
-                    if (typeof indexedDB !== 'undefined') {
-                        idbSetMeta(`librarian_memory:${corpusId}`, librarianNotes).catch(() => {});
-                    }
+                    persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
                 }
             } catch (_) {}
         }
@@ -3271,9 +5001,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
             const res = applyLibrarianMemoryActionInBrowser(librarianNotes, actionPayload);
             librarianNotes = res.notes;
             pack.librarianMemory = librarianNotes;
-            if (typeof indexedDB !== 'undefined') {
-                await idbSetMeta(`librarian_memory:${corpusId}`, librarianNotes).catch(() => {});
-            }
+            await persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
             return { ok: true, corpus_id: corpusId, count: librarianNotes.length, changed: res.changed, notes: librarianNotes };
         },
         search,
@@ -4205,22 +5933,23 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
 
     const finalizeSingleSceneArc = (arc) => {
         const scenes = arc.scenes || [];
-        if (scenes.length === 1) {
-            const sc = scenes[0];
-            arc.description = sc.summary || arc.description;
-            if (sc._chars?.length) arc.characters = sc._chars.slice(0, 8);
-            arc.tone_tags = (sc.tone_tags || ['叙事/剧情']).slice(0, 2);
-            arc.key_items = sc.title ? [sc.title] : [];
-        }
+        if (scenes.length !== 1 || scenes[0]._llm_done !== true) return false;
+        const sc = scenes[0];
+        arc.description = sc.summary || arc.description;
+        if (sc._chars?.length) arc.characters = sc._chars.slice(0, 8);
+        arc.tone_tags = normalizeToneTags(sc.tone_tags, arc.tone_tags);
+        arc.key_items = sc.title ? [sc.title] : [];
         arc._llm_done = true;
-        for (const s of scenes) delete s._chars;
+        delete sc._chars;
         completedArcs += 1;
+        return true;
     };
 
     // Pre-collect global scene tasks & pre-ready arcs (supports resume where leaves finished earlier)
     const sceneTasks = [];
     const arcPendingScenes = new Map();
     const readyMultiArcs = [];
+    let preReadyFinalized = 0;
 
     for (const arc of targetArcs) {
         const scenes = arc.scenes || [];
@@ -4236,9 +5965,9 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
         }
         arcPendingScenes.set(arc.arc_id, pendingForArc);
         if (pendingForArc === 0) {
-            if (scenes.length <= 1) {
-                finalizeSingleSceneArc(arc);
-            } else {
+            if (scenes.length === 1) {
+                if (finalizeSingleSceneArc(arc)) preReadyFinalized += 1;
+            } else if (scenes.length > 1 && scenes.every((s) => s._llm_done === true)) {
                 readyMultiArcs.push(arc);
             }
         }
@@ -4273,7 +6002,7 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                             `1. title: 6-14字场景标题，概括地点/人物或核心事件；\n` +
                             `2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n` +
                             `3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n` +
-                            `4. tone_tags: 从 [战斗/危机, 温情/日常, 心理/独白, 权谋/悬疑, 设定/档案, 叙事/剧情] 中选 1-2 个标签。\n` +
+                            `4. tone_tags: 仅能从 [${ALLOWED_TONE_TAGS.join(', ')}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n` +
                             `只输出严格 JSON：{"title":"...","summary":"...","characters":[],"tone_tags":[]}\n\n` +
                             `所属篇章：${arc.series || ''} / ${arc.title}\n正文：\n${rawText}`;
                         const tCall = Date.now();
@@ -4282,9 +6011,7 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                         const dt = Math.max(1, Date.now() - tCall);
                         sc.title = String(parsed.title || '').trim() || sc.title || `${arc.title}·片段`;
                         sc.summary = String(parsed.summary || '').trim() || sc.summary;
-                        sc.tone_tags = Array.isArray(parsed.tone_tags)
-                            ? parsed.tone_tags.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 2)
-                            : sc.tone_tags || ['叙事/剧情'];
+                        sc.tone_tags = normalizeToneTags(parsed.tone_tags, sc.tone_tags);
                         sc._chars = Array.isArray(parsed.characters)
                             ? parsed.characters.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
                             : [];
@@ -4371,7 +6098,7 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                             `根据《${bookName}》篇章的子场景摘要提炼篇章总目信息：\n` +
                             `1. description: 1-2句话（60-120字）概括全章核心人物与事件，必须保留团队/势力/身份变动（如队长交接、更名、分队重组、吸纳新成员）与重要往事揭秘；\n` +
                             `2. characters: 核心出场及关键提及人物数组（最多8人）；\n` +
-                            `3. tone_tags: 1-2个氛围标签。\n` +
+                            `3. tone_tags: 仅能从 [${ALLOWED_TONE_TAGS.join(', ')}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n` +
                             `只输出 JSON：{"description":"...","characters":[],"tone_tags":[]}\n\n` +
                             `篇章：${arc.series || ''} / ${arc.title}\n子场景：\n${scLines}`;
                         const tArc = Date.now();
@@ -4383,9 +6110,14 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                             ? parsedArc.characters.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
                             : [];
                         if (chars.length) arc.characters = chars;
-                        arc.tone_tags = Array.isArray(parsedArc.tone_tags)
-                            ? parsedArc.tone_tags.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 2)
-                            : arc.tone_tags || ['叙事/剧情'];
+                        const scToneCounts = new Map();
+                        for (const sc of scenes) {
+                            for (const t of normalizeToneTags(sc.tone_tags)) {
+                                scToneCounts.set(t, (scToneCounts.get(t) || 0) + 1);
+                            }
+                        }
+                        const scTopTones = [...scToneCounts.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
+                        arc.tone_tags = normalizeToneTags(parsedArc.tone_tags, scTopTones.length ? scTopTones : arc.tone_tags);
                         arc.key_items = scenes
                             .slice(0, 8)
                             .map((s) => s.title)
@@ -4501,6 +6233,8 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                 );
             }
 
+            await persistStatsAndCheckpoint(true);
+        } else if (preReadyFinalized > 0 || completedArcs > 0 || upgradedScenes > 0) {
             await persistStatsAndCheckpoint(true);
         }
     } catch (err) {

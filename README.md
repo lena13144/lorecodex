@@ -43,18 +43,19 @@ LoreCodex 的做法是：
 | 防剧透 | 无 | 无 | 按章节进度锁定可见范围（含手账联动过滤） |
 | 重复与关联查询 | 静态关键词 | 每次重搜切片 | 司书手账沉淀原文指针与关联边，二次命中直达原文 |
 
-**代价与局限也要说清楚：** 每轮对话都会调用检索模型；虽然 v3.0 通过司书手账和提示词瘦身把重复/关联主题的 token 消耗压低了约 60%~70%，但查原文时依然会产生 2~4 次工具往返请求，**对 RPM 限流极严或按次计费的公益站依然不够友好**（纯闲聊跳过也需要 1 次调用）。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
+**代价与局限也要说清楚：** 每轮对话都会调用检索模型；深度多轮翻树模式在查原文时会产生 2~4 次工具往返请求（v3.0 通过司书手账与提示词瘦身已压低约 60%~70% token 消耗）。如果你的接口 **RPM 限流极严或按次计费**，v3.1 新增的**低成本单轮终审模式（`low-cost`）**可通过「目录书腰向量（可选）+ CJK BM25 + 别名搜索 + RRF 融合」离线初筛，再固定 **1 次** Chat 终审挑幕并注入完整原文。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
 
 ## 主要功能
 
-1. **纯前端，免后台。** 插件内置 IndexedDB 引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程。
-2. **多种来源合成一棵树。** 支持 `.txt`（自动识别 UTF-8 / GB18030）、`.epub`、`.md`、SillyTavern 世界书 `.json`、带 `character_book` 的 V2 角色卡 `.json`，以及单文件书库包 `.lorepack.json`。
-3. **LLM 建目录，可断点续传。** 按卷并发生成分幕摘要和卷总览，把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`）。进度实时写入 IndexedDB，暂停后可以接着建。
-4. **别名全文搜索。** 搜任一称呼会自动展开同一人物的所有别名，数百万字通常在 15 毫秒内完成；正文中出场但目录没署名的场景会标记为 `[CAMEO]`。
-5. **会成长的司书手账（笺语 / Loria）。** 每次经 `read_scene` 核实后，在本地沉淀主题线索、原文节点指针、宏观卷路标与指数衰减的共现关联边（零向量，严格遵守 `maxOrder` 防剧透门控）。工作台「司书手账」支持检索、锁定、删除与点击直达原文。
-6. **防剧透进度锁（`maxOrder`）。** 设置后，目录、搜索、读取与司书手账都不会返回之后的章节；不属于任何章节的通用设定不受影响。
-7. **本局记忆召回。** 如果你的数据库类插件在消息里附带了 `# 记忆召回` 块（`编号(摘要)` 格式），检索模型会用它来理解当前对话里的指代，但不会拿它去原作里搜本局才发生的事。
-8. **可分享的书库包。** 建好的目录可以导出为 `.lorepack.json`，别人导入即可使用，不必再付一次建目录的费用。
+1. **纯前端，免后台（支持 `IndexedDB` 与 `st-files` 跨设备存储）。** 插件内置纯前端引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程；还可在「酒馆设置」中切换将书库与司书手账存到 SillyTavern 后端文件目录（`/api/files`）实现跨设备同步（API Key 始终保留在本地，不上传）。
+2. **双检索模式：深度多轮翻树 + 低成本单轮终审（v3.1 新增）。** 默认「深度多轮翻树（`agent`）」适合复杂跨卷查证；「低成本单轮终审（`low-cost`）」不切文章、只对目录书腰建 Int8 量化向量（可选，不配 Embedding 也可靠 BM25 + 别名运行），混合召回后固定 1 次 Chat 终审并注入完整原文，大幅节省请求次数与成本。
+3. **多种来源合成一棵树。** 支持 `.txt`（自动识别 UTF-8 / GB18030）、`.epub`、`.md`、SillyTavern 世界书 `.json`、带 `character_book` 的 V2 角色卡 `.json`，以及单文件书库包 `.lorepack.json`。
+4. **LLM 建目录，可断点续传与标准标签约束。** 按卷并发生成分幕摘要和卷总览，把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`），并将氛围标签严格约束归一化至 6 类标准标签（旧书过多野生标签在目录栏自动折叠）。进度实时持久化，暂停后可以接着建。
+5. **别名全文搜索。** 搜任一称呼会自动展开同一人物的所有别名，数百万字通常在 15 毫秒内完成；正文中出场但目录没署名的场景会标记为 `[CAMEO]`。
+6. **会成长的司书手账（笺语 / Loria）。** 每次经 `read_scene` 核实后，在本地沉淀主题线索、原文节点指针、宏观卷路标与指数衰减的共现关联边（零向量，严格遵守 `maxOrder` 防剧透门控）。工作台「司书手账」支持检索、锁定、删除与点击直达原文。
+7. **防剧透进度锁（`maxOrder`）。** 设置后，目录、搜索、向量预筛、读取与司书手账都不会返回之后的章节；不属于任何章节的通用设定不受影响。
+8. **本局记忆召回。** 如果你的数据库类插件在消息里附带了 `# 记忆召回` 块（`编号(摘要)` 格式），检索模型会用它来理解当前对话里的指代，但不会拿它去原作里搜本局才发生的事。
+9. **可分享的书库包。** 建好的目录可以导出为 `.lorepack.json`，别人导入即可使用，不必再付一次建目录的费用。
 
 ---
 
@@ -126,10 +127,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v3.0.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB 前端引擎、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v3.0.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v3.0.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v3.0.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v3.1.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v3.1.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v3.1.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v3.1.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 

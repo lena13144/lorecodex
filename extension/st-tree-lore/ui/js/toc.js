@@ -15,6 +15,12 @@ import { fetchGrep } from './api.js';
 let grepTimer = null;
 let grepSeq = 0;
 let tocListWired = false;
+let toneExpanded = false;
+const TONE_COLLAPSE_LIMIT = 12;
+
+export function resetToneExpanded() {
+  toneExpanded = false;
+}
 
 function ensureTocDelegation() {
   if (tocListWired) return;
@@ -79,21 +85,35 @@ export function renderFilters() {
       });
     });
 
-  const toneSet = new Set();
+  const toneCounts = new Map();
   for (const a of arcs) {
-    for (const t of a.tone_tags || []) toneSet.add(t);
-    for (const s of a.scenes || []) for (const t of s.tone_tags || []) toneSet.add(t);
+    for (const t of a.tone_tags || []) if (t) toneCounts.set(t, (toneCounts.get(t) || 0) + 1);
+    for (const s of a.scenes || []) for (const t of s.tone_tags || []) if (t) toneCounts.set(t, (toneCounts.get(t) || 0) + 1);
   }
-  const tones = ['全部', ...toneSet];
+  const sortedTones = [...toneCounts.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
+  const tones = ['全部', ...sortedTones];
   if (!tones.includes(state.tone)) state.tone = '全部';
 
   if (tones.length > 1) {
     $('#toneBar').style.display = 'flex';
-    $('#toneBar').innerHTML = tones
+    const hasOverflow = sortedTones.length > TONE_COLLAPSE_LIMIT;
+    let visibleTones = tones;
+    if (hasOverflow && !toneExpanded) {
+      const top = sortedTones.slice(0, TONE_COLLAPSE_LIMIT);
+      if (state.tone !== '全部' && !top.includes(state.tone)) top.push(state.tone);
+      visibleTones = ['全部', ...top];
+    }
+    const hiddenCount = Math.max(0, sortedTones.length - (visibleTones.length - 1));
+    const chipsHtml = visibleTones
       .map((t) => `<span class="tone-chip ${state.tone === t ? 'active' : ''}" data-tone="${esc(t)}">${esc(t)}</span>`)
       .join('');
+    const showToggle = hasOverflow && (toneExpanded || hiddenCount > 0);
+    const toggleHtml = showToggle
+      ? `<span class="tone-chip" data-tone-toggle="1">${toneExpanded ? '收起' : `+${hiddenCount} 更多`}</span>`
+      : '';
+    $('#toneBar').innerHTML = chipsHtml + toggleHtml;
     $('#toneBar')
-      .querySelectorAll('.tone-chip')
+      .querySelectorAll('.tone-chip[data-tone]')
       .forEach((el) => {
         el.addEventListener('click', () => {
           state.tone = el.dataset.tone;
@@ -102,6 +122,13 @@ export function renderFilters() {
           else renderToc();
         });
       });
+    const toggleEl = $('#toneBar').querySelector('.tone-chip[data-tone-toggle]');
+    if (toggleEl) {
+      toggleEl.addEventListener('click', () => {
+        toneExpanded = !toneExpanded;
+        renderFilters();
+      });
+    }
   } else {
     $('#toneBar').style.display = 'none';
     $('#toneBar').innerHTML = '';
@@ -123,7 +150,7 @@ function renderArcCard(a, { listed, expanded, read, selected, selectedArcs, read
   else if (isExp) stamp = '<span class="stamp exp">翻幕</span>';
   else if (isList) stamp = '<span class="stamp list">候补</span>';
 
-  const ordBadge = a.order !== null && a.order !== undefined ? `<span class="tone-pill">序${esc(a.order)}</span>` : '';
+  const ordText = a.order !== null && a.order !== undefined ? `序 ${esc(a.order)}` : '';
   const tones = (a.tone_tags || [])
     .slice(0, 2)
     .map((t) => `<span class="tone-pill">${esc(t)}</span>`)
@@ -151,8 +178,8 @@ function renderArcCard(a, { listed, expanded, read, selected, selectedArcs, read
         <span class="arc-no">${esc(a.arc_id)}</span>
       </div>
       <div class="arc-line2">
-        <span>${esc(a.category)} · ${scenesList.length} 幕 · ${(Number(a.total_chars) || 0).toLocaleString()} 字</span>
-        <span style="display:flex;gap:3px;align-items:center;">${ordBadge}${tones}${stamp}</span>
+        <span>${ordText ? `${ordText} · ` : ''}${esc(a.category)} · ${scenesList.length} 幕 · ${(Number(a.total_chars) || 0).toLocaleString()} 字</span>
+        <span style="display:flex;gap:5px;align-items:center;">${tones}${stamp}</span>
       </div>
     </div>
     ${scenesBlock}

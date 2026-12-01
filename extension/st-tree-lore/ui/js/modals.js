@@ -17,6 +17,10 @@ import {
   fetchJob,
   fetchCorpora,
   exportCorpusLorepack,
+  setLocalStorageMode,
+  fetchTocVectorStatus,
+  buildTocVectors,
+  importTocVectors,
 } from './api.js';
 
 function formatDurationZh(ms) {
@@ -435,8 +439,20 @@ export async function openSettingsModal() {
   `);
 
   try {
-    const cfg = await fetchConfig();
+    const [cfg, vecStatus] = await Promise.all([
+      fetchConfig(),
+      state.corpusId
+        ? fetchTocVectorStatus(state.corpusId).catch(() => ({ supported: false, count: 0, total: 0 }))
+        : Promise.resolve({ supported: false, count: 0, total: 0 }),
+    ]);
     if (seq !== modalSeq) return;
+    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.retrievalMode === 'low-cost');
+    const totalScenes = Number(state.index?.stats?.scenes) || vecStatus.total || vecStatus.count;
+    const vecSummary = vecStatus.supported
+      ? vecStatus.count > 0
+        ? `当前书库已建 ${vecStatus.count}/${totalScenes} 幕书腰向量${vecStatus.model ? `（${vecStatus.model}）` : ''}`
+        : '当前书库尚未构建目录书腰向量'
+      : '';
     const corpusOptions = state.corpora
       .map((c) => `<option value="${esc(c.id)}" ${c.id === cfg.defaultCorpus ? 'selected' : ''}>${esc(c.name)} (${esc(c.id)})</option>`)
       .join('');
@@ -493,6 +509,46 @@ export async function openSettingsModal() {
           <input id="cfgStream" type="checkbox" ${cfg.llmStream !== false ? 'checked' : ''} />
           <span>流式请求（推荐）：长时间思考不会被超时或中转站掐断。若接口不支持流式，关掉即可。</span>
         </label>
+        <details style="margin-top:10px;border:1px solid var(--rule);border-radius:8px;padding:8px 10px;" ${vecOpen ? 'open' : ''}>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">目录书腰向量与低成本单轮模式（可选）</summary>
+          <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
+            <div class="fld-row-2">
+              <div class="fld-group">
+                <label class="fld">默认检索模式</label>
+                <select id="cfgRetrievalMode" class="fld-sel">
+                  <option value="agent" ${cfg.retrievalMode !== 'low-cost' ? 'selected' : ''}>多轮深挖 Agent（默认）</option>
+                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（向量+BM25+大纲）</option>
+                </select>
+              </div>
+              <div class="fld-group">
+                <label class="fld">Embedding 模型名称</label>
+                <input id="cfgEmbedModel" type="text" value="${esc(cfg.embedModel || '')}" placeholder="如 BAAI/bge-m3 或 text-embedding-3-small" />
+              </div>
+            </div>
+            <div class="fld-row-2">
+              <div class="fld-group">
+                <label class="fld">Embedding Base URL（留空复用上方 Base）</label>
+                <input id="cfgEmbedBase" type="text" value="${esc(cfg.embedBase || '')}" placeholder="留空默认复用上方 API Base" />
+              </div>
+              <div class="fld-group">
+                <label class="fld">Embedding API Key（同域名可留空）</label>
+                <input id="cfgEmbedKey" type="password" value="" placeholder="${cfg.embedKey ? '已配置密钥（留空不变）' : '留空复用上方 Key（仅同域名）'}" />
+              </div>
+            </div>
+            ${
+              vecStatus.supported && state.corpusId
+                ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                    <span id="cfgVecStatus" class="pane-sub" style="margin:0;">${esc(vecSummary)}</span>
+                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                      <button id="cfgBuildVecBtn" type="button" class="btn-sm">构建/更新书腰向量</button>
+                      <button id="cfgImportVecBtn" type="button" class="btn-sm">导入向量 JSON</button>
+                      <input id="cfgImportVecFile" type="file" accept=".json,application/json" style="display:none;" />
+                    </div>
+                  </div>`
+                : ''
+            }
+          </div>
+        </details>
         <div id="cfgStatus" class="pane-sub"></div>
       </div>
       <div class="modal-foot">
@@ -572,9 +628,14 @@ export async function openSettingsModal() {
           temperature: parsedTemp !== null && Number.isFinite(parsedTemp) && parsedTemp >= 0 && parsedTemp <= 2 ? parsedTemp : null,
           reasoningEffort: reVal || null,
           llmStream: $('#cfgStream') ? $('#cfgStream').checked : true,
+          retrievalMode: $('#cfgRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
+          embedBase: ($('#cfgEmbedBase')?.value || '').trim(),
+          embedModel: ($('#cfgEmbedModel')?.value || '').trim(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
+        const newEmbedKey = ($('#cfgEmbedKey')?.value || '').trim();
+        if (newEmbedKey) patch.embedKey = newEmbedKey;
         const res = await saveConfig(patch);
         state.modelName = res.config?.chatModel || patch.chatModel;
         actions.refreshModelMeta?.();
@@ -585,6 +646,63 @@ export async function openSettingsModal() {
         if (seq === modalSeq) $('#cfgStatus').textContent = '保存失败: ' + e.message;
       } finally {
         if (seq === modalSeq) btn.disabled = false;
+      }
+    });
+
+    $('#cfgBuildVecBtn')?.addEventListener('click', async () => {
+      const btn = $('#cfgBuildVecBtn');
+      const statusEl = $('#cfgVecStatus');
+      const embedModel = ($('#cfgEmbedModel')?.value || '').trim();
+      const embedBase = ($('#cfgEmbedBase')?.value || '').trim();
+      const embedKey = ($('#cfgEmbedKey')?.value || '').trim();
+      if (!embedModel) {
+        if (statusEl) statusEl.textContent = '请先填写 Embedding 模型名称';
+        return;
+      }
+      btn.disabled = true;
+      if (statusEl) statusEl.textContent = '正在增量构建目录书腰向量...';
+      try {
+        const res = await buildTocVectors(state.corpusId, {
+          chatBase: ($('#cfgBase')?.value || '').trim(),
+          chatKey: ($('#cfgKey')?.value || '').trim(),
+          embedBase,
+          embedKey,
+          embedModel,
+          onProgress: (p) => {
+            if (seq !== modalSeq || !statusEl) return;
+            statusEl.textContent = `向量构建中：${p.done}/${p.total} 幕 (${p.percent}%)...`;
+          },
+        });
+        if (seq !== modalSeq) return;
+        if (statusEl) {
+          statusEl.textContent = `已就绪：${res.total} 幕（本轮新增 ${res.embedded}，复用 ${res.skipped}，${res.dims} 维）`;
+        }
+        showToast(`目录书腰向量已就绪（${res.total} 幕）`, 'ok');
+      } catch (e) {
+        if (seq === modalSeq && statusEl) statusEl.textContent = '构建失败: ' + e.message;
+      } finally {
+        if (seq === modalSeq) btn.disabled = false;
+      }
+    });
+
+    $('#cfgImportVecBtn')?.addEventListener('click', () => $('#cfgImportVecFile')?.click());
+    $('#cfgImportVecFile')?.addEventListener('change', async (ev) => {
+      const file = ev.target.files?.[0];
+      ev.target.value = '';
+      if (!file) return;
+      const statusEl = $('#cfgVecStatus');
+      if (statusEl) statusEl.textContent = '正在导入向量 JSON...';
+      try {
+        const parsed = JSON.parse(await file.text());
+        const res = await importTocVectors(state.corpusId, parsed);
+        if (seq !== modalSeq) return;
+        const modelInp = $('#cfgEmbedModel');
+        if (modelInp && !modelInp.value.trim() && res.model) modelInp.value = res.model;
+        if (statusEl) statusEl.textContent = `已导入：${res.count} 幕（${res.model}，${res.dims} 维）`;
+        showToast(`已导入 ${res.count} 幕书腰向量`, 'ok');
+      } catch (e) {
+        if (seq === modalSeq && statusEl) statusEl.textContent = '导入失败: ' + e.message;
+        showToast('导入失败: ' + e.message, 'err');
       }
     });
   } catch (e) {
@@ -640,6 +758,11 @@ export async function openLibraryModal() {
       if (seq !== modalSeq || myLibSeq !== libSeq) return;
       state.corpora = listRes.corpora || [];
       const rows = state.corpora;
+      const vecEntries = await Promise.all(
+        rows.map(async (c) => [c.id, await fetchTocVectorStatus(c.id).catch(() => ({ supported: false, count: 0 }))]),
+      );
+      if (seq !== modalSeq || myLibSeq !== libSeq) return;
+      const vecMap = new Map(vecEntries);
 
       const cardsHtml = rows.length
         ? rows
@@ -655,6 +778,11 @@ export async function openLibraryModal() {
                   : llmScenes >= scenes
                   ? `<span class="lib-badge ok">LLM 目录已就绪 (${llmScenes}/${scenes})</span>`
                   : `<span class="lib-badge warn">待建 LLM 目录 (${llmScenes}/${scenes} 幕)</span>`;
+              const vs = vecMap.get(c.id);
+              const vecBadge =
+                vs && vs.supported && vs.count > 0
+                  ? `<span class="lib-badge ok" title="${esc(vs.model || '目录书腰向量')}">书腰向量 (${vs.count}/${scenes || vs.total || vs.count})</span>`
+                  : '';
               return `
                 <div class="lib-card ${isCur ? 'current' : ''}" data-lib-id="${esc(c.id)}">
                   <div class="lib-card-main">
@@ -666,6 +794,7 @@ export async function openLibraryModal() {
                     <div class="lib-card-meta">
                       <span>${arcs} 卷 · ${scenes} 幕 · ${fmtChars(st.total_chars || 0)}</span>
                       ${llmBadge}
+                      ${vecBadge}
                     </div>
                   </div>
                   <div class="lib-card-actions">
@@ -1026,7 +1155,7 @@ export async function openCorpusModal(initialTab = 'basic') {
           })
         : memNotes;
       if (!filtered.length) {
-        listEl.innerHTML = `<div class="pane-sub" style="margin:0;">${memNotes.length ? '手账里没有匹配该关键词的记录。' : '手账还是空的——开始检索后，司书笺语会自动把查证过的原文路标与关联线索记在这里，越用越快！'}</div>`;
+        listEl.innerHTML = `<div class="pane-sub" style="margin:0;">${memNotes.length ? '手账里没有匹配该关键词的记录。' : '手账还是空的，开始检索后，司书笺语会自动把查证过的原文路标与关联线索记在这里，越用越快！'}</div>`;
         return;
       }
       listEl.innerHTML = filtered
@@ -1636,7 +1765,7 @@ export function openImportModal() {
     const lower = file.name.toLowerCase();
     const isLorepack = lower.endsWith('.lorepack.json');
     if (isLorepack) {
-      $('#impFileInfo').textContent = `已选择典籍包: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB) — 点击下方「开始导入」即可直接入库`;
+      $('#impFileInfo').textContent = `已选择典籍包: ${file.name} (${(file.size / 1024 / 1024).toFixed(2)} MB)，点击下方「开始导入」即可直接入库`;
     } else {
       $('#impFileInfo').textContent = `已选择: ${file.name} (${(file.size / 1024).toFixed(1)} KB)`;
     }
@@ -2072,7 +2201,7 @@ export async function openStSettingsModal() {
         <div class="fld-group">
           <label class="fld">防剧透进度上限（仅检索该进度之前的剧情${maxAvail ? `，全书共 ${maxAvail} 序` : ''}）</label>
           <div style="display:flex;gap:8px;align-items:center;">
-            <select id="stMaxOrderSelect" style="flex:1;min-width:0;">${selectOptsHtml}</select>
+            <select id="stMaxOrderSelect" class="fld-sel" style="flex:1;min-width:0;">${selectOptsHtml}</select>
             <input id="stMaxOrder" type="number" min="0" value="${curOrder}" title="精确章节序上限（0=全库开放）" style="width:82px;flex-shrink:0;" />
           </div>
         </div>
@@ -2080,6 +2209,49 @@ export async function openStSettingsModal() {
           <label class="fld">检索视角角色 POV（可选，留空为全景视角）</label>
           <input id="stPov" type="text" value="${esc(st.pov || '')}" placeholder="例如：主角名，缺席场景自动标注转述" />
         </div>
+        <div class="fld-group">
+          <label class="fld">书库存储位置（免外部后台模式下可选）</label>
+          <select id="stStorageMode" class="fld-sel">
+            <option value="idb" ${st.storageMode !== 'st-files' ? 'selected' : ''}>浏览器本地 IndexedDB（默认 · 离线极速）</option>
+            <option value="st-files" ${st.storageMode === 'st-files' ? 'selected' : ''}>SillyTavern 后端文件（/api/files · 跨设备同步）</option>
+          </select>
+          <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
+            仅纯前端免后台引擎下生效；切换后书库独立存放，可用「书库管理 → 导出 .lorepack」迁移；API Key 始终保留在本地，不会上传至酒馆附件目录。
+          </div>
+        </div>
+        <div class="fld-group">
+          <label class="fld">检索模式</label>
+          <select id="stRetrievalMode" class="fld-sel">
+            <option value="agent" ${st.retrievalMode !== 'low-cost' ? 'selected' : ''}>深度多轮翻树（默认 · 适合跨卷深度查证）</option>
+            <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮终审（书腰向量+BM25+别名 → 固定1次Chat）</option>
+          </select>
+          <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
+            低成本模式不切文章、只对目录书腰做向量与 BM25/别名初筛，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Embedding 时也可自动靠 BM25+别名运行）。
+          </div>
+        </div>
+        <details class="adv-details">
+          <summary>目录书腰向量配置（可选 · 配合低成本模式增强语义召回）</summary>
+          <div class="adv-details-body">
+            <div class="fld-group">
+              <label class="fld">Embedding 模型名（如 BAAI/bge-m3、text-embedding-3-small）</label>
+              <input id="stEmbedModel" type="text" value="${esc(st.embedModel || '')}" placeholder="留空则跳过向量，仅用书腰 BM25 + 别名" />
+            </div>
+            <div class="fld-group">
+              <label class="fld">Embedding API Base（可选，留空沿用 Chat API Base）</label>
+              <input id="stEmbedBase" type="text" value="${esc(st.embedBase || '')}" placeholder="例如：https://api.siliconflow.cn/v1" />
+            </div>
+            <div class="fld-group">
+              <label class="fld">Embedding API Key（可选，留空沿用 Chat API Key）</label>
+              <input id="stEmbedKey" type="password" value="${esc(st.embedKey || '')}" placeholder="留空沿用 Chat API Key" autocomplete="off" />
+            </div>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+              <button type="button" id="buildTocVectorsBtn" class="btn-sm">构建/更新书腰向量</button>
+              <button type="button" id="importTocVectorsBtn" class="btn-sm">导入向量 JSON</button>
+              <input id="importTocVectorsFile" type="file" accept=".json,application/json" style="display:none;" />
+              <span id="tocVectorStatusText" style="font-size:11.5px;color:var(--ink-muted);">检测中...</span>
+            </div>
+          </div>
+        </details>
 
         <details class="adv-details">
           <summary>高级 / 开发者选项（检索深度、外部服务端与注入正则）</summary>
@@ -2147,10 +2319,101 @@ export async function openStSettingsModal() {
         if (match) orderSel.value = v;
       });
     }
+    const vecStatusEl = $('#tocVectorStatusText');
+    const buildVecBtn = $('#buildTocVectorsBtn');
+    const importVecBtn = $('#importTocVectorsBtn');
+    const importVecFile = $('#importTocVectorsFile');
+    if (vecStatusEl) {
+      if (!state.corpusId) {
+        vecStatusEl.textContent = '请先选择或导入书库';
+        if (buildVecBtn) buildVecBtn.disabled = true;
+        if (importVecBtn) importVecBtn.disabled = true;
+      } else {
+        fetchTocVectorStatus(state.corpusId).then((vs) => {
+          if (seq !== modalSeq) return;
+          if (!vs.supported) {
+            vecStatusEl.textContent = '仅纯前端免后台模式可用';
+            if (buildVecBtn) buildVecBtn.disabled = true;
+            if (importVecBtn) importVecBtn.disabled = true;
+          } else if (vs.count > 0) {
+            vecStatusEl.textContent = `已索引 ${vs.count} 幕 (${vs.model || 'unknown'}, ${vs.dims}维)`;
+          } else {
+            vecStatusEl.textContent = '当前书库尚未构建书腰向量';
+          }
+        }).catch(() => {});
+      }
+    }
+    if (buildVecBtn) {
+      buildVecBtn.addEventListener('click', async () => {
+        if (!state.corpusId) {
+          showToast('请先选择一个书库', 'err');
+          return;
+        }
+        const embedModel = ($('#stEmbedModel')?.value || '').trim();
+        const embedBase = ($('#stEmbedBase')?.value || '').trim();
+        const embedKey = ($('#stEmbedKey')?.value || '').trim();
+        if (!embedModel) {
+          showToast('请先填写 Embedding 模型名', 'err');
+          return;
+        }
+        buildVecBtn.disabled = true;
+        if (vecStatusEl) vecStatusEl.textContent = '正在构建目录书腰向量...';
+        try {
+          const res = await buildTocVectors(state.corpusId, {
+            embedBase,
+            embedKey,
+            embedModel,
+            onProgress(p) {
+              if (seq !== modalSeq) return;
+              if (vecStatusEl) vecStatusEl.textContent = `构建中 ${p.done}/${p.total} (${p.percent}%)`;
+            },
+          });
+          if (seq === modalSeq && vecStatusEl) {
+            vecStatusEl.textContent = `已完成 ${res.total} 幕（新增 ${res.embedded}，复用 ${res.skipped}，${res.dims}维）`;
+          }
+          showToast(`目录书腰向量构建完成（${res.total} 幕）`, 'ok');
+        } catch (err) {
+          if (seq === modalSeq && vecStatusEl) vecStatusEl.textContent = '构建失败：' + (err?.message || err);
+          showToast('构建失败: ' + (err?.message || err), 'err');
+        } finally {
+          if (seq === modalSeq) buildVecBtn.disabled = false;
+        }
+      });
+    }
+    if (importVecBtn && importVecFile) {
+      importVecBtn.addEventListener('click', () => {
+        if (!state.corpusId) return showToast('请先选择一个书库', 'err');
+        importVecFile.click();
+      });
+      importVecFile.addEventListener('change', async (ev) => {
+        const file = ev.target.files?.[0];
+        ev.target.value = '';
+        if (!file) return;
+        importVecBtn.disabled = true;
+        if (vecStatusEl) vecStatusEl.textContent = '正在导入向量 JSON...';
+        try {
+          const parsed = JSON.parse(await file.text());
+          const res = await importTocVectors(state.corpusId, parsed);
+          if (seq !== modalSeq) return;
+          const modelInp = $('#stEmbedModel');
+          if (modelInp && !modelInp.value.trim() && res.model) modelInp.value = res.model;
+          if (vecStatusEl) vecStatusEl.textContent = `已导入 ${res.count} 幕 (${res.model}, ${res.dims}维)`;
+          showToast(`已导入 ${res.count} 幕书腰向量`, 'ok');
+        } catch (err) {
+          if (vecStatusEl) vecStatusEl.textContent = '导入失败：' + (err?.message || err);
+          showToast('导入失败: ' + (err?.message || err), 'err');
+        } finally {
+          importVecBtn.disabled = false;
+        }
+      });
+    }
+
     $('#saveStSettingsBtn').addEventListener('click', async () => {
       const btn = $('#saveStSettingsBtn');
       btn.disabled = true;
       try {
+        const prevStorageMode = st.storageMode === 'st-files' ? 'st-files' : 'idb';
+        const nextStorageMode = $('#stStorageMode')?.value === 'st-files' ? 'st-files' : 'idb';
         const patch = {
           maxOrder: Math.max(0, Math.floor(Number($('#stMaxOrder').value) || 0)),
           pov: $('#stPov').value.trim(),
@@ -2159,15 +2422,43 @@ export async function openStSettingsModal() {
           maxTurns: Math.min(12, Math.max(2, Math.floor(Number($('#stMaxTurns').value) || 8))),
           depth: Math.max(0, Math.floor(Number($('#stDepth').value) || 0)),
           localMode: $('#stLocalMode').checked,
+          storageMode: nextStorageMode,
+          retrievalMode: $('#stRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
+          embedModel: ($('#stEmbedModel')?.value || '').trim(),
+          embedBase: ($('#stEmbedBase')?.value || '').trim(),
+          embedKey: ($('#stEmbedKey')?.value || '').trim(),
           reuseOnReroll: $('#stReuseOnReroll').checked,
           ragServer: $('#stRagServer').value.trim() || 'http://127.0.0.1:5240',
           customXmlTag: $('#stXmlTag').value.trim(),
           customHeader: $('#stHeader').value,
           customPriorityRule: $('#stPriorityRule').value,
         };
-        await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved');
+        await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved', 12000);
+        if (patch.localMode) {
+          const localPatch = {
+            retrievalMode: patch.retrievalMode,
+            embedModel: patch.embedModel,
+            embedBase: patch.embedBase,
+          };
+          if (!patch.embedKey || !/^\*+$/.test(patch.embedKey)) {
+            localPatch.embedKey = patch.embedKey;
+          }
+          await saveConfig(localPatch).catch(() => {});
+        }
+        if (prevStorageMode !== nextStorageMode && patch.localMode) {
+          await setLocalStorageMode(nextStorageMode);
+          const listRes = await reloadCorpora();
+          state.sceneCache.clear();
+          state.corpora = listRes.corpora || [];
+          const nextId = listRes.defaultCorpus || state.corpora[0]?.id || '';
+          if (nextId && state.corpora.some((x) => x.id === nextId)) {
+            await actions.switchCorpus?.(nextId);
+          } else {
+            actions.renderEmptyLibraryState?.();
+          }
+        }
         showToast('已同步保存到酒馆扩展', 'ok');
-        closeModal();
+        if (seq === modalSeq) closeModal();
       } catch (e) {
         showToast('同步失败: ' + e.message, 'err');
       } finally {

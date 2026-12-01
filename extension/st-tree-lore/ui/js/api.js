@@ -1,5 +1,7 @@
-const IS_LOCAL_QUERY = typeof window !== 'undefined' && new URLSearchParams(window.location.search).get('local') === '1';
+const URL_PARAMS = typeof window !== 'undefined' ? new URLSearchParams(window.location.search) : null;
+const IS_LOCAL_QUERY = Boolean(URL_PARAMS && URL_PARAMS.get('local') === '1');
 let forceLocalMode = IS_LOCAL_QUERY;
+let localStorageMode = URL_PARAMS && String(URL_PARAMS.get('storage') || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb';
 let browserEnginePromise = null;
 const localJobsMap = new Map();
 const localJobControllers = new Map();
@@ -11,11 +13,43 @@ function clearLocalCaches() {
   localRowsCache = null;
 }
 
+function getStorageTag() {
+  return localStorageMode === 'st-files' ? 'st-files' : 'browser-idb';
+}
+
+function getStorageDisplayName() {
+  return localStorageMode === 'st-files' ? '酒馆后端文件' : 'IndexedDB';
+}
+
+function getDemoSeededKey() {
+  return localStorageMode === 'st-files' ? 'demo_seeded:st-files' : 'demo_seeded';
+}
+
+export async function setLocalStorageMode(mode) {
+  const next = String(mode || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb';
+  localStorageMode = next;
+  clearLocalCaches();
+  const be = await getBrowserEngine();
+  if (typeof be.setBrowserStorageMode === 'function') {
+    be.setBrowserStorageMode(next);
+  }
+  return next;
+}
+
+export function getLocalStorageMode() {
+  return localStorageMode;
+}
+
 async function getBrowserEngine() {
   if (!browserEnginePromise) {
-    browserEnginePromise = import(new URL('../../browser_engine.js', import.meta.url).href).catch(() =>
-      import(new URL('../../extension/st-tree-lore/browser_engine.js', import.meta.url).href)
-    );
+    browserEnginePromise = import(new URL('../../browser_engine.js', import.meta.url).href)
+      .catch(() => import(new URL('../../extension/st-tree-lore/browser_engine.js', import.meta.url).href))
+      .then((be) => {
+        if (typeof be.setBrowserStorageMode === 'function') {
+          be.setBrowserStorageMode(localStorageMode);
+        }
+        return be;
+      });
   }
   return browserEnginePromise;
 }
@@ -23,15 +57,16 @@ async function getBrowserEngine() {
 async function ensureLocalDemoSeeded(be) {
   if (localRowsCache) return localRowsCache;
   const rows = await be.idbListCorpora();
+  const seedKey = getDemoSeededKey();
   if (rows.length > 0) {
     if (typeof be.idbSetMeta === 'function') {
-      await be.idbSetMeta('demo_seeded', true).catch(() => {});
+      await be.idbSetMeta(seedKey, true).catch(() => {});
     }
     localRowsCache = rows;
     return rows;
   }
   const alreadySeeded = typeof be.idbGetMeta === 'function'
-    ? await be.idbGetMeta('demo_seeded', false)
+    ? await be.idbGetMeta(seedKey, false)
     : false;
   if (alreadySeeded) {
     localRowsCache = rows;
@@ -49,7 +84,7 @@ async function ensureLocalDemoSeeded(be) {
       });
       await be.idbSaveCorpus(pack);
       if (typeof be.idbSetMeta === 'function') {
-        await be.idbSetMeta('demo_seeded', true);
+        await be.idbSetMeta(seedKey, true);
       }
       localRowsCache = await be.idbListCorpora();
       return localRowsCache;
@@ -97,6 +132,10 @@ async function getLocalApiConfig(be) {
     chatBase: cfg.chatBase || 'https://api.openai.com/v1',
     chatKey: cfg.chatKey || '',
     chatModel: cfg.chatModel || 'deepseek-chat',
+    embedBase: cfg.embedBase || '',
+    embedKey: cfg.embedKey || '',
+    embedModel: cfg.embedModel || '',
+    retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
     maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
     temperature: parseOptionalTemp(cfg.temperature),
     reasoningEffort: parseOptionalReasoningEffort(cfg.reasoningEffort),
@@ -141,8 +180,8 @@ export async function fetchHealth() {
   return {
     ok: true,
     engine: 'lorecodex-browser',
-    version: '3.0.0',
-    mode: 'browser-idb',
+    version: '3.1.0',
+    mode: getStorageTag(),
     boot_ms: 1,
     defaultCorpus: active?.id || 'demo-chronicles',
     corpora: rows.map((p) => ({
@@ -340,6 +379,7 @@ export async function fetchConfig() {
   return {
     ...cfg,
     chatKey: cfg.chatKey ? '***' : '',
+    embedKey: cfg.embedKey ? '***' : '',
   };
 }
 
@@ -371,9 +411,24 @@ export async function saveConfig(patch) {
     reasoningEffort:
       patch.reasoningEffort !== undefined ? parseOptionalReasoningEffort(patch.reasoningEffort) : cur.reasoningEffort,
     llmStream: patch.llmStream !== undefined ? patch.llmStream !== false : cur.llmStream,
+    retrievalMode:
+      patch.retrievalMode !== undefined
+        ? patch.retrievalMode === 'low-cost'
+          ? 'low-cost'
+          : 'agent'
+        : cur.retrievalMode || 'agent',
+    embedBase: patch.embedBase !== undefined ? String(patch.embedBase).trim() : cur.embedBase || '',
+    embedKey:
+      patch.embedKey === undefined || /^\*+$/.test(String(patch.embedKey).trim())
+        ? cur.embedKey || ''
+        : String(patch.embedKey).trim(),
+    embedModel: patch.embedModel !== undefined ? String(patch.embedModel).trim() : cur.embedModel || '',
   };
   await be.idbSetMeta('local_api_config', next);
-  return { ok: true, config: { ...next, chatKey: next.chatKey ? '***' : '' } };
+  return {
+    ok: true,
+    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '' },
+  };
 }
 
 export async function fetchModels(baseUrl, apiKey) {
@@ -511,7 +566,7 @@ export async function importCorpus(payload) {
     filename: payload.filename || 'upload.txt',
     startedAt: new Date(startedAtMs).toISOString(),
     finishedAt: null,
-    logs: [`[browser-idb] 正在浏览器内解析与切分「${payload.name || payload.corpusId}」...`],
+    logs: [`[${getStorageTag()}] 正在解析与切分「${payload.name || payload.corpusId}」...`],
     progress: {
       phase: 'init',
       event: 'init',
@@ -586,12 +641,13 @@ export async function importCorpus(payload) {
       const report = be.inspectCorpusStructure(pack);
       job.structureReport = report;
       const cs = report.cleanedSummary;
+      const stTag = getStorageTag();
       if (cs && cs.items.length) {
-        job.logs.push(`[browser-idb] 清洗：${cs.items.map((it) => `${it.label} ${it.count} ${it.unit}`).join('，')}`);
+        job.logs.push(`[${stTag}] 清洗：${cs.items.map((it) => `${it.label} ${it.count} ${it.unit}`).join('，')}`);
       }
       const volStr = report.hasNamedSeries ? `${report.seriesCount} 卷 / ` : '';
       job.logs.push(
-        `[browser-idb] 切分完成：${volStr}${st.arcs || 0} 章 / ${st.scenes || 0} 幕 (${(st.total_chars || 0).toLocaleString()} 字，均章 ${report.avgArcChars.toLocaleString()} 字)`
+        `[${stTag}] 切分完成：${volStr}${st.arcs || 0} 章 / ${st.scenes || 0} 幕 (${(st.total_chars || 0).toLocaleString()} 字，均章 ${report.avgArcChars.toLocaleString()} 字)`
       );
       for (const w of report.warnings) {
         job.logs.push(`[${w.level === 'error' ? '高危异常' : '提示'}] ${w.message}`);
@@ -624,7 +680,7 @@ export async function importCorpus(payload) {
                 currentLabel: '准备启动 LLM 目录构建...',
               };
               job.logs.push(
-                `[browser-idb] 启动 LLM 智能目录构建：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
+                `[${stTag}] 启动 LLM 智能目录构建：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
               );
               const res = await be.upgradeBrowserCorpusWithLLM(pack, apiCfg, {
                 workers,
@@ -636,7 +692,7 @@ export async function importCorpus(payload) {
                     currentLabel: buildProgressLabel(prog, job.progress.currentLabel),
                   };
                   if (prog.event === 'start') {
-                    job.logs.push(`[browser-idb] 已派发首批 ${prog.workers} 路并发请求...`);
+                    job.logs.push(`[${stTag}] 已派发首批 ${prog.workers} 路并发请求...`);
                   } else if (prog.arcCompleted) {
                     const etaStr = prog.etaMs !== null && prog.etaMs !== undefined ? ` | 剩余约 ${be.formatDurationZh(prog.etaMs)}` : '';
                     job.logs.push(`[${prog.doneArcs}/${prog.totalArcs}] 已完成《${prog.arcTitle}》(${prog.percent}%${etaStr})`);
@@ -650,7 +706,7 @@ export async function importCorpus(payload) {
                 },
               });
               job.logs.push(
-                `[browser-idb] LLM 目录构建完成（耗时 ${be.formatDurationZh(res.elapsedMs)}）：${res.upgradedArcs} 章 / ${res.upgradedScenes} 幕，${res.aliasesCount} 组别名，${res.glossaryCount} 条术语`
+                `[${stTag}] LLM 目录构建完成（耗时 ${be.formatDurationZh(res.elapsedMs)}）：${res.upgradedArcs} 章 / ${res.upgradedScenes} 幕，${res.aliasesCount} 组别名，${res.glossaryCount} 条术语`
               );
             } else {
               job.logs.push('[提示] 尚未配置 API Key，已先保存结构树；请在右上角「模型」配置 API Key 后打开「语料配置 -> LLM 目录补全」');
@@ -686,7 +742,7 @@ export async function importCorpus(payload) {
       };
       if (aborted) {
         job.status = 'aborted';
-        job.logs.push('[paused] 用户已暂停，当前已完成章节已写入 IndexedDB，可在「语料配置 -> LLM 目录补全」断点续传');
+        job.logs.push(`[paused] 用户已暂停，当前已完成章节已写入 ${getStorageDisplayName()}，可在「语料配置 -> LLM 目录补全」断点续传`);
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);
@@ -748,8 +804,8 @@ export async function upgradeCorpus(id, payload = {}) {
     finishedAt: null,
     logs: [
       plan.totalArcs > 0
-        ? `[browser-idb] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
-        : `[browser-idb] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录...`,
+        ? `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
+        : `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录...`,
     ],
     progress: {
       phase: 'arcs',
@@ -779,6 +835,7 @@ export async function upgradeCorpus(id, payload = {}) {
 
   (async () => {
     try {
+      const stTag = getStorageTag();
       const res = await be.upgradeBrowserCorpusWithLLM(pack, apiCfg, {
         series: payload.series || '',
         limitArcs,
@@ -793,7 +850,7 @@ export async function upgradeCorpus(id, payload = {}) {
             currentLabel: buildProgressLabel(prog, job.progress.currentLabel),
           };
           if (prog.event === 'start') {
-            job.logs.push(`[browser-idb] 已派发首批 ${prog.workers} 路并发请求...`);
+            job.logs.push(`[${stTag}] 已派发首批 ${prog.workers} 路并发请求...`);
           } else if (prog.arcCompleted) {
             const etaStr = prog.etaMs !== null && prog.etaMs !== undefined ? ` | 剩余约 ${be.formatDurationZh(prog.etaMs)}` : '';
             job.logs.push(`[${prog.doneArcs}/${prog.totalArcs}] 已补全《${prog.arcTitle}》(${prog.percent}%${etaStr})`);
@@ -812,7 +869,7 @@ export async function upgradeCorpus(id, payload = {}) {
         job.logs.push(res.message);
       } else {
         job.logs.push(
-          `[browser-idb] 完成（总耗时 ${be.formatDurationZh(res.elapsedMs)}）：升级 ${res.upgradedArcs} 章 / ${res.upgradedScenes} 幕，合成 ${res.synthesizedSeries} 卷总览，累计 ${res.aliasesCount} 组别名、${res.glossaryCount} 条术语`
+          `[${stTag}] 完成（总耗时 ${be.formatDurationZh(res.elapsedMs)}）：升级 ${res.upgradedArcs} 章 / ${res.upgradedScenes} 幕，合成 ${res.synthesizedSeries} 卷总览，累计 ${res.aliasesCount} 组别名、${res.glossaryCount} 条术语`
         );
       }
       job.progress = {
@@ -841,7 +898,7 @@ export async function upgradeCorpus(id, payload = {}) {
       };
       if (aborted) {
         job.status = 'aborted';
-        job.logs.push('[paused] 用户已暂停，已完成章节已写入 IndexedDB，可随时点击开始继续断点续传');
+        job.logs.push(`[paused] 用户已暂停，已完成章节已写入 ${getStorageDisplayName()}，可随时点击开始继续断点续传`);
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);
@@ -891,9 +948,86 @@ export async function deleteCorpus(id) {
   const be = await getBrowserEngine();
   await be.idbDeleteCorpus(cid);
   if (typeof be.idbSetMeta === 'function') {
-    await be.idbSetMeta('demo_seeded', true);
+    await be.idbSetMeta(getDemoSeededKey(), true);
   }
   clearLocalCaches();
   const listRes = await fetchCorpora();
   return { ok: true, deleted: cid, ...listRes };
+}
+
+export async function fetchTocVectorStatus(corpusId) {
+  if (!forceLocalMode) return { supported: false, count: 0, model: '' };
+  const be = await getBrowserEngine();
+  if (typeof be.idbGetTocVectors !== 'function') return { supported: false, count: 0, model: '' };
+  const idx = await be.idbGetTocVectors(corpusId);
+  return {
+    supported: true,
+    count: Array.isArray(idx?.items) ? idx.items.length : 0,
+    model: String(idx?.model || ''),
+    dims: Number(idx?.dims) || 0,
+    updatedAt: String(idx?.updatedAt || ''),
+  };
+}
+
+export async function buildTocVectors(
+  corpusId,
+  { embedBase = '', embedKey = '', embedModel = '', chatBase = '', chatKey = '', force = false, onProgress = null } = {},
+) {
+  if (!forceLocalMode) {
+    throw new Error('目录书腰向量构建仅在纯前端免后台模式下可用');
+  }
+  const { be, pack } = await getLocalAgentAndPack(corpusId);
+  const localCfg = await getLocalApiConfig(be);
+  const rawEmbedBase = String(embedBase || localCfg.embedBase || '').trim();
+  const rawChatBase = String(chatBase || localCfg.chatBase || '').trim();
+  const resolvedKey =
+    embedKey && !/^\*+$/.test(String(embedKey).trim())
+      ? String(embedKey).trim()
+      : (localCfg.embedKey || '');
+  const resolvedChatKey =
+    chatKey && !/^\*+$/.test(String(chatKey).trim())
+      ? String(chatKey).trim()
+      : (localCfg.chatKey || '');
+  const embedCfg = {
+    embedBase: rawEmbedBase,
+    chatBase: rawChatBase,
+    embedKey: resolvedKey,
+    chatKey: resolvedChatKey,
+    embedModel: String(embedModel || localCfg.embedModel || '').trim(),
+  };
+  const res = await be.buildBrowserTocVectorIndex(pack, embedCfg, { force, onProgress });
+  clearLocalCaches();
+  return res;
+}
+
+export async function importTocVectors(corpusId, vectorIndex) {
+  if (!forceLocalMode) {
+    throw new Error('目录书腰向量导入仅在纯前端免后台模式下可用');
+  }
+  const cid = String(corpusId || '').trim();
+  if (!cid) throw new Error('请先选择一个书库');
+  const raw = vectorIndex && typeof vectorIndex === 'object' ? vectorIndex : null;
+  const dims = Number(raw?.dims) || 0;
+  const model = String(raw?.model || '').trim();
+  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
+  const items = rawItems
+    .filter((it) => it && typeof it.node_id === 'string' && it.node_id && typeof it.q8 === 'string' && it.q8)
+    .map((it) => ({ node_id: it.node_id, hash: String(it.hash || ''), q8: it.q8 }));
+  if (!dims || !model || !items.length) {
+    throw new Error('无效的向量 JSON（需包含 model、dims 与非空 items）');
+  }
+  const be = await getBrowserEngine();
+  if (typeof be.idbSaveTocVectors !== 'function') {
+    throw new Error('当前引擎不支持保存目录书腰向量');
+  }
+  const normalized = {
+    version: Number(raw.version) || 1,
+    model,
+    dims,
+    updatedAt: String(raw.updatedAt || new Date().toISOString()),
+    items,
+  };
+  await be.idbSaveTocVectors(cid, normalized);
+  clearLocalCaches();
+  return { ok: true, count: items.length, dims, model };
 }

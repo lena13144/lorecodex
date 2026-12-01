@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>LoreCodex — 典籍阅读与树检索工作台</title>
+<title>LoreCodex · 典籍阅读与树检索工作台</title>
 <link rel="stylesheet" href="./styles.css" />
 </head>
 <body>
@@ -41,8 +41,8 @@
             <div class="seg">
               <button data-theme-btn="paper" class="active">素笺</button>
               <button data-theme-btn="lamp">墨灯</button>
-              <button data-theme-btn="studio-light">净台</button>
-              <button data-theme-btn="studio-dark">曜夜</button>
+              <button data-theme-btn="studio-light">素白</button>
+              <button data-theme-btn="studio-dark">玄黑</button>
             </div>
           </div>
           <div class="pref-row">
@@ -91,7 +91,7 @@
       <div class="pane-head">
         <div class="pane-kicker">
           <span>目录</span>
-          <div class="seg" style="transform:scale(0.92);transform-origin:right center;">
+          <div class="seg">
             <button data-search-mode="toc" class="active">目录树</button>
             <button data-search-mode="grep">全文搜</button>
           </div>
@@ -155,7 +155,7 @@
       <div class="pane-head">
         <div class="pane-kicker" style="margin-bottom:2px;">
           <span>检索试验台</span>
-          <label style="font-family:var(--sans);font-weight:400;font-size:11px;color:var(--ink-muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
+          <label style="font-family:var(--sans);font-weight:400;font-size:var(--text-meta);color:var(--ink-muted);display:flex;align-items:center;gap:4px;cursor:pointer;">
             <input type="checkbox" id="autoPollRuns" checked /> 同步外部请求
           </label>
         </div>
@@ -202,7 +202,7 @@
             </div>
           </details>
           <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-top:8px;">
-            <span id="runStatus" style="font-size:11px;color:var(--ink-muted);">就绪</span>
+            <span id="runStatus" style="font-size:var(--text-meta);color:var(--ink-muted);">就绪</span>
             <div style="display:flex;gap:6px;">
               <button id="clearMarksBtn" class="btn-sm" title="清除目录标记">清标记</button>
               <button id="runBtn" class="btn-seal">执行检索</button>

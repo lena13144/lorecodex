@@ -17,6 +17,9 @@ export const extension_prompt_roles = { SYSTEM: 0, USER: 1, ASSISTANT: 2 };
 export const event_types = new Proxy({}, { get: (_t, k) => String(k) });
 export const eventSource = { on: (ev, fn) => { (globalThis.__lc.listeners[ev] ||= []).push(fn); } };
 export function saveSettingsDebounced() {}
+export function getRequestHeaders() {
+  return { 'X-CSRF-Token': 'stub-csrf' };
+}
 export function setExtensionPrompt(tag, text, pos, depth, scan, role) {
   globalThis.__lc.prompts.push({ tag, text, pos, depth, scan, role });
 }
@@ -46,6 +49,8 @@ export const estimateBrowserLlmUpgradePlan = noop;
 export const inspectCorpusStructure = () => ({});
 export const acquireCorpusBuildLock = () => ({ ok: true, release: noop });
 export const formatDurationZh = (ms) => ms + 'ms';
+export const normalizeBrowserStorageMode = (m) => (String(m || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb');
+export const setBrowserStorageMode = (m, opts = {}) => { globalThis.__lc.storageMode = normalizeBrowserStorageMode(m); globalThis.__lc.storageOpts = opts; return globalThis.__lc.storageMode; };
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id,
@@ -149,7 +154,16 @@ export async function testStExtension() {
 
     settings.localMode = true;
     settings.corpus = 'demo';
+    assert.strictEqual(settings.storageMode, 'idb', 'storageMode must default to idb');
     assert.strictEqual(typeof globalThis.__loreCodexTestHooks?.refreshCorpora, 'function', 'index.js must expose refreshCorpora test hook');
+    await globalThis.__loreCodexTestHooks.refreshCorpora();
+    assert.strictEqual(lc.storageMode, 'idb', 'refreshCorpora applies idb storageMode');
+    settings.storageMode = 'st-files';
+    await globalThis.__loreCodexTestHooks.refreshCorpora();
+    assert.strictEqual(lc.storageMode, 'st-files', 'refreshCorpora applies st-files storageMode');
+    assert.strictEqual(typeof lc.storageOpts?.getHeaders, 'function', 'setBrowserStorageMode receives ST getRequestHeaders callback');
+    assert.strictEqual(lc.storageOpts.getHeaders()['X-CSRF-Token'], 'stub-csrf', 'getHeaders callback returns ST CSRF header');
+    settings.storageMode = 'idb';
     await globalThis.__loreCodexTestHooks.refreshCorpora();
 
     // 1) Literal input only: AI-side markers and memory-recall blocks are ignored, no state hints.

@@ -928,6 +928,55 @@ def split_chapter_to_scenes(lines, min_chars=1800, target_chars=3600, max_chars=
     return [s for s in scenes if s.strip()]
 
 
+ALLOWED_TONE_TAGS = (
+    "战斗/危机",
+    "温情/日常",
+    "心理/独白",
+    "权谋/悬疑",
+    "设定/档案",
+    "叙事/剧情",
+)
+_TONE_TAG_KEYWORDS = (
+    ("战斗/危机", ("战斗", "危机", "打斗", "交锋", "激战", "追杀", "遇袭", "生死", "斗法")),
+    ("温情/日常", ("温情", "日常", "温馨", "休闲", "治愈", "相处", "轻松", "欢快")),
+    ("心理/独白", ("心理", "独白", "内心", "回忆", "情感", "情绪", "纠葛", "纠结", "迷惘", "感伤", "暧昧")),
+    ("权谋/悬疑", ("权谋", "悬疑", "阴谋", "暗流", "谜团", "揭秘", "推理", "秘密", "密谋", "侦查", "诡秘")),
+    ("设定/档案", ("设定", "档案", "世界观", "背景", "资料", "科普", "说明", "介绍")),
+    ("叙事/剧情", ("叙事", "剧情", "主线", "推进", "过渡", "转折", "发展")),
+)
+
+
+def normalize_tone_tags(raw, fallback=None, limit=2):
+    raw_items = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, (list, tuple, set)) else [])
+    items = []
+    for entry in raw_items:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        for part in re.split(r"[,，、;；|]+", text):
+            p = part.strip()
+            if p:
+                items.append(p)
+    out = []
+    for s in items:
+        matched = None
+        if s in ALLOWED_TONE_TAGS:
+            matched = s
+        else:
+            for canon, kws in _TONE_TAG_KEYWORDS:
+                if any(k in s for k in kws):
+                    matched = canon
+                    break
+        if matched and matched not in out:
+            out.append(matched)
+            if len(out) >= limit:
+                break
+    if not out:
+        fb = normalize_tone_tags(fallback, fallback=None, limit=limit) if fallback else []
+        out = fb or ["叙事/剧情"]
+    return out[:limit]
+
+
 def infer_tones_heuristic(text):
     tags = []
     if re.search(r"战斗|炮火|枪声|激战|爆炸|刀锋|刺杀|敌袭|鲜血|撤离|危机|追杀|防线|魔法|剑气|骑士|战斗", text):
@@ -1800,6 +1849,26 @@ def main():
                         used_ids.add(nid)
                         if nid.isdigit():
                             max_num_id = max(max_num_id, int(nid))
+            old_stats = existing_index.get("stats") or {}
+            legacy_pre_flag = (
+                "llm_scenes" not in old_stats
+                and "llm_arcs" not in old_stats
+                and not any(
+                    "_llm_done" in a or any("_llm_done" in s for s in (a.get("scenes") or []))
+                    for a in existing_arcs
+                )
+            )
+            if legacy_pre_flag:
+                for a in existing_arcs:
+                    sc_list = a.get("scenes") or []
+                    all_sc_done = bool(sc_list)
+                    for sc in sc_list:
+                        if sc.get("_llm_done") is not False and str(sc.get("summary") or "").strip():
+                            sc["_llm_done"] = True
+                        else:
+                            all_sc_done = False
+                    if all_sc_done and a.get("_llm_done") is not False and (len(sc_list) == 1 or str(a.get("description") or "").strip()):
+                        a["_llm_done"] = True
             node_counter = max_num_id + 1
         else:
             if not args.name:
@@ -1872,6 +1941,7 @@ def main():
                     "title": "",
                     "summary": "",
                     "tone_tags": [],
+                    "_llm_done": False,
                 })
 
             new_arcs.append({
@@ -1888,6 +1958,7 @@ def main():
                 "total_chars": sum(s["chars"] for s in leaf_nodes),
                 "scenes": leaf_nodes,
                 "key_items": [],
+                "_llm_done": False,
             })
 
         apply_virtual_series_buckets(
@@ -2001,18 +2072,28 @@ def main():
             + (f" (series={args.series})" if args.series else "")
         )
 
+        def _get_leaf_text(nid):
+            raw_entry = texts_map.get(nid)
+            if isinstance(raw_entry, str):
+                return raw_entry
+            if isinstance(raw_entry, dict):
+                return str(raw_entry.get("text") or "")
+            return ""
+
         todo_leaves = []
         for a in target_arcs:
             for sc_idx, sc in enumerate(a["scenes"], 1):
-                key = f"leaf:{sc['node_id']}"
-                leaf_text = texts_map[sc["node_id"]]["text"]
-                leaf_hash = _sha256_text(leaf_text)
                 if not args.force and args.upgrade and sc.get("_llm_done") and str(sc.get("summary") or "").strip():
                     continue
-                if not args.force and key in ckpt and ckpt[key].get("text_sha256") == leaf_hash:
+                leaf_text = _get_leaf_text(sc["node_id"])
+                if not leaf_text.strip():
+                    continue
+                key = f"leaf:{sc['node_id']}"
+                leaf_hash = _sha256_text(leaf_text)
+                if not args.force and key in ckpt and ckpt[key].get("text_sha256") == leaf_hash and str(ckpt[key].get("summary") or "").strip():
                     sc["title"] = ckpt[key].get("title", "")
                     sc["summary"] = ckpt[key].get("summary", "")
-                    sc["tone_tags"] = ckpt[key].get("tone_tags", [])
+                    sc["tone_tags"] = normalize_tone_tags(ckpt[key].get("tone_tags"), fallback=sc.get("tone_tags"))
                     sc["_chars"] = ckpt[key].get("characters", [])
                     sc["_llm_done"] = True
                 else:
@@ -2020,25 +2101,28 @@ def main():
 
         def _run_leaf(item):
             a, sc, _sc_idx, key, leaf_hash = item
-            txt = texts_map[sc["node_id"]]["text"][:7000]
+            txt = _get_leaf_text(sc["node_id"])[:7000]
             prompt = (
                 f"你是《{args.name}》文本目录索引员。请为下面这段完整场景生成检索索引（注意把人称代词消解为具体人名）：\n"
                 "1. title: 6-14字场景标题，概括地点/人物或核心事件；\n"
                 "2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n"
                 "3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n"
-                "4. tone_tags: 从 [战斗/危机, 温情/日常, 心理/独白, 权谋/悬疑, 设定/档案, 叙事/剧情] 中选 1-2 个标签。\n"
+                f"4. tone_tags: 仅能从 [{', '.join(ALLOWED_TONE_TAGS)}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n"
                 "只输出严格 JSON：{\"title\":\"...\",\"summary\":\"...\",\"characters\":[],\"tone_tags\":[]}\n\n"
                 f"所属篇章：{a.get('series', '')} / {a['title']}\n正文：\n{txt}"
             )
             parsed, usage = llm_json(cfg, prompt, rate_limiter=rate_limiter)
             record_usage(usage)
+            summary_str = str(parsed.get("summary", "")).strip()
+            if not summary_str:
+                raise ValueError("LLM returned empty scene summary")
             rec = {
                 "key": key,
                 "text_sha256": leaf_hash,
                 "title": str(parsed.get("title", "")).strip() or f"{a['title']}·片段",
-                "summary": str(parsed.get("summary", "")).strip(),
+                "summary": summary_str,
                 "characters": [str(x).strip() for x in (parsed.get("characters") or []) if str(x).strip()][:6],
-                "tone_tags": [str(x).strip() for x in (parsed.get("tone_tags") or []) if str(x).strip()][:2] or ["叙事/剧情"],
+                "tone_tags": normalize_tone_tags(parsed.get("tone_tags"), fallback=sc.get("tone_tags")),
             }
             save_ckpt(rec)
             return sc, rec
@@ -2105,7 +2189,7 @@ def main():
                 if sc.get("_llm_done") and str(sc.get("summary") or "").strip():
                     a["description"] = sc["summary"]
                     a["characters"] = list(sc.get("_chars") or a.get("characters") or [])[:8]
-                    a["tone_tags"] = list(sc.get("tone_tags") or ["叙事/剧情"])[:2]
+                    a["tone_tags"] = normalize_tone_tags(sc.get("tone_tags"), fallback=a.get("tone_tags"))
                     a["key_items"] = [sc["title"]] if sc.get("title") else []
                     a["_llm_done"] = True
                 else:
@@ -2114,13 +2198,18 @@ def main():
                     if not a.get("characters"):
                         a["characters"] = list(sc.get("_chars") or [])[:8]
                     if not a.get("tone_tags"):
-                        a["tone_tags"] = list(sc.get("tone_tags") or ["叙事/剧情"])[:2]
+                        a["tone_tags"] = normalize_tone_tags(sc.get("tone_tags"))
                     if not a.get("key_items") and sc.get("title"):
                         a["key_items"] = [sc["title"]]
                 usage_stats["reused_single_arcs"] += 1
                 continue
 
             if not scenes:
+                continue
+
+            # Do not mark multi-scene arc done if any child scene fell back to heuristic.
+            if not all(s.get("_llm_done") is True for s in scenes):
+                a["_llm_done"] = False
                 continue
 
             if not args.force and args.upgrade and a.get("_llm_done") and str(a.get("description") or "").strip():
@@ -2130,10 +2219,11 @@ def main():
             arc_hash = _sha256_text(
                 "\n".join(f"{s['node_id']}:{s.get('title', '')}:{s.get('summary', '')}" for s in scenes)
             )
-            if not args.force and key in ckpt and ckpt[key].get("scenes_sha256") == arc_hash:
+            if not args.force and key in ckpt and ckpt[key].get("scenes_sha256") == arc_hash and str(ckpt[key].get("description") or "").strip():
                 a["description"] = ckpt[key].get("description", "")
                 a["characters"] = ckpt[key].get("characters", [])
-                a["tone_tags"] = ckpt[key].get("tone_tags", [])
+                sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
+                a["tone_tags"] = normalize_tone_tags(ckpt[key].get("tone_tags"), fallback=[k for k, _ in sc_tone_counts.most_common(2)])
                 a["key_items"] = ckpt[key].get("key_items", [])
                 a["_llm_done"] = True
             else:
@@ -2152,18 +2242,22 @@ def main():
                 f"根据《{args.name}》篇章的子场景摘要提炼篇章总目信息：\n"
                 "1. description: 1-2句话（60-120字）概括全章核心人物与事件，必须保留团队/势力/身份变动（如队长交接、更名、分队重组、吸纳新成员）与重要往事揭秘；\n"
                 "2. characters: 核心出场及关键提及人物数组（最多8人）；\n"
-                "3. tone_tags: 1-2个氛围标签。\n"
+                f"3. tone_tags: 仅能从 [{', '.join(ALLOWED_TONE_TAGS)}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n"
                 "只输出 JSON：{\"description\":\"...\",\"characters\":[],\"tone_tags\":[]}\n\n"
                 f"篇章：{a.get('series', '')} / {a['title']}\n子场景：\n{sc_lines}"
             )
             parsed, usage = llm_json(cfg, prompt, rate_limiter=rate_limiter)
             record_usage(usage)
+            desc_str = str(parsed.get("description", "")).strip()
+            if not desc_str:
+                raise ValueError("LLM returned empty arc description")
+            sc_tone_counts = collections.Counter(t for s in a["scenes"] for t in normalize_tone_tags(s.get("tone_tags")))
             rec = {
                 "key": key,
                 "scenes_sha256": arc_hash,
-                "description": str(parsed.get("description", "")).strip(),
+                "description": desc_str,
                 "characters": [str(x).strip() for x in (parsed.get("characters") or []) if str(x).strip()][:8],
-                "tone_tags": [str(x).strip() for x in (parsed.get("tone_tags") or []) if str(x).strip()][:2] or ["叙事/剧情"],
+                "tone_tags": normalize_tone_tags(parsed.get("tone_tags"), fallback=[k for k, _ in sc_tone_counts.most_common(2)]),
                 "key_items": [s["title"] for s in a["scenes"][:8] if s.get("title")],
             }
             save_ckpt(rec)

@@ -6,31 +6,11 @@ const stRootUrl = new URL(
 );
 
 const [
-    {
-        extension_prompt_types,
-        extension_prompt_roles,
-        saveSettingsDebounced,
-        setExtensionPrompt,
-        eventSource,
-        event_types,
-    },
+    scriptMod,
     { extension_settings, getContext },
     { SlashCommand },
     { SlashCommandParser },
-    {
-        idbListCorpora,
-        idbGetCorpus,
-        idbSaveCorpus,
-        idbGetMeta,
-        idbSetMeta,
-        idbRecordRun,
-        buildLoreCorpusInBrowser,
-        createBrowserTreeAgent,
-        upgradeBrowserCorpusWithLLM,
-        estimateBrowserLlmUpgradePlan,
-        acquireCorpusBuildLock,
-        formatDurationZh,
-    },
+    engineMod,
 ] = await Promise.all([
     import(new URL('script.js', stRootUrl).href),
     import(new URL('scripts/extensions.js', stRootUrl).href),
@@ -39,12 +19,41 @@ const [
     import(new URL('browser_engine.js', import.meta.url).href),
 ]);
 
+const {
+    extension_prompt_types,
+    extension_prompt_roles,
+    saveSettingsDebounced,
+    setExtensionPrompt,
+    eventSource,
+    event_types,
+    getRequestHeaders: stGetRequestHeaders,
+} = scriptMod;
+
+const {
+    idbListCorpora,
+    idbGetCorpus,
+    idbSaveCorpus,
+    idbGetMeta,
+    idbSetMeta,
+    idbRecordRun,
+    buildLoreCorpusInBrowser,
+    createBrowserTreeAgent,
+    upgradeBrowserCorpusWithLLM,
+    estimateBrowserLlmUpgradePlan,
+    acquireCorpusBuildLock,
+    formatDurationZh,
+    setBrowserStorageMode,
+    normalizeBrowserStorageMode,
+} = engineMod;
+
 const MODULE_NAME = 'st_tree_lore';
 const PROMPT_TAG = 'lorecodex_context';
 
 const defaultSettings = {
     enabled: true,
     localMode: true,
+    storageMode: 'idb',
+    retrievalMode: 'agent',
     ragServer: 'http://127.0.0.1:5240',
     corpus: '',
     maxOrder: 0,
@@ -56,6 +65,9 @@ const defaultSettings = {
     chatBase: '',
     chatKey: '',
     chatModel: '',
+    embedBase: '',
+    embedKey: '',
+    embedModel: '',
     maxTokens: '',
     temperature: '',
     reasoningEffort: '',
@@ -75,6 +87,7 @@ const localPacksMap = new Map();
 const localAgentsCache = new Map();
 let serverDefaultCorpus = '';
 let lastHealthInfo = null;
+let lastLocalStorageError = '';
 let lastInjectionSnapshot = null;
 // 重roll / 继续时复用上一次检索：同一聊天、同一条用户消息、同一组检索设置就不再翻一遍书。
 let lastRetrievalCache = null;
@@ -91,6 +104,11 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         idx,
         String(msgs[idx].mes),
         (cfg.corpus || serverDefaultCorpus || '').trim(),
+        Boolean(cfg.localMode),
+        cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+        cfg.chatModel || '',
+        cfg.embedModel || '',
+        cfg.embedBase || '',
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
@@ -220,6 +238,21 @@ function optionalReasoningOrNull(val) {
     return v || null;
 }
 
+function normalizeStorageMode(val) {
+    if (typeof normalizeBrowserStorageMode === 'function') return normalizeBrowserStorageMode(val);
+    return String(val || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb';
+}
+
+function applyStorageMode(cfg) {
+    const mode = normalizeStorageMode(cfg?.storageMode);
+    if (typeof setBrowserStorageMode === 'function') {
+        setBrowserStorageMode(mode, {
+            getHeaders: typeof stGetRequestHeaders === 'function' ? stGetRequestHeaders : null,
+        });
+    }
+    return mode;
+}
+
 function getSettings() {
     if (!extension_settings[MODULE_NAME]) {
         extension_settings[MODULE_NAME] = {
@@ -236,15 +269,19 @@ function getSettings() {
             extension_settings[MODULE_NAME].charBindings = {};
         }
     }
+    extension_settings[MODULE_NAME].storageMode = normalizeStorageMode(extension_settings[MODULE_NAME].storageMode);
+    applyStorageMode(extension_settings[MODULE_NAME]);
     return extension_settings[MODULE_NAME];
 }
 
 function cleanMessage(mes) {
     if (!mes) return '';
-    let s = String(mes)
-        .replace(/<thinking>[\s\S]*?<\/thinking>/gi, '')
-        .replace(/<details>[\s\S]*?<\/details>/gi, '')
-        .replace(/<([a-z0-9_]+_source_reference)>[\s\S]*?<\/\1>/gi, '')
+    let s = String(mes);
+    const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
+    if (taggedUser) s = taggedUser[1];
+    s = s
+        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<([a-z0-9_]+_source_reference)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
         .replace(/```html[\s\S]*?```/gi, '')
         .replace(/<[^>]+>/g, '');
     const wrapped = s.match(/以下是用户的本轮输入[：:]\s*([\s\S]*?)(?:\n\s*以下输入的代码为|$)/);
@@ -252,6 +289,7 @@ function cleanMessage(mes) {
     return s
         .replace(/\[时间约束词\][\s\S]*$/i, '')
         .replace(/# 记忆召回[\s\S]*$/i, '')
+        .replace(/\n{3,}/g, '\n\n')
         .trim();
 }
 
@@ -302,6 +340,10 @@ function buildApiConfig(cfg) {
     if (cfg.chatBase) out.chatBase = cfg.chatBase.trim();
     if (cfg.chatKey) out.chatKey = cfg.chatKey.trim();
     if (cfg.chatModel) out.chatModel = cfg.chatModel.trim();
+    if (cfg.embedBase) out.embedBase = cfg.embedBase.trim();
+    if (cfg.embedKey) out.embedKey = cfg.embedKey.trim();
+    if (cfg.embedModel) out.embedModel = cfg.embedModel.trim();
+    out.retrievalMode = cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
     const mt = Number(cfg.maxTokens);
     if (Number.isFinite(mt) && mt > 0) out.maxTokens = Math.floor(mt);
     const t = normalizeTemperature(cfg.temperature);
@@ -349,11 +391,13 @@ function buildWorkbenchUrls(cfg, { runId = '', corpusId = '', action = '' } = {}
     const qEmbed = new URLSearchParams();
     qEmbed.set('embed', '1');
     if (useLocalUi) qEmbed.set('local', '1');
+    if (useLocalUi && normalizeStorageMode(cfg.storageMode) === 'st-files') qEmbed.set('storage', 'st-files');
     if (cid) qEmbed.set('corpus', cid);
     if (action) qEmbed.set('action', action);
     if (cfg.uiTheme === 'paper' || cfg.uiTheme === 'lamp') qEmbed.set('theme', cfg.uiTheme);
     const qStandalone = new URLSearchParams();
     if (useLocalUi) qStandalone.set('local', '1');
+    if (useLocalUi && normalizeStorageMode(cfg.storageMode) === 'st-files') qStandalone.set('storage', 'st-files');
     if (cid) qStandalone.set('corpus', cid);
     if (action) qStandalone.set('action', action);
     if (cfg.uiTheme === 'paper' || cfg.uiTheme === 'lamp') qStandalone.set('theme', cfg.uiTheme);
@@ -385,6 +429,10 @@ function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}
             chatBase: cfg.chatBase || '',
             chatKey: cfg.chatKey || '',
             chatModel: cfg.chatModel || 'deepseek-chat',
+            embedBase: cfg.embedBase || '',
+            embedKey: cfg.embedKey || '',
+            embedModel: cfg.embedModel || '',
+            retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
             maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
             temperature: optionalTempOrNull(cfg.temperature),
             reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
@@ -450,23 +498,33 @@ async function probeServerHealthAndCorpora(base) {
 }
 
 async function refreshLocalPacks() {
+    localPacksCache = [];
+    localPacksMap.clear();
+    localAgentsCache.clear();
+    lastLocalStorageError = '';
+    const storageMode = normalizeStorageMode(extension_settings[MODULE_NAME]?.storageMode);
+    const demoSeededKey = storageMode === 'st-files' ? 'demo_seeded:st-files' : 'demo_seeded';
     try {
         let rows = await idbListCorpora();
         if (!rows.length) {
-            try {
-                const demoUrl = new URL('./ui/demo-chronicles.lorepack.json', import.meta.url).href;
-                const r = await fetch(demoUrl);
-                if (r.ok) {
-                    const rawPack = await r.json();
-                    const demoPack = buildLoreCorpusInBrowser({
-                        rawJson: rawPack,
-                        corpusId: rawPack.id || rawPack.corpus_id || 'demo-chronicles',
-                        name: rawPack.corpus_name || rawPack.indexData?.corpus_name || '苍穹残响·灰烬星港编年史',
-                    });
-                    await idbSaveCorpus(demoPack);
-                    rows = await idbListCorpora();
-                }
-            } catch (_) {}
+            const alreadySeeded = typeof idbGetMeta === 'function' ? await idbGetMeta(demoSeededKey, false).catch(() => false) : false;
+            if (!alreadySeeded) {
+                try {
+                    const demoUrl = new URL('./ui/demo-chronicles.lorepack.json', import.meta.url).href;
+                    const r = await fetch(demoUrl);
+                    if (r.ok) {
+                        const rawPack = await r.json();
+                        const demoPack = buildLoreCorpusInBrowser({
+                            rawJson: rawPack,
+                            corpusId: rawPack.id || rawPack.corpus_id || 'demo-chronicles',
+                            name: rawPack.corpus_name || rawPack.indexData?.corpus_name || '苍穹残响·灰烬星港编年史',
+                        });
+                        await idbSaveCorpus(demoPack);
+                        if (typeof idbSetMeta === 'function') await idbSetMeta(demoSeededKey, true).catch(() => {});
+                        rows = await idbListCorpora();
+                    }
+                } catch (_) {}
+            }
         }
         localPacksCache = rows;
         localPacksMap.clear();
@@ -475,7 +533,8 @@ async function refreshLocalPacks() {
             localPacksMap.set(p.id, p);
         }
     } catch (e) {
-        console.warn('[LoreCodex] IndexedDB unavailable:', e);
+        lastLocalStorageError = e?.message || String(e);
+        console.warn(`[LoreCodex] Local storage (${storageMode}) unavailable:`, e);
     }
 }
 
@@ -498,6 +557,7 @@ async function getLocalAgent(corpusId) {
 }
 
 async function fetchCorporaAndHealth(cfg) {
+    applyStorageMode(cfg);
     await refreshLocalPacks();
     let srvOk = false;
     if (!cfg.localMode) {
@@ -918,6 +978,11 @@ jQuery(async () => {
         return {
             enabled: Boolean(cfg.enabled),
             localMode: Boolean(cfg.localMode),
+            storageMode: normalizeStorageMode(cfg.storageMode),
+            retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+            embedBase: cfg.embedBase || '',
+            embedKey: cfg.embedKey ? '***' : '',
+            embedModel: cfg.embedModel || '',
             ragServer: cfg.ragServer || 'http://127.0.0.1:5240',
             corpus: cfg.corpus || '',
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
@@ -941,6 +1006,7 @@ jQuery(async () => {
         const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
         $('#lorecodex_api_banner').toggle(needsApi);
         const badges = [];
+        if (cfg.retrievalMode === 'low-cost') badges.push('低成本单轮');
         if (Number(cfg.maxOrder) > 0) badges.push(`防剧透≤${cfg.maxOrder}`);
         if (String(cfg.pov || '').trim()) badges.push(`视角:${String(cfg.pov).trim()}`);
         const badgeWrap = $('#lorecodex_active_badges');
@@ -968,8 +1034,15 @@ jQuery(async () => {
             dot.addClass('ok');
             txt.text(`外部服务就绪 · ${count} 本书`);
         } else if (cfg.localMode || localPacksCache.length > 0) {
-            dot.addClass('ok');
-            txt.text(`就绪 · ${count} 本书`);
+            if (cfg.localMode && lastLocalStorageError) {
+                dot.addClass('err');
+                const storageLabel = normalizeStorageMode(cfg.storageMode) === 'st-files' ? '酒馆后端存储异常' : '本地存储异常';
+                txt.text(`${storageLabel}：${lastLocalStorageError.slice(0, 36)}`);
+            } else {
+                dot.addClass('ok');
+                const storageLabel = normalizeStorageMode(cfg.storageMode) === 'st-files' ? '酒馆后端就绪' : '就绪';
+                txt.text(`${storageLabel} · ${count} 本书`);
+            }
         } else {
             dot.addClass('err');
             txt.text('外部服务未连接');
@@ -1208,6 +1281,14 @@ jQuery(async () => {
                     cfg.temperature = normalizeTemperature(localCfg.temperature);
                     cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                     cfg.llmStream = localCfg.llmStream !== false;
+                    if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
+                    if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
+                    if (localCfg.embedKey !== undefined) {
+                        const ek = String(localCfg.embedKey || '').trim();
+                        if (!ek) cfg.embedKey = '';
+                        else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
+                    }
+                    if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
                 } else {
                     if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
                         cfg.maxTokens = Number(localCfg.maxTokens);
@@ -1218,6 +1299,12 @@ jQuery(async () => {
                     if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(localCfg.reasoningEffort)) {
                         cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                     }
+                    if (!cfg.retrievalMode && (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent')) {
+                        cfg.retrievalMode = localCfg.retrievalMode;
+                    }
+                    if (!cfg.embedBase && localCfg.embedBase) cfg.embedBase = String(localCfg.embedBase).trim();
+                    if (!cfg.embedKey && localCfg.embedKey && !/^\*+$/.test(localCfg.embedKey)) cfg.embedKey = String(localCfg.embedKey).trim();
+                    if (!cfg.embedModel && localCfg.embedModel) cfg.embedModel = String(localCfg.embedModel).trim();
                 }
             }
             return;
@@ -1518,8 +1605,17 @@ jQuery(async () => {
                 cfg.temperature = normalizeTemperature(localCfg.temperature);
                 cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                 cfg.llmStream = localCfg.llmStream !== false;
+                if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
+                if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
+                if (localCfg.embedKey !== undefined) {
+                    const ek = String(localCfg.embedKey || '').trim();
+                    if (!ek) cfg.embedKey = '';
+                    else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
+                }
+                if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
             }
         }
+        lastRetrievalCache = null;
         saveSettingsDebounced();
         renderConnStatus(ok);
         renderCorpusDropdown();
@@ -1538,9 +1634,19 @@ jQuery(async () => {
         } else if (msg.type === 'lorecodex:st-save-settings' && msg.patch && typeof msg.patch === 'object') {
             const p = msg.patch;
             const prevLocalMode = cfg.localMode;
+            const prevStorageMode = normalizeStorageMode(cfg.storageMode);
             const prevServer = cfg.ragServer;
             if (p.enabled !== undefined) cfg.enabled = Boolean(p.enabled);
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
+            if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
+            if (p.retrievalMode !== undefined) cfg.retrievalMode = p.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
+            if (p.embedBase !== undefined) cfg.embedBase = String(p.embedBase || '').trim();
+            if (p.embedKey !== undefined) {
+                const k = String(p.embedKey || '').trim();
+                if (!k) cfg.embedKey = '';
+                else if (!/^\*+$/.test(k)) cfg.embedKey = k;
+            }
+            if (p.embedModel !== undefined) cfg.embedModel = String(p.embedModel || '').trim();
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);
@@ -1553,8 +1659,11 @@ jQuery(async () => {
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');
             if (p.customPriorityRule !== undefined) cfg.customPriorityRule = String(p.customPriorityRule || '');
             saveSettingsDebounced();
-            if (prevLocalMode !== cfg.localMode || prevServer !== cfg.ragServer) {
+            if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {
                 resolvedServerBase = '';
+                applyStorageMode(cfg);
+                localAgentsCache.clear();
+                lastRetrievalCache = null;
                 const ok = await fetchCorporaAndHealth(cfg);
                 renderConnStatus(ok);
                 renderCorpusDropdown();

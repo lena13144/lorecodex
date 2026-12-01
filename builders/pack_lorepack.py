@@ -253,8 +253,15 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
     return scene_hits, arc_hits, unknown_scenes, unknown_arcs
 
 
-def recompute_stats(index_data, texts_data):
+def recompute_stats(index_data, texts_data, allow_legacy_promote=True):
     arcs = index_data.get("arcs") or []
+    old_stats = index_data.get("stats") or {}
+    has_explicit_flag = any(
+        "_llm_done" in a or any("_llm_done" in s for s in (a.get("scenes") or []))
+        for a in arcs
+    )
+    # Legacy corpora built before _llm_done existed omit llm_scenes/llm_arcs in stats and carry no explicit flags.
+    legacy_pre_flag = allow_legacy_promote and not has_explicit_flag and "llm_scenes" not in old_stats and "llm_arcs" not in old_stats
     total_scenes = 0
     llm_scenes = 0
     llm_arcs = 0
@@ -279,15 +286,19 @@ def recompute_stats(index_data, texts_data):
                 chars = len(txt)
                 sc["chars"] = chars
             total_chars += chars
-            if sc.get("_llm_done") and str(sc.get("summary") or "").strip():
+            has_summary = bool(str(sc.get("summary") or "").strip())
+            sc_done = bool(sc.get("_llm_done")) or (legacy_pre_flag and sc.get("_llm_done") is not False and has_summary)
+            if sc_done and has_summary:
+                sc["_llm_done"] = True
                 llm_scenes += 1
             else:
                 arc_done = False
         if arc_done and scenes:
-            if len(scenes) == 1:
+            has_desc = bool(str(arc.get("description") or "").strip())
+            if len(scenes) == 1 or (legacy_pre_flag and arc.get("_llm_done") is not False and has_desc):
                 arc["_llm_done"] = True
                 llm_arcs += 1
-            elif arc.get("_llm_done") and str(arc.get("description") or "").strip():
+            elif arc.get("_llm_done") and has_desc:
                 llm_arcs += 1
 
     stats = index_data.setdefault("stats", {})
@@ -365,7 +376,7 @@ def main():
                 file=sys.stderr,
             )
 
-    summary = recompute_stats(index_data, texts_data)
+    summary = recompute_stats(index_data, texts_data, allow_legacy_promote=not bool(args.apply_meta))
 
     if args.apply_meta and unknown_total and args.strict:
         sys.exit(4)

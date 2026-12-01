@@ -81,7 +81,11 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
   const sceneMetaMap = new Map();
   const searchableScenes = [];
   const categorySet = new Set();
-  const toneSet = new Set();
+  const toneCounts = new Map();
+  const bumpTone = (t) => {
+    if (!t) return;
+    toneCounts.set(t, (toneCounts.get(t) || 0) + 1);
+  };
   const seriesStatsMap = new Map();
   let maxOrderAvailable = 0;
 
@@ -91,13 +95,16 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return null;
   };
 
+  let summarizedScenes = 0;
+  let summarizedArcs = 0;
+
   for (const arc of indexData.arcs || []) {
     arcMap.set(arc.arc_id, arc);
     const arcSeries = String(arc.series || '').trim();
     const arcCat = String(arc.category || '').trim();
     if (arcCat) categorySet.add(arcCat);
     const arcTones = Array.isArray(arc.tone_tags) ? arc.tone_tags.map(String).filter(Boolean) : [];
-    for (const t of arcTones) toneSet.add(t);
+    for (const t of arcTones) bumpTone(t);
     if (arc.order !== null && arc.order !== undefined && Number.isFinite(Number(arc.order))) {
       maxOrderAvailable = Math.max(maxOrderAvailable, Number(arc.order));
     }
@@ -136,13 +143,18 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       .join(' ')
       .toLowerCase();
 
-    for (const sc of arc.scenes || []) {
+    const arcScenes = arc.scenes || [];
+    let arcAllScenesDone = arcScenes.length > 0;
+    for (const sc of arcScenes) {
+      const scDone = sc._llm_done === true || (sc._llm_done !== false && Boolean(String(sc.summary || '').trim()));
+      if (scDone) summarizedScenes += 1;
+      else arcAllScenesDone = false;
       const scOrder = effectiveSceneOrder(sc, arc);
       if (scOrder !== null && Number.isFinite(scOrder)) {
         maxOrderAvailable = Math.max(maxOrderAvailable, scOrder);
       }
       const scTones = Array.isArray(sc.tone_tags) && sc.tone_tags.length ? sc.tone_tags.map(String).filter(Boolean) : arcTones;
-      for (const t of scTones) toneSet.add(t);
+      for (const t of scTones) bumpTone(t);
 
       sceneMetaMap.set(sc.node_id, {
         ...sc,
@@ -178,19 +190,34 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         metaHay: `${arcMetaHay} ${String(sc.title || '').toLowerCase()} ${String(sc.summary || '').toLowerCase()}`,
       });
     }
+    if (arc._llm_done === true || (arc._llm_done !== false && arcAllScenesDone && arcScenes.length > 0)) {
+      summarizedArcs += 1;
+    }
   }
 
   const totalChars = (indexData.arcs || []).reduce((acc, a) => acc + (Number(a.total_chars) || 0), 0);
+  const explicitLlmScenes = typeof indexData.stats?.llm_scenes === 'number' ? indexData.stats.llm_scenes : null;
+  const explicitLlmArcs = typeof indexData.stats?.llm_arcs === 'number' ? indexData.stats.llm_arcs : null;
+  const resolvedLlmScenes = explicitLlmScenes !== null
+    ? explicitLlmScenes
+    : (explicitLlmArcs === 0 ? 0 : summarizedScenes);
+  const resolvedLlmArcs = explicitLlmArcs !== null
+    ? explicitLlmArcs
+    : (explicitLlmScenes === 0 ? 0 : summarizedArcs);
   const stats = {
     arcs: arcMap.size,
     scenes: sceneMetaMap.size,
     total_chars: indexData.stats?.total_chars || totalChars,
     max_order: maxOrderAvailable,
-    llm_scenes: Number(indexData.stats?.llm_scenes || 0),
-    llm_arcs: Number(indexData.stats?.llm_arcs || 0),
+    llm_scenes: resolvedLlmScenes,
+    llm_arcs: resolvedLlmArcs,
   };
   const categories = [...categorySet];
-  const toneTags = [...toneSet];
+  // Cap to top 12 by frequency so legacy corpora with unconstrained tags do not bloat agent prompts.
+  const toneTags = [...toneCounts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 12)
+    .map(([t]) => t);
   const seriesList = [...seriesStatsMap.values()].map((s) => ({
     series: s.series,
     arcs: s.arcs,

@@ -1,6 +1,6 @@
 import { $, $$, esc, fmtChars, prefs, savePrefs, applyPrefs, state, actions, corpusName } from './state.js';
 import { fetchHealth, fetchCorpora, reloadCorpora, fetchTreeIndex } from './api.js';
-import { renderFilters, renderToc, triggerGrep, scheduleGrep } from './toc.js';
+import { renderFilters, renderToc, triggerGrep, scheduleGrep, resetToneExpanded } from './toc.js';
 import {
   initReaderScroll,
   setStageTab,
@@ -78,19 +78,19 @@ function renderEmptyLibraryState() {
   renderCorpusSelect();
   updateQuickLlmButton({});
   $('#brandTitle').querySelector('span').textContent = 'LoreCodex';
-  document.title = 'LoreCodex — 典籍阅读与树检索工作台';
+  document.title = 'LoreCodex · 典籍阅读与树检索工作台';
   $('#statMeta').textContent = '当前书库为空，点击「导入」添加小说或世界书';
   const tocList = $('#tocList');
-  if (tocList) tocList.innerHTML = '<div style="padding:18px 12px;color:var(--ink-muted);font-size:12px;">暂无书库目录</div>';
+  if (tocList) tocList.innerHTML = '<div style="padding:18px 12px;color:var(--ink-muted);font-size:var(--text-meta);">暂无书库目录</div>';
   const sheet = $('#bookSheet');
   if (sheet) {
     sheet.innerHTML = `
-      <div class="cover-hero" style="padding:48px 16px;">
-        <h1 class="book-h1" style="font-size:24px;">书库目前为空</h1>
-        <p class="prose" style="max-width:440px;margin:10px auto 18px;text-align:center;color:var(--ink-soft);font-size:14px;">
+      <div class="cover-hero" style="padding:36px 8px;">
+        <h1 class="book-h1">书库目前为空</h1>
+        <p class="cover-desc">
           点击下方「导入新书」上传小说 (.txt / .md / .epub)、世界书 (.json) 或 .lorepack.json 即可开始。
         </p>
-        <div class="quick-actions">
+        <div class="quick-actions" style="margin-top:18px;">
           <button id="emptyImportBtn" class="btn-seal">导入新书</button>
         </div>
       </div>`;
@@ -129,7 +129,7 @@ async function loadCorpusIndex(cid) {
     st.llm_arcs = st.llm_scenes === 0 ? 0 : sumArcs;
   }
   $('#brandTitle').querySelector('span').textContent = `LoreCodex · ${corpusName()}`;
-  document.title = `${corpusName()} — LoreCodex 工作台`;
+  document.title = `${corpusName()} · LoreCodex 工作台`;
   $('#statMeta').textContent = `全录 ${st.arcs || 0} 卷 · ${st.scenes || 0} 幕 · ${fmtChars(st.total_chars || 0)} · 模型 ${state.modelName}`;
   updateQuickLlmButton(st);
 
@@ -176,6 +176,7 @@ async function switchCorpus(cid, { keepRun = false } = {}) {
   state.corpusMeta = state.corpora.find((c) => c.id === cid) || null;
   state.category = '全部';
   state.tone = '全部';
+  resetToneExpanded();
   state.grepData = null;
   state.grepTerms = [];
   state.highlightTerms = [];

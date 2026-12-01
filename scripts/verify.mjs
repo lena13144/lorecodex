@@ -2055,7 +2055,350 @@ async function testMcpAndBrowserEngine() {
     assert(renderedBlocks[0]?.text.includes('scenes matched'));
     assert(registeredTools.has('lorecodex_update_index_meta'), 'lorecodex_update_index_meta must be registered');
 
-    console.log('  PASS: MCP stdio server (9 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, and In-Browser Serverless Engine verified');
+    // 4. Test SillyTavern backend file storage mode ('st-files') in browser_engine.js
+    {
+      const beMod = await import(new URL('../extension/st-tree-lore/browser_engine.js', import.meta.url).href);
+      const origFetch = globalThis.fetch;
+      const stFiles = new Map();
+      let uploadCount = 0;
+      let textsGetCount = 0;
+      let metaGetCount = 0;
+      let csrfVal = 'csrf_v1';
+      let forceOne403 = true;
+      let force413 = false;
+
+      globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        const method = String(opts.method || 'GET').toUpperCase();
+        if (u.endsWith('/csrf-token') && method === 'GET') {
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ token: csrfVal }) };
+        }
+        if (u.endsWith('/api/files/upload') && method === 'POST') {
+          if (forceOne403) {
+            forceOne403 = false;
+            csrfVal = 'csrf_v2';
+            return { ok: false, status: 403, headers: new Headers(), text: async () => 'Invalid CSRF' };
+          }
+          if (force413) {
+            return { ok: false, status: 413, headers: new Headers(), text: async () => 'Payload Too Large' };
+          }
+          const h = opts.headers || {};
+          assert.strictEqual(h['X-CSRF-Token'], csrfVal, 'st-files upload must send refreshed X-CSRF-Token');
+          const body = JSON.parse(opts.body);
+          assert(typeof body.name === 'string' && typeof body.data === 'string', 'upload body must have name and base64 data');
+          const decoded = Buffer.from(body.data, 'base64').toString('utf8');
+          const filePath = `/user/files/${body.name}`;
+          stFiles.set(filePath, decoded);
+          uploadCount += 1;
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({ path: filePath }),
+          };
+        }
+        if (u.endsWith('/api/files/delete') && method === 'POST') {
+          const body = JSON.parse(opts.body);
+          // Simulate SillyTavern build requiring relative "user/files/<name>" (no leading slash)
+          if (String(body.path || '').startsWith('/')) {
+            return { ok: false, status: 400, headers: new Headers(), text: async () => 'Invalid path' };
+          }
+          const normalized = `/${String(body.path || '').replace(/^\/+/, '')}`;
+          if (!stFiles.has(normalized)) {
+            return { ok: false, status: 404, headers: new Headers(), text: async () => 'File not found' };
+          }
+          stFiles.delete(normalized);
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ ok: true }) };
+        }
+        const m = u.match(/(\/user\/files\/[^?]+)(\?.*)?$/);
+        if (m && method === 'GET') {
+          assert(m[2] && m[2].includes('v='), 'GET /user/files must append cache-busting ?v= nonce');
+          assert.strictEqual(opts.headers?.['Cache-Control'], 'no-store', 'GET /user/files must set Cache-Control: no-store');
+          if (!stFiles.has(m[1])) {
+            return { ok: false, status: 404, headers: new Headers(), text: async () => 'Not Found' };
+          }
+          if (m[1].includes('__texts__')) textsGetCount += 1;
+          if (m[1].includes('__meta__')) metaGetCount += 1;
+          const txt = stFiles.get(m[1]);
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => JSON.parse(txt),
+          };
+        }
+        return { ok: false, status: 404, headers: new Headers(), text: async () => 'Not Found' };
+      };
+
+      try {
+        beMod.setBrowserStorageMode('st-files', { baseUrl: 'http://st.local', getHeaders: null });
+        assert.strictEqual(beMod.getBrowserStorageMode(), 'st-files');
+
+        // Reject invalid / traversal / prototype-polluting corpus IDs
+        await assert.rejects(
+          () => beMod.idbSaveCorpus({ id: '../evil', config: {}, indexData: { arcs: [] }, textsData: {} }),
+          /不合法/
+        );
+        await assert.rejects(
+          () => beMod.idbSaveCorpus({ id: 'constructor', config: {}, indexData: { arcs: [] }, textsData: {} }),
+          /不合法/
+        );
+        await assert.rejects(
+          () => beMod.idbDeleteCorpus('foo/bar'),
+          /不合法/
+        );
+
+        // Large multi-byte UTF-8 text (>100KB, crosses multiple 0x6000 base64 chunks)
+        const bigBody = '「灰烬星港的雷达室」测试多字节字符🚀'.repeat(2500);
+        const bookA = {
+          id: 'st_book_a',
+          config: { id: 'st_book_a', name: '星港卷宗A' },
+          indexData: { corpus_name: '星港卷宗A', arcs: [{ arc_id: 'a1', title: '序章', scenes: [{ node_id: '0001', title: '雷达室', summary: '信号' }] }], stats: { arcs: 1, scenes: 1 } },
+          textsData: { '0001': bigBody },
+          graphData: [],
+        };
+        const bookB = {
+          id: 'st_book_b',
+          config: { id: 'st_book_b', name: '星港卷宗B' },
+          indexData: { corpus_name: '星港卷宗B', arcs: [], stats: { arcs: 0, scenes: 0 } },
+          textsData: { '0001': '第二本书正文' },
+          graphData: [],
+        };
+
+        // Concurrent saves must serialize manifest writes without losing either book
+        await Promise.all([beMod.idbSaveCorpus(bookA), beMod.idbSaveCorpus(bookB)]);
+        const textsGetsBefore = textsGetCount;
+        const metaGetsBefore = metaGetCount;
+        const list = await beMod.idbListCorpora();
+        assert.strictEqual(list.length, 2, 'concurrent st-files saves must both appear in manifest');
+        assert.strictEqual(metaGetCount, metaGetsBefore, 'hot cache must satisfy unchanged meta reads without remote GET');
+        const loadedA = await beMod.idbGetCorpus('st_book_a');
+        assert.strictEqual(loadedA?.textsData?.['0001'], bigBody, 'chunked UTF-8 base64 roundtrip must be lossless');
+        assert.strictEqual(textsGetCount, textsGetsBefore, 'hot cache must satisfy unchanged texts reads without remote GET');
+
+        // Simulate remote device updating meta only (updatedAt changes, textsUpdatedAt unchanged):
+        // meta must refetch, texts must still hit hot cache!
+        const remoteMan = JSON.parse(stFiles.get('/user/files/lorecodex__manifest.json'));
+        remoteMan.corpora.st_book_a.updatedAt = '2099-01-01T00:00:00.000Z';
+        stFiles.set('/user/files/lorecodex__manifest.json', JSON.stringify(remoteMan));
+        const metaBeforeRemote = metaGetCount;
+        const textsBeforeRemote = textsGetCount;
+        await beMod.idbGetCorpus('st_book_a');
+        assert.strictEqual(metaGetCount, metaBeforeRemote + 1, 'remote meta update must invalidate meta cache');
+        assert.strictEqual(textsGetCount, textsBeforeRemote, 'unchanged textsUpdatedAt must still reuse hot texts cache');
+
+        // Re-saving with unchanged textsData reference skips re-uploading texts file;
+        // in-place mutation of textsData MUST trigger re-upload.
+        const uploadsBefore = uploadCount;
+        await beMod.idbSaveCorpus(loadedA);
+        assert.strictEqual(uploadCount - uploadsBefore, 2, 'saving with unchanged textsData must only upload meta + manifest');
+        loadedA.textsData['0002'] = '原地新增的一幕';
+        const uploadsBeforeMutate = uploadCount;
+        await beMod.idbSaveCorpus(loadedA);
+        assert.strictEqual(uploadCount - uploadsBeforeMutate, 3, 'in-place mutated textsData must re-upload texts file');
+
+        // Librarian memory read/write on st-files
+        const memUpd = await beMod.idbUpdateLibrarianMemory('st_book_a', {
+          action: 'upsert',
+          note: { topic: '雷达信号', summary: '星港雷达室收到异常频段', triggers: ['雷达'], refs: [{ node_id: '0001' }] },
+        });
+        assert.strictEqual(memUpd.count, 1);
+        const memRead = await beMod.idbGetLibrarianMemory('st_book_a');
+        assert.strictEqual(memRead.length, 1);
+        assert.strictEqual(memRead[0].topic, '雷达信号');
+
+        // 413 friendly error message
+        force413 = true;
+        await assert.rejects(
+          () => beMod.idbSaveCorpus({ ...bookB, textsData: { '0001': 'changed' } }),
+          /413/
+        );
+        force413 = false;
+
+        // Tampered manifest path outside lorecodex__ prefix must never be deleted or read
+        const tamperedManifest = JSON.parse(stFiles.get('/user/files/lorecodex__manifest.json'));
+        stFiles.set('/user/files/innocent_user_photo.png', 'KEEP');
+        tamperedManifest.corpora.st_book_b.metaPath = '/user/files/innocent_user_photo.png';
+        stFiles.set('/user/files/lorecodex__manifest.json', JSON.stringify(tamperedManifest));
+        const listAfterTamper = await beMod.idbListCorpora();
+        assert.strictEqual(listAfterTamper.length, 1, 'tampered non-lorecodex path must be ignored on list');
+        await assert.rejects(() => beMod.idbDeleteCorpus('st_book_b'), /非法/);
+        assert.strictEqual(stFiles.get('/user/files/innocent_user_photo.png'), 'KEEP', 'non-lorecodex file must never be deleted');
+
+        // Normal delete removes manifest entry and corpus files
+        await beMod.idbDeleteCorpus('st_book_a');
+        assert.strictEqual(await beMod.idbGetCorpus('st_book_a'), null);
+        assert(!stFiles.has('/user/files/lorecodex__meta__st_book_a.json'));
+        assert(!stFiles.has('/user/files/lorecodex__texts__st_book_a.json'));
+        assert(!stFiles.has('/user/files/lorecodex__mem__st_book_a.json'));
+      } finally {
+        beMod.setBrowserStorageMode('idb', { baseUrl: '', getHeaders: null });
+        globalThis.fetch = origFetch;
+      }
+    }
+
+    // 5. Test Directory Obi Vector Index (zero-chunking) + Low-Cost Single-Turn Retrieval Mode
+    {
+      const beMod = await import(new URL('../extension/st-tree-lore/browser_engine.js', import.meta.url).href);
+      const origFetch = globalThis.fetch;
+      let embedCalls = 0;
+      let chatCalls = 0;
+      let failEmbed = false;
+      let nextChatReply = () => ({ skip: false, scene_node_ids: ['0002'], guide: '她曾在雪夜悄悄把干粮留给你。' });
+
+      // Deterministic 4-dim semantic mock embedding:
+      // dim0 = radar/signal, dim1 = tsundere/care/ration, dim2 = future-spoiler/betrayal, dim3 = bias
+      const fakeEmbed = (txt) => {
+        const s = String(txt || '');
+        const d0 = /雷达|信号|星港/.test(s) ? 1.0 : 0.05;
+        const d1 = /干粮|照顾|嘴硬|心软|冷着脸|递给/.test(s) ? 1.0 : 0.05;
+        const d2 = /背叛|真相|剧透|终章/.test(s) ? 1.0 : 0.05;
+        return [d0, d1, d2, 0.1];
+      };
+
+      globalThis.fetch = async (url, opts = {}) => {
+        const u = String(url);
+        if (u.endsWith('/embeddings')) {
+          embedCalls += 1;
+          if (failEmbed) {
+            return { ok: false, status: 500, headers: new Headers(), text: async () => 'embed down' };
+          }
+          const body = JSON.parse(opts.body);
+          const inputs = Array.isArray(body.input) ? body.input : [body.input];
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            json: async () => ({
+              data: inputs.map((t, index) => ({ index, embedding: fakeEmbed(t) })),
+            }),
+          };
+        }
+        if (u.endsWith('/chat/completions')) {
+          chatCalls += 1;
+          const body = JSON.parse(opts.body);
+          assert(!body.tools, 'low-cost mode must NOT pass tools (strictly single-turn)');
+          assert(!('max_tokens' in body), 'low-cost mode must NOT hardcode max_tokens when unset');
+          const content = JSON.stringify(nextChatReply(body));
+          const respObj = {
+            choices: [{ message: { role: 'assistant', content } }],
+            usage: { prompt_tokens: 120, completion_tokens: 30 },
+          };
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () => JSON.stringify(respObj),
+            json: async () => respObj,
+          };
+        }
+        return { ok: false, status: 404, headers: new Headers(), text: async () => 'Not Found' };
+      };
+
+      try {
+        const pack = {
+          id: 'obi_vec_test',
+          config: { id: 'obi_vec_test', name: '灰烬测试卷', aliases: [['苏璃', 'Zero-7']] },
+          indexData: {
+            corpus_name: '灰烬测试卷',
+            arcs: [
+              {
+                arc_id: 'a1',
+                series: '第一卷',
+                title: '雷达警报',
+                order: 1,
+                characters: ['苏璃'],
+                scenes: [
+                  { node_id: '0001', title: '星港雷达室', summary: '苏璃在星港雷达室截获异常信号。', characters: ['苏璃'] },
+                  { node_id: '0002', title: '雪夜分粮', summary: '她冷着脸把最后半块干粮递给你，什么也没说。', characters: ['苏璃'] },
+                ],
+              },
+              {
+                arc_id: 'a5',
+                series: '终章',
+                title: '背叛真相',
+                order: 5,
+                characters: ['苏璃'],
+                scenes: [
+                  { node_id: '0003', title: '终章背叛', summary: '终章揭示背叛的惊人真相。', characters: ['苏璃'] },
+                ],
+              },
+            ],
+            stats: { arcs: 2, scenes: 3, max_order: 5 },
+          },
+          textsData: {
+            '0001': { arc_id: 'a1', text: '【完整原文0001】雷达屏幕闪烁，苏璃盯着信号。' },
+            '0002': { arc_id: 'a1', text: '【完整原文0002】风雪呼啸，她别过脸把干粮塞进你手里。' },
+            '0003': { arc_id: 'a5', text: '【完整原文0003】终章背叛剧透正文，绝不能在 maxOrder=2 时泄露！' },
+          },
+          graphData: [],
+        };
+
+        const embedCfg = { embedBase: 'https://mock.local/v1', embedKey: 'sk-test', embedModel: 'bge-m3' };
+        // 5a) Build obi vector index + incremental skip + single-scene rebuild
+        const build1 = await beMod.buildBrowserTocVectorIndex(pack, embedCfg);
+        assert.strictEqual(build1.total, 3);
+        assert.strictEqual(build1.embedded, 3);
+        assert.strictEqual(build1.skipped, 0);
+        assert.strictEqual(build1.dims, 4);
+
+        const build2 = await beMod.buildBrowserTocVectorIndex(pack, embedCfg);
+        assert.strictEqual(build2.embedded, 0, 'unchanged obi texts must be skipped');
+        assert.strictEqual(build2.skipped, 3);
+
+        pack.indexData.arcs[0].scenes[0].summary = '苏璃在星港雷达室截获了二次加密信号。';
+        const build3 = await beMod.buildBrowserTocVectorIndex(pack, embedCfg);
+        assert.strictEqual(build3.embedded, 1, 'only the modified scene obi must be re-embedded');
+        assert.strictEqual(build3.skipped, 2);
+
+        const agent = beMod.createBrowserTreeAgent(pack);
+        const apiCfg = {
+          chatBase: 'https://mock.local/v1',
+          chatKey: 'sk-test',
+          chatModel: 'mock-chat',
+          embedBase: 'https://mock.local/v1',
+          embedKey: 'sk-test',
+          embedModel: 'bge-m3',
+          retrievalMode: 'low-cost',
+          llmStream: false,
+        };
+
+        // 5b) Semantic-only query (zero keyword overlap) -> 1 turn, injects full scene 0002
+        chatCalls = 0;
+        const r1 = await agent.search({ query: '她以前是不是也嘴硬心软地照顾过我？', maxOrder: 2 }, apiCfg);
+        assert.strictEqual(r1.retrieval_mode, 'low-cost');
+        assert.strictEqual(r1.turns, 1, 'low-cost mode must strictly take 1 turn');
+        assert.strictEqual(chatCalls, 1, 'low-cost mode must make exactly 1 chat call');
+        assert.strictEqual(r1.skip, false);
+        assert.strictEqual(r1.scenes.length, 1);
+        assert.strictEqual(r1.scenes[0].node_id, '0002');
+        assert(r1.scenes[0].text.includes('【完整原文0002】'), 'must inject full lossless scene text');
+
+        // 5c) Spoiler gate + hallucinated ID guard: even if LLM outputs 0003 (order=5) or 9999, blocked!
+        nextChatReply = () => ({ skip: false, scene_node_ids: ['0003', '9999'], guide: '试图剧透' });
+        const rSpoiler = await agent.search({ query: '终章背叛的真相是什么？', maxOrder: 2 }, apiCfg);
+        assert.strictEqual(rSpoiler.scenes.length, 0, 'spoiler node (order>maxOrder) and hallucinated ID must be blocked');
+        assert.strictEqual(rSpoiler.skip, true);
+
+        // 5d) Casual chat skip
+        nextChatReply = () => ({ skip: true, reason: '纯闲聊', scene_node_ids: [], guide: '' });
+        const rSkip = await agent.search({ query: '今天天气不错呀', maxOrder: 2 }, apiCfg);
+        assert.strictEqual(rSkip.skip, true);
+        assert.strictEqual(rSkip.scenes.length, 0);
+
+        // 5e) Embedding endpoint failure gracefully degrades to BM25 + alias grep
+        failEmbed = true;
+        nextChatReply = () => ({ skip: false, scene_node_ids: ['0001'], guide: '雷达室信号' });
+        const rFallback = await agent.search({ query: 'Zero-7 雷达信号', maxOrder: 2 }, apiCfg);
+        assert.strictEqual(rFallback.skip, false);
+        assert.strictEqual(rFallback.scenes[0]?.node_id, '0001');
+        assert(String(rFallback.trace?.[0]?.args?.vectorStatus || '').startsWith('fallback:'), 'must record graceful vector fallback');
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    }
+
+    console.log('  PASS: MCP stdio server (9 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
   } finally {
     mcpProc.kill();
   }

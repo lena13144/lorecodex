@@ -4,22 +4,22 @@
    ========================================================================== */
 
 .lorecodex-drawer {
-    --lc-bg: #191614;
-    --lc-bg-elev: #221e1a;
-    --lc-bg-hover: #2b2621;
-    --lc-hairline: rgba(226, 215, 197, 0.085);
-    --lc-border: rgba(226, 215, 197, 0.14);
-    --lc-border-strong: rgba(226, 215, 197, 0.22);
-    --lc-ink: #e8e0d2;
-    --lc-ink-soft: #b5aa99;
-    --lc-ink-muted: #7f7567;
-    --lc-seal: #be4f47;
-    --lc-seal-deep: #963832;
-    --lc-seal-soft: rgba(190, 79, 71, 0.14);
-    --lc-jade: #63aa90;
-    --lc-jade-soft: rgba(99, 170, 144, 0.14);
-    --lc-ochre: #cc9a4e;
-    --lc-ochre-soft: rgba(204, 154, 78, 0.14);
+    --lc-bg: #201d1a;
+    --lc-bg-elev: #272320;
+    --lc-bg-hover: #302b27;
+    --lc-hairline: rgba(236, 230, 219, 0.085);
+    --lc-border: rgba(236, 230, 219, 0.15);
+    --lc-border-strong: rgba(236, 230, 219, 0.24);
+    --lc-ink: #ece6db;
+    --lc-ink-soft: #bfb6a6;
+    --lc-ink-muted: #9a9080;
+    --lc-seal: #cf6355;
+    --lc-seal-deep: #b24e41;
+    --lc-seal-soft: rgba(207, 99, 85, 0.14);
+    --lc-jade: #6bb296;
+    --lc-jade-soft: rgba(107, 178, 150, 0.14);
+    --lc-ochre: #d6a456;
+    --lc-ochre-soft: rgba(214, 164, 86, 0.14);
     --lc-serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", Georgia, serif;
     --lc-mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
 
@@ -32,12 +32,10 @@
 
 /* Single unified editorial card — zero box-in-box clutter */
 .lorecodex-card {
-    background: linear-gradient(180deg, #1d1a17 0%, var(--lc-bg) 100%);
+    background: var(--lc-bg);
     border: 1px solid var(--lc-border);
     border-radius: 10px;
-    box-shadow:
-        inset 0 1px 0 rgba(255, 245, 228, 0.065),
-        0 8px 24px rgba(0, 0, 0, 0.28);
+    box-shadow: 0 4px 18px rgba(0, 0, 0, 0.24);
     overflow: hidden;
     display: flex;
     flex-direction: column;
@@ -441,17 +439,15 @@
     width: 100%;
     height: 34px;
     border-radius: 7px;
-    border: 1px solid rgba(216, 118, 108, 0.35);
-    background: linear-gradient(180deg, #b84b43 0%, #983932 100%);
-    color: #faf4eb;
-    font-size: 12.5px;
+    border: 1px solid var(--lc-seal);
+    background: var(--lc-seal);
+    color: #faf8f2;
+    font-size: 13px;
     font-weight: 600;
-    letter-spacing: 0.03em;
+    letter-spacing: 0.02em;
     cursor: pointer;
-    box-shadow:
-        inset 0 1px 0 rgba(255, 240, 224, 0.22),
-        0 2px 8px rgba(130, 38, 32, 0.32);
-    transition: filter 150ms ease, transform 120ms ease, box-shadow 150ms ease;
+    box-shadow: none;
+    transition: background-color 160ms cubic-bezier(0.22, 1, 0.36, 1), border-color 160ms cubic-bezier(0.22, 1, 0.36, 1), transform 120ms cubic-bezier(0.22, 1, 0.36, 1);
     display: inline-flex;
     align-items: center;
     justify-content: center;
@@ -459,10 +455,8 @@
 }
 
 .lorecodex-btn-primary:hover {
-    filter: brightness(1.08);
-    box-shadow:
-        inset 0 1px 0 rgba(255, 240, 224, 0.28),
-        0 4px 12px rgba(150, 46, 38, 0.42);
+    background: var(--lc-seal-deep);
+    border-color: var(--lc-seal-deep);
 }
 
 .lorecodex-btn-primary:active {
@@ -627,29 +621,27 @@
    Light Theme: 素笺书卷风 (Paper Editorial)
    ========================================================================== */
 .lorecodex-drawer[data-lc-theme="paper"] {
-    --lc-bg: #f6f1e7;
-    --lc-bg-elev: #fcfaf5;
-    --lc-bg-hover: #ede5d6;
-    --lc-hairline: rgba(110, 92, 68, 0.13);
-    --lc-border: rgba(110, 92, 68, 0.22);
-    --lc-border-strong: rgba(110, 92, 68, 0.34);
-    --lc-ink: #221e19;
-    --lc-ink-soft: #564f45;
-    --lc-ink-muted: #847b6e;
-    --lc-seal: #99342e;
-    --lc-seal-deep: #7f2722;
-    --lc-seal-soft: rgba(153, 52, 46, 0.1);
-    --lc-jade: #2b6b56;
-    --lc-jade-soft: rgba(43, 107, 86, 0.1);
-    --lc-ochre: #966820;
-    --lc-ochre-soft: rgba(150, 104, 32, 0.1);
+    --lc-bg: #faf8f2;
+    --lc-bg-elev: #f4f0e6;
+    --lc-bg-hover: #eae4d6;
+    --lc-hairline: rgba(27, 25, 22, 0.085);
+    --lc-border: rgba(27, 25, 22, 0.15);
+    --lc-border-strong: rgba(27, 25, 22, 0.24);
+    --lc-ink: #1b1916;
+    --lc-ink-soft: #4b463e;
+    --lc-ink-muted: #645e53;
+    --lc-seal: #9a342c;
+    --lc-seal-deep: #7f2922;
+    --lc-seal-soft: rgba(154, 52, 44, 0.095);
+    --lc-jade: #275e4c;
+    --lc-jade-soft: rgba(39, 94, 76, 0.095);
+    --lc-ochre: #8e6322;
+    --lc-ochre-soft: rgba(142, 99, 34, 0.095);
 }
 
 .lorecodex-drawer[data-lc-theme="paper"] .lorecodex-card {
-    background: linear-gradient(180deg, #fcfaf5 0%, #f4eee2 100%);
-    box-shadow:
-        inset 0 1px 0 rgba(255, 255, 255, 0.85),
-        0 8px 24px rgba(45, 36, 24, 0.1);
+    background: var(--lc-bg);
+    box-shadow: 0 2px 14px rgba(27, 25, 22, 0.07);
 }
 
 .lorecodex-drawer[data-lc-theme="paper"] select.text_pole {
@@ -702,11 +694,14 @@
 }
 
 .lorecodex-drawer[data-lc-theme="paper"] .lorecodex-btn-primary {
-    border-color: rgba(130, 42, 36, 0.35);
-    background: linear-gradient(180deg, #9d3730 0%, #832a24 100%);
-    box-shadow:
-        inset 0 1px 0 rgba(255, 245, 236, 0.22),
-        0 2px 8px rgba(130, 42, 36, 0.22);
+    border-color: var(--lc-seal);
+    background: var(--lc-seal);
+    box-shadow: none;
+}
+
+.lorecodex-drawer[data-lc-theme="paper"] .lorecodex-btn-primary:hover {
+    background: var(--lc-seal-deep);
+    border-color: var(--lc-seal-deep);
 }
 
 /* Light theme modal shell */
@@ -788,11 +783,11 @@
 }
 
 .lorecodex-progress[data-lc-theme="paper"] {
-    --lc-p-bg: rgba(252, 250, 245, 0.94);
-    --lc-p-ink: #221e19;
-    --lc-p-muted: #847b6e;
-    --lc-p-border: rgba(110, 92, 68, 0.22);
-    --lc-p-dot: #99342e;
+    --lc-p-bg: rgba(250, 248, 242, 0.96);
+    --lc-p-ink: #1b1916;
+    --lc-p-muted: #645e53;
+    --lc-p-border: rgba(27, 25, 22, 0.16);
+    --lc-p-dot: #9a342c;
 }
 
 .lorecodex-progress-text {
@@ -829,5 +824,7 @@
 
 @media (prefers-reduced-motion: reduce) {
     .lorecodex-progress,
-    .lorecodex-progress-dot { animation: none; }
+    .lorecodex-progress-dot,
+    .lorecodex-prog-fill.running { animation: none; }
+    .lorecodex-drawer * { transition-duration: 0.01ms !important; }
 }

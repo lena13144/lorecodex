@@ -94,11 +94,11 @@ export function renderTrace(out) {
 
   const summary = `
     <div class="ledger-summary">
-      <div>${statusStr} <span style="color:var(--ink-muted);font-size:11px;">[${esc(out.corpus_name || out.corpus_id || '')}]</span></div>
+      <div>${statusStr} <span style="color:var(--ink-muted);font-size:var(--text-meta);">[${esc(out.corpus_name || out.corpus_id || '')}]</span></div>
       <div style="color:var(--ink-muted);margin-top:3px;">
         目录 ${(tr.listed_arcs || []).length} 卷 → 展开 ${(tr.expanded_arcs || []).length} 卷 → 读正文 ${(tr.read_scenes || []).length} 幕 → 选中 ${(tr.selected_nodes || []).length} 幕
       </div>
-      <div style="color:var(--ink-muted);font-family:var(--mono);font-size:10.5px;margin-top:2px;">
+      <div style="color:var(--ink-muted);font-size:var(--text-meta);font-variant-numeric:tabular-nums;margin-top:2px;">
         ${Number(out.took_ms) || 0} ms · ${Number(out.turns) || 0} 轮 · tokens ${Number(out.usage?.prompt) || 0}+${Number(out.usage?.completion) || 0}
       </div>
       ${lmRow}
@@ -170,7 +170,7 @@ export function renderTrace(out) {
         <div class="tool-row">
           <div class="tool-head">
             <span class="tool-name">${esc(c.name)}</span>
-            <span style="font-family:var(--mono);font-size:10.5px;color:var(--ink-muted);">${Number(c.result_chars) || 0} 字</span>
+            <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;">${Number(c.result_chars) || 0} 字</span>
           </div>
           <div class="tool-args">${esc(JSON.stringify(c.args))}</div>
           <div class="tool-outcome">${esc(c.summary)}</div>
