@@ -152,6 +152,7 @@ This project did not start out trying to be vectorless or serverless. It started
 ## Inspiration & Acknowledgements
 
 - **[PageIndex by VectifyAI](https://github.com/VectifyAI/PageIndex)**: LoreCodex's core idea comes from PageIndex — let a reasoning model navigate a hierarchical TOC instead of relying on vector chunks. LoreCodex is an independent implementation extended for long-form fiction, game scripts, and roleplay: a volume / arc / scene narrative tree, alias expansion, a spoiler gate, and the rule that cited scenes must have been read in full.
+- **[shujuku by AlbusKen](https://github.com/AlbusKen/shujuku)**: thanks for the SillyTavern database plugin's cross-fire mode engineering practices—specifically feeding full source text (rather than short summaries) to Cross-Encoder Rerank, preserving chronological order on output, and keeping third-party rerank requests free of host CSRF headers.
 - **Agentic search in coding agents** (e.g. Claude Code): the retrieval tools (browse the tree, grep, read the source, cite only what was read) borrow from how coding agents find code.
 - **[SillyTavern](https://github.com/SillyTavern/SillyTavern)** & **[TauriTavern](https://github.com/Darkatse/TauriTavern)**: thanks to the open-source roleplay frontend community.
 - **[DeepSeek Harness (`@deepseek-ai/dsh`)](https://github.com/deepseek-ai/deepseek-harness)**: thanks for the Cordis-based modular agent harness architecture.

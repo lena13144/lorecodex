@@ -272,6 +272,7 @@ npm run build:releases
 ## 灵感来源与致谢
 
 - **[PageIndex (VectifyAI)](https://github.com/VectifyAI/PageIndex)**：LoreCodex 的核心思路来自 PageIndex，即不依赖向量切片，而是让推理模型翻阅分层目录树来定位内容。本项目从零独立实现，并针对长篇小说、游戏剧情和角色扮演做了扩展：按卷、篇、幕组织的叙事目录，人物别名展开，防剧透进度锁，以及"最终引用必须读过原文"的约束。
+- **[shujuku (AlbusKen)](https://github.com/AlbusKen/shujuku)**：感谢 SillyTavern 数据库插件在“交火模式”上的工程实践启发——v3.2 中将完整正文（而非短摘要）送入 Cross-Encoder Rerank 精排、最终按原著顺序保序注入，以及浏览器直连第三方 Rerank 网关剥离宿主请求头的思路均受益于此。
 - **编程 agent 的代理式搜索**（如 Claude Code）：检索工具的设计（看目录、搜关键词、读原文、读过才能引用）借鉴了编程 agent 查找代码的方式。
 - **[SillyTavern](https://github.com/SillyTavern/SillyTavern)** 和 **[TauriTavern](https://github.com/Darkatse/TauriTavern)**：感谢开源的角色扮演前端生态和跨平台容器。
 - **[DeepSeek Harness (`@deepseek-ai/dsh`)](https://github.com/deepseek-ai/deepseek-harness)**：感谢基于 Cordis 的模块化 Agent 插件架构。
