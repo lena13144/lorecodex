@@ -1751,7 +1751,7 @@ def main():
     parser.add_argument("--start-arc", type=int, default=1, help="1-based arc offset inside filtered scope")
     parser.add_argument("--limit-arcs", type=int, default=0, help="Max arcs to LLM-summarize (0 = all)")
     parser.add_argument("--skip-meta", action="store_true", help="Skip post-summarization series summary/aliases/glossary synthesis")
-    parser.add_argument("--force", action="store_true", help="Ignore cached LLM checkpoints for targeted arcs")
+    parser.add_argument("--force", action="store_true", help="Allow overwriting an existing corpus (full build) and ignore/purge cached LLM checkpoints")
     parser.add_argument("--max-tokens", type=int, default=0, help="Optional max_tokens for LLM requests (0 = omit, use model default)")
     parser.add_argument("--temperature", type=float, default=None, help="Optional temperature for LLM requests (omit by default to use model default)")
     parser.add_argument("--no-stream", action="store_true", help="Send non-streaming LLM requests (for endpoints that do not support SSE)")
@@ -1805,6 +1805,14 @@ def main():
     else:
         if not args.input:
             raise RuntimeError("--input is required unless --upgrade is passed")
+
+        idx_path = os.path.join(out_corpus_dir, "tree_index.json")
+        txt_path = os.path.join(out_corpus_dir, "tree_texts.json")
+        if not args.append and not args.force and (os.path.exists(idx_path) or os.path.exists(txt_path)):
+            raise RuntimeError(
+                f"Refusing to overwrite existing corpus in {out_corpus_dir} without --force "
+                f"(use --append to add chapters, --upgrade to enrich summaries, or --force to rebuild from scratch)"
+            )
 
         texts_map = {}
         existing_series_summaries = {}
@@ -2010,13 +2018,14 @@ def main():
     ckpt_path = os.path.join(out_corpus_dir, ".build_novel.ckpt.jsonl")
     ckpt = {}
     is_full_rebuild = not args.upgrade and not args.append
-    if is_full_rebuild:
+    # Only purge checkpoint on explicit --force so crashed full builds can resume without re-paying LLM calls.
+    if is_full_rebuild and args.force:
         if os.path.exists(ckpt_path):
             try:
                 os.remove(ckpt_path)
             except OSError:
                 pass
-    elif not args.no_llm and os.path.exists(ckpt_path):
+    if not args.no_llm and os.path.exists(ckpt_path):
         with open(ckpt_path, "r", encoding="utf-8-sig") as f:
             for lineno, l in enumerate(f, 1):
                 if not l.strip():

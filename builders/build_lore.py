@@ -246,6 +246,7 @@ def main():
     parser.add_argument("--include-disabled", action="store_true", help="Include disabled worldbook entries")
     parser.add_argument("--uids-file", default="", help="JSON array of entry uids to import (overrides enabled state and noise filter)")
     parser.add_argument("--no-llm", action="store_true", help="Build deterministically without LLM calls")
+    parser.add_argument("--force", action="store_true", help="Allow overwriting an existing standalone corpus")
     args = parser.parse_args()
 
     selected_uids = None
@@ -275,6 +276,12 @@ def main():
     existing_texts = {}
     used_ids = set()
     max_id_num = 0
+
+    if not args.merge_into and not args.force and (os.path.exists(index_path) or os.path.exists(texts_path)):
+        raise RuntimeError(
+            f"Refusing to overwrite existing corpus in {target_dir} without --force "
+            f"(use --merge-into to merge into it, or --force to overwrite)"
+        )
 
     if args.merge_into:
         if not os.path.exists(index_path) or not os.path.exists(texts_path):
