@@ -2431,6 +2431,228 @@ async function testMcpAndBrowserEngine() {
           textsData: { '0001': { text: 'ok' }, '9999': { text: 'orphan secret' } },
         });
         assert.strictEqual(orphanAgent.getSceneText('9999', { maxOrder: 1 })?.blocked, true, 'orphan scene must be blocked under spoiler gate');
+
+        // 5h) Low-cost 2.0 Cross-Fire regression: array glossary Trie, query dissection, alias-group dedup,
+        //     multi-probe batched embeddings, full-text grep snippet injection, and spoiler-gated ±1 neighbor expansion
+        const cfIdx = beMod.createBm25fIndex(
+          [
+            {
+              arc_id: 'a1', title: '启航卷', series: '第一卷', order: 1, characters: ['苏璃'],
+              scenes: [
+                { node_id: 'c1', title: '甲板夜谈', order: 1, summary: '苏璃在银鸢号甲板上检查引擎', characters: ['苏璃'] },
+                { node_id: 'c2', title: '密室暗语', order: 1, summary: '两人在机舱外对峙', characters: ['苏璃', '林渊'] },
+                { node_id: 'c3', title: '终幕剧透', order: 5, summary: '未来决战机密', characters: ['苏璃', '林渊'] },
+              ],
+            },
+          ],
+          {
+            aliases: [['林渊', '霜刃', 'Zero-7', '渊哥']],
+            glossary: ['- 银鸢号（主力飞艇）：苏璃的座舰'],
+          }
+        );
+        assert(cfIdx.tokenize('银鸢号的甲板').includes('银鸢号'), 'array glossary term must be indexed into Domain Trie');
+        const sigCoref = cfIdx.extractQuerySignals('那她后来关于「青铜钥匙」怎么说的？', '刚才在聊苏璃的过往', { expandAliases: (t) => [t] });
+        assert(sigCoref.quotedPhrases.includes('青铜钥匙'), 'must extract quoted RP clue');
+        assert(sigCoref.recentEntities.some((e) => e.canon === '苏璃'), 'must resolve coreference entity from recentChat');
+        assert(sigCoref.vectorProbes.some((p) => p.name === 'entity_aligned' && p.text.includes('人物:')), 'must build obi-aligned entity vector probe');
+
+        // End-to-end searchLowCost with full-text dialogue clue (not in summary) + spoiler-gated neighbor
+        const cfPack = {
+          id: 'cf-test',
+          config: {
+            id: 'cf-test',
+            name: '交火测试集',
+            world_premise: '蒸汽飞艇纪元',
+            aliases: [['林渊', '霜刃', 'Zero-7']],
+            glossary: ['- 银鸢号：主力飞艇'],
+          },
+          indexData: {
+            arcs: [
+              {
+                arc_id: 'a1', title: '启航卷', series: '第一卷', order: 1, characters: ['苏璃', '林渊'],
+                scenes: [
+                  { node_id: 'c1', title: '甲板夜谈', order: 1, summary: '苏璃在银鸢号甲板上巡视', characters: ['苏璃'] },
+                  { node_id: 'c2', title: '机舱密谈', order: 1, summary: '两人在机舱外交换情报', characters: ['苏璃', '林渊'] },
+                  { node_id: 'c3', title: '终幕剧透', order: 5, summary: '终章决战', characters: ['苏璃', '林渊'] },
+                ],
+              },
+            ],
+          },
+          textsData: {
+            c1: { text: '甲板上风声呼啸，苏璃凝望远方。' },
+            c2: { text: '林渊压低声音道：“把青铜钥匙藏进银鸢号底层，别让任何人发现。”' },
+            c3: { text: '终章里林渊拿出了青铜钥匙开启禁门。' },
+          },
+          tocVectors: {
+            version: 1,
+            model: 'mock-embed',
+            dims: 4,
+            items: [
+              { node_id: 'c1', hash: 'h1', q8: Buffer.from(new Uint8Array([100, 10, 0, 0])).toString('base64') },
+              { node_id: 'c2', hash: 'h2', q8: Buffer.from(new Uint8Array([10, 120, 0, 0])).toString('base64') },
+              { node_id: 'c3', hash: 'h3', q8: Buffer.from(new Uint8Array([0, 127, 0, 0])).toString('base64') },
+            ],
+          },
+        };
+        const cfAgent = beMod.createBrowserTreeAgent(cfPack);
+        let cfEmbedCalls = 0;
+        let cfEmbedInputCount = 0;
+        let cfLastSys = '';
+        let cfLastUser = '';
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/embeddings')) {
+            cfEmbedCalls += 1;
+            const body = JSON.parse(init.body);
+            const inputs = Array.isArray(body.input) ? body.input : [body.input];
+            cfEmbedInputCount = inputs.length;
+            const payload = JSON.stringify({
+              data: inputs.map((_, i) => ({ index: i, embedding: [0.1, 0.99, 0, 0] })),
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          const body = JSON.parse(init.body);
+          cfLastSys = body.messages?.[0]?.content || '';
+          cfLastUser = body.messages?.[1]?.content || '';
+          const chatPayload = JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ skip: false, scene_node_ids: ['c2'], outline_node_ids: [], guide: '林渊藏起青铜钥匙' }) } }],
+            usage: { prompt_tokens: 120, completion_tokens: 20 },
+          });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => chatPayload, json: async () => JSON.parse(chatPayload) };
+        };
+        const cfRes = await cfAgent.search(
+          { query: '霜刃说过把「青铜钥匙」藏在哪里了吗？', maxOrder: 2, retrievalMode: 'low-cost' },
+          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', embedModel: 'mock-embed', embedBase: 'https://mock.local/v1', embedKey: 'sk-test', llmStream: false }
+        );
+        assert.strictEqual(cfRes.turns, 1, 'low-cost must strictly remain 1 LLM turn');
+        assert.strictEqual(cfEmbedCalls, 1, 'multi-probe vector crossfire must batch into 1 embedding request');
+        assert(cfEmbedInputCount >= 2, 'multi-probe vector crossfire must send >=2 probes');
+        assert(cfLastSys.includes('蒸汽飞艇纪元') && cfLastSys.includes('银鸢号'), 'low-cost judge must receive world_premise and filtered glossary');
+        assert(cfLastUser.includes('[c2]') && cfLastUser.includes('↳ 正文线索:') && cfLastUser.includes('青铜钥匙'), 'low-cost judge must receive full-text grep snippet evidence');
+        assert(cfLastUser.includes('[c1]'), 'low-cost must include visible ±1 neighbor continuity scene c1');
+        assert(!cfLastUser.includes('[c3]'), 'spoiler gate must block future scene c3 from vectors, grep and ±1 neighbor expansion');
+        assert.strictEqual(cfRes.scenes[0]?.node_id, 'c2');
+
+        // 5i) Stage-2 full-body Cross-Encoder Rerank + chronological scene ordering + cross-origin key guard + fallback
+        const rrPack = {
+          id: 'rr-test',
+          config: { id: 'rr-test', name: '精排测试集', aliases: [], glossary: [] },
+          indexData: {
+            arcs: [
+              {
+                arc_id: 'a1', title: '卷一', series: '主线', order: 1, characters: ['甲'],
+                scenes: [
+                  { node_id: 'r1', title: '序幕1', order: 1, summary: '普通日常1', characters: ['甲'] },
+                  { node_id: 'r2', title: '序幕2', order: 2, summary: '普通日常2', characters: ['甲'] },
+                  { node_id: 'r3', title: '序幕3', order: 3, summary: '普通日常3', characters: ['甲'] },
+                  { node_id: 'r4', title: '序幕4', order: 4, summary: '普通日常4', characters: ['甲'] },
+                  { node_id: 'r5', title: '序幕5', order: 5, summary: '普通日常5', characters: ['甲'] },
+                  { node_id: 'r9', title: '终章剧透', order: 9, summary: '普通日常9', characters: ['甲'] },
+                ],
+              },
+            ],
+          },
+          textsData: {
+            r1: { text: '甲在港口饮茶。' },
+            r2: { text: '甲在船舱整理旧信件。' },
+            r3: { text: '甲在灯塔修补玻璃。' },
+            r4: { text: '甲在档案室翻看账簿。' },
+            r5: { text: '甲在暗室里悄悄交出了真正的暗号密匙。' },
+            r9: { text: '终章剧透里的秘密密匙。' },
+          },
+        };
+        const rrAgent = beMod.createBrowserTreeAgent(rrPack);
+        let rrSawDocs = [];
+        let rrLastUser = '';
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/rerank')) {
+            const body = JSON.parse(init.body);
+            rrSawDocs = body.documents || [];
+            // Rank the doc containing "暗号密匙" highest, and "港口饮茶" second
+            const results = rrSawDocs.map((d, i) => ({
+              index: i,
+              relevance_score: d.includes('暗号密匙') ? 0.98 : (d.includes('港口饮茶') ? 0.82 : 0.15),
+            }));
+            const payload = JSON.stringify({ results });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          const body = JSON.parse(init.body);
+          rrLastUser = body.messages?.[1]?.content || '';
+          // Deliberately return picked scene IDs in reverse order (r5 before r1) to verify chronological sort
+          const chatPayload = JSON.stringify({
+            choices: [{ message: { content: JSON.stringify({ skip: false, scene_node_ids: ['r5', 'r1'], outline_node_ids: [], guide: '精排命中' }) } }],
+            usage: { prompt_tokens: 100, completion_tokens: 20 },
+          });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => chatPayload, json: async () => JSON.parse(chatPayload) };
+        };
+        const rrRes = await rrAgent.search(
+          { query: '甲的普通日常', maxOrder: 6, retrievalMode: 'low-cost' },
+          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', rerankModel: 'bge-reranker-v2-m3', llmStream: false }
+        );
+        assert(rrSawDocs.length === 5, 'rerank must receive only visible <=maxOrder scenes (r9 blocked)');
+        assert(rrSawDocs.some((d) => d.includes('暗号密匙')), 'rerank documents must include full scene body text, not just short obi');
+        assert(!rrSawDocs.some((d) => d.includes('终章剧透')), 'spoiler gate must keep r9 out of rerank documents');
+        assert(rrLastUser.includes('1. [r5]') && rrLastUser.includes('精排0.98'), 'rerank must promote full-body hit r5 to #1 with score tag');
+        assert.deepStrictEqual(rrRes.scenes.map((s) => s.node_id), ['r1', 'r5'], 'final injected scenes must be sorted in chronological story order');
+        // Cross-origin rerankBase without rerankKey must reject to prevent chatKey exfiltration
+        await assert.rejects(
+          () => beMod.requestSceneRerank('q', ['doc'], { rerankBase: 'https://third-party.example/v1', rerankModel: 'bge', chatBase: 'https://mock.local/v1', chatKey: 'sk-secret' }),
+          /Rerank API Key/,
+          'cross-origin rerankBase without explicit rerankKey must throw'
+        );
+
+        // 5j) Deep Agent on-demand crossfire_search tool (zero Turn-0 anchoring bias + spoiler-gated rerank)
+        let agentTurn = 0;
+        let agentToolMsg = '';
+        let agentT0Embed = false;
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          if (u.endsWith('/embeddings')) {
+            if (agentTurn === 0) agentT0Embed = true;
+            const body = JSON.parse(init.body);
+            const inputs = Array.isArray(body.input) ? body.input : [body.input];
+            const payload = JSON.stringify({ data: inputs.map((_, i) => ({ index: i, embedding: [0.1, 0.99, 0, 0] })) });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          if (u.endsWith('/rerank')) {
+            const body = JSON.parse(init.body);
+            const results = (body.documents || []).map((d, i) => ({ index: i, relevance_score: d.includes('暗号密匙') ? 0.97 : 0.1 }));
+            const payload = JSON.stringify({ results });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          agentTurn += 1;
+          const body = JSON.parse(init.body);
+          if (agentTurn === 1) {
+            assert(!(body.messages?.[1]?.content || '').includes('目录书腰语义路标'), 'Deep Agent Turn-0 must not inject static vector roadmap');
+            const payload = JSON.stringify({
+              choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 'tc1', type: 'function', function: { name: 'crossfire_search', arguments: JSON.stringify({ query: '甲 暗室 暗号密匙', limit: 5 }) } }] } }],
+              usage: { prompt_tokens: 80, completion_tokens: 20 },
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          if (agentTurn === 2) {
+            agentToolMsg = String(body.messages?.find((m) => m.role === 'tool')?.content || '');
+            const payload = JSON.stringify({
+              choices: [{ message: { role: 'assistant', content: '', tool_calls: [{ id: 'tc2', type: 'function', function: { name: 'read_scene', arguments: JSON.stringify({ scene_node_ids: ['r5'] }) } }] } }],
+              usage: { prompt_tokens: 100, completion_tokens: 15 },
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          const payload = JSON.stringify({
+            choices: [{ message: { role: 'assistant', content: JSON.stringify({ skip: false, selected_nodes: ['r5'], guide: '通过交火工具定位到暗室密匙' }) } }],
+            usage: { prompt_tokens: 120, completion_tokens: 20 },
+          });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+        };
+        const agRes = await rrAgent.search(
+          { query: '甲在暗室交出什么？', maxOrder: 6, retrievalMode: 'agent' },
+          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', rerankModel: 'bge-reranker-v2-m3', llmStream: false }
+        );
+        assert.strictEqual(agentT0Embed, false, 'Deep Agent must not run Turn-0 static embedding before model decides');
+        assert(agentToolMsg.includes('node_id=r5') && agentToolMsg.includes('精排0.97'), 'crossfire_search tool must return reranked candidate r5');
+        assert(!agentToolMsg.includes('node_id=r9'), 'crossfire_search tool must respect maxOrder spoiler gate');
+        assert.strictEqual(agRes.scenes[0]?.node_id, 'r5');
       } finally {
         globalThis.fetch = origFetch;
       }
