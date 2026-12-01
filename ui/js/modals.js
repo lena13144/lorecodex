@@ -446,7 +446,7 @@ export async function openSettingsModal() {
         : Promise.resolve({ supported: false, count: 0, total: 0 }),
     ]);
     if (seq !== modalSeq) return;
-    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.retrievalMode === 'low-cost');
+    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.retrievalMode === 'low-cost');
     const totalScenes = Number(state.index?.stats?.scenes) || vecStatus.total || vecStatus.count;
     const vecSummary = vecStatus.supported
       ? vecStatus.count > 0
@@ -510,14 +510,14 @@ export async function openSettingsModal() {
           <span>流式请求（推荐）：长时间思考不会被超时或中转站掐断。若接口不支持流式，关掉即可。</span>
         </label>
         <details style="margin-top:10px;border:1px solid var(--rule);border-radius:8px;padding:8px 10px;" ${vecOpen ? 'open' : ''}>
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">目录书腰向量与低成本单轮模式（可选）</summary>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式、Embedding 向量与 Rerank 精排（可选）</summary>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
             <div class="fld-row-2">
               <div class="fld-group">
                 <label class="fld">默认检索模式</label>
                 <select id="cfgRetrievalMode" class="fld-sel">
                   <option value="agent" ${cfg.retrievalMode !== 'low-cost' ? 'selected' : ''}>多轮深挖 Agent（默认）</option>
-                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（向量+BM25+大纲）</option>
+                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（四路交火+可选精排 → 1次Chat）</option>
                 </select>
               </div>
               <div class="fld-group">
@@ -655,6 +655,18 @@ export async function openSettingsModal() {
         const newRerankKey = ($('#cfgRerankKey')?.value || '').trim();
         if (newRerankKey) patch.rerankKey = newRerankKey;
         const res = await saveConfig(patch);
+        if (window.parent && window.parent !== window) {
+          const stSync = {
+            retrievalMode: patch.retrievalMode,
+            embedBase: patch.embedBase,
+            embedModel: patch.embedModel,
+            rerankBase: patch.rerankBase,
+            rerankModel: patch.rerankModel,
+          };
+          if (newEmbedKey) stSync.embedKey = newEmbedKey;
+          if (newRerankKey) stSync.rerankKey = newRerankKey;
+          await requestStParent('lorecodex:st-save-settings', { patch: stSync }, 'lorecodex:st-settings-saved', 4000).catch(() => {});
+        }
         state.modelName = res.config?.chatModel || patch.chatModel;
         actions.refreshModelMeta?.();
         showToast('服务模型配置已保存', 'ok');
@@ -2241,47 +2253,19 @@ export async function openStSettingsModal() {
           <label class="fld">检索模式</label>
           <select id="stRetrievalMode" class="fld-sel">
             <option value="agent" ${st.retrievalMode !== 'low-cost' ? 'selected' : ''}>深度多轮翻树（默认 · 适合跨卷深度查证）</option>
-            <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮终审（书腰向量+BM25+别名 → 固定1次Chat）</option>
+            <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮终审（四路交火+可选精排 → 固定1次Chat）</option>
           </select>
           <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
-            低成本模式不切文章、只对目录书腰做向量与 BM25/别名初筛，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Embedding 时也可自动靠 BM25+别名运行）。
+            低成本模式不切文章、只对目录书腰与正文做多路召回，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Embedding/Rerank 时也可纯本地运行）。
           </div>
         </div>
-        <details class="adv-details">
-          <summary>目录书腰向量配置（可选 · 配合低成本模式增强语义召回）</summary>
-          <div class="adv-details-body">
-            <div class="fld-group">
-              <label class="fld">Embedding 模型名（如 BAAI/bge-m3、text-embedding-3-small）</label>
-              <input id="stEmbedModel" type="text" value="${esc(st.embedModel || '')}" placeholder="留空则跳过向量，仅用书腰 BM25 + 别名" />
-            </div>
-            <div class="fld-group">
-              <label class="fld">Embedding API Base（可选，留空沿用 Chat API Base）</label>
-              <input id="stEmbedBase" type="text" value="${esc(st.embedBase || '')}" placeholder="例如：https://api.siliconflow.cn/v1" />
-            </div>
-            <div class="fld-group">
-              <label class="fld">Embedding API Key（可选，留空沿用 Chat API Key）</label>
-              <input id="stEmbedKey" type="password" value="${esc(st.embedKey || '')}" placeholder="留空沿用 Chat API Key" autocomplete="off" />
-            </div>
-            <div class="fld-group">
-              <label class="fld">Rerank 模型名（可选 · 正文交叉精排，如 BAAI/bge-reranker-v2-m3）</label>
-              <input id="stRerankModel" type="text" value="${esc(st.rerankModel || '')}" placeholder="留空则跳过 Rerank，仅用四路交火" />
-            </div>
-            <div class="fld-group">
-              <label class="fld">Rerank API Base（可选，留空沿用 Embedding / Chat Base）</label>
-              <input id="stRerankBase" type="text" value="${esc(st.rerankBase || '')}" placeholder="例如：https://api.siliconflow.cn/v1" />
-            </div>
-            <div class="fld-group">
-              <label class="fld">Rerank API Key（可选，同域名留空复用）</label>
-              <input id="stRerankKey" type="password" value="${esc(st.rerankKey || '')}" placeholder="留空复用同域名 Embedding / Chat Key" autocomplete="off" />
-            </div>
-            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-              <button type="button" id="buildTocVectorsBtn" class="btn-sm">构建/更新书腰向量</button>
-              <button type="button" id="importTocVectorsBtn" class="btn-sm">导入向量 JSON</button>
-              <input id="importTocVectorsFile" type="file" accept=".json,application/json" style="display:none;" />
-              <span id="tocVectorStatusText" style="font-size:11.5px;color:var(--ink-muted);">检测中...</span>
-            </div>
+        <div class="fld-group" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--rule);border-radius:8px;">
+          <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.5;">
+            <div><b>Embedding：</b>${st.embedModel ? esc(st.embedModel) : '未配置（纯本地运行）'}</div>
+            <div><b>Rerank 精排：</b>${st.rerankModel ? esc(st.rerankModel) : '未配置（跳过精排）'}</div>
           </div>
-        </details>
+          <button type="button" id="stOpenModelConfigBtn" class="btn-sm" style="white-space:nowrap;">去配置向量 / Rerank →</button>
+        </div>
 
         <details class="adv-details">
           <summary>高级 / 开发者选项（检索深度、外部服务端与注入正则）</summary>
@@ -2349,94 +2333,7 @@ export async function openStSettingsModal() {
         if (match) orderSel.value = v;
       });
     }
-    const vecStatusEl = $('#tocVectorStatusText');
-    const buildVecBtn = $('#buildTocVectorsBtn');
-    const importVecBtn = $('#importTocVectorsBtn');
-    const importVecFile = $('#importTocVectorsFile');
-    if (vecStatusEl) {
-      if (!state.corpusId) {
-        vecStatusEl.textContent = '请先选择或导入书库';
-        if (buildVecBtn) buildVecBtn.disabled = true;
-        if (importVecBtn) importVecBtn.disabled = true;
-      } else {
-        fetchTocVectorStatus(state.corpusId).then((vs) => {
-          if (seq !== modalSeq) return;
-          if (!vs.supported) {
-            vecStatusEl.textContent = '仅纯前端免后台模式可用';
-            if (buildVecBtn) buildVecBtn.disabled = true;
-            if (importVecBtn) importVecBtn.disabled = true;
-          } else if (vs.count > 0) {
-            vecStatusEl.textContent = `已索引 ${vs.count} 幕 (${vs.model || 'unknown'}, ${vs.dims}维)`;
-          } else {
-            vecStatusEl.textContent = '当前书库尚未构建书腰向量';
-          }
-        }).catch(() => {});
-      }
-    }
-    if (buildVecBtn) {
-      buildVecBtn.addEventListener('click', async () => {
-        if (!state.corpusId) {
-          showToast('请先选择一个书库', 'err');
-          return;
-        }
-        const embedModel = ($('#stEmbedModel')?.value || '').trim();
-        const embedBase = ($('#stEmbedBase')?.value || '').trim();
-        const embedKey = ($('#stEmbedKey')?.value || '').trim();
-        if (!embedModel) {
-          showToast('请先填写 Embedding 模型名', 'err');
-          return;
-        }
-        buildVecBtn.disabled = true;
-        if (vecStatusEl) vecStatusEl.textContent = '正在构建目录书腰向量...';
-        try {
-          const res = await buildTocVectors(state.corpusId, {
-            embedBase,
-            embedKey,
-            embedModel,
-            onProgress(p) {
-              if (seq !== modalSeq) return;
-              if (vecStatusEl) vecStatusEl.textContent = `构建中 ${p.done}/${p.total} (${p.percent}%)`;
-            },
-          });
-          if (seq === modalSeq && vecStatusEl) {
-            vecStatusEl.textContent = `已完成 ${res.total} 幕（新增 ${res.embedded}，复用 ${res.skipped}，${res.dims}维）`;
-          }
-          showToast(`目录书腰向量构建完成（${res.total} 幕）`, 'ok');
-        } catch (err) {
-          if (seq === modalSeq && vecStatusEl) vecStatusEl.textContent = '构建失败：' + (err?.message || err);
-          showToast('构建失败: ' + (err?.message || err), 'err');
-        } finally {
-          if (seq === modalSeq) buildVecBtn.disabled = false;
-        }
-      });
-    }
-    if (importVecBtn && importVecFile) {
-      importVecBtn.addEventListener('click', () => {
-        if (!state.corpusId) return showToast('请先选择一个书库', 'err');
-        importVecFile.click();
-      });
-      importVecFile.addEventListener('change', async (ev) => {
-        const file = ev.target.files?.[0];
-        ev.target.value = '';
-        if (!file) return;
-        importVecBtn.disabled = true;
-        if (vecStatusEl) vecStatusEl.textContent = '正在导入向量 JSON...';
-        try {
-          const parsed = JSON.parse(await file.text());
-          const res = await importTocVectors(state.corpusId, parsed);
-          if (seq !== modalSeq) return;
-          const modelInp = $('#stEmbedModel');
-          if (modelInp && !modelInp.value.trim() && res.model) modelInp.value = res.model;
-          if (vecStatusEl) vecStatusEl.textContent = `已导入 ${res.count} 幕 (${res.model}, ${res.dims}维)`;
-          showToast(`已导入 ${res.count} 幕书腰向量`, 'ok');
-        } catch (err) {
-          if (vecStatusEl) vecStatusEl.textContent = '导入失败：' + (err?.message || err);
-          showToast('导入失败: ' + (err?.message || err), 'err');
-        } finally {
-          importVecBtn.disabled = false;
-        }
-      });
-    }
+    $('#stOpenModelConfigBtn')?.addEventListener('click', () => openConfigModal());
 
     $('#saveStSettingsBtn').addEventListener('click', async () => {
       const btn = $('#saveStSettingsBtn');
@@ -2454,12 +2351,6 @@ export async function openStSettingsModal() {
           localMode: $('#stLocalMode').checked,
           storageMode: nextStorageMode,
           retrievalMode: $('#stRetrievalMode')?.value === 'low-cost' ? 'low-cost' : 'agent',
-          embedModel: ($('#stEmbedModel')?.value || '').trim(),
-          embedBase: ($('#stEmbedBase')?.value || '').trim(),
-          embedKey: ($('#stEmbedKey')?.value || '').trim(),
-          rerankModel: ($('#stRerankModel')?.value || '').trim(),
-          rerankBase: ($('#stRerankBase')?.value || '').trim(),
-          rerankKey: ($('#stRerankKey')?.value || '').trim(),
           reuseOnReroll: $('#stReuseOnReroll').checked,
           ragServer: $('#stRagServer').value.trim() || 'http://127.0.0.1:5240',
           customXmlTag: $('#stXmlTag').value.trim(),
@@ -2468,20 +2359,7 @@ export async function openStSettingsModal() {
         };
         await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved', 12000);
         if (patch.localMode) {
-          const localPatch = {
-            retrievalMode: patch.retrievalMode,
-            embedModel: patch.embedModel,
-            embedBase: patch.embedBase,
-            rerankModel: patch.rerankModel,
-            rerankBase: patch.rerankBase,
-          };
-          if (!patch.embedKey || !/^\*+$/.test(patch.embedKey)) {
-            localPatch.embedKey = patch.embedKey;
-          }
-          if (!patch.rerankKey || !/^\*+$/.test(patch.rerankKey)) {
-            localPatch.rerankKey = patch.rerankKey;
-          }
-          await saveConfig(localPatch).catch(() => {});
+          await saveConfig({ retrievalMode: patch.retrievalMode }).catch(() => {});
         }
         if (prevStorageMode !== nextStorageMode && patch.localMode) {
           await setLocalStorageMode(nextStorageMode);
