@@ -1186,6 +1186,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const usage = { prompt: 0, completion: 0 };
 
     for (let turn = 1; turn <= maxTurns; turn++) {
+      if (turn === maxTurns && turn > 1) {
+        messages.push({
+          role: 'user',
+          content: '已到达最后一轮，请立即停止调用工具，基于已读原文直接输出单个严格 JSON 对象（包含 selected_nodes 与完整 guide，字符串内换行请用 \\n 转义）。',
+        });
+      }
       const tReq = Date.now();
       const resp = await callChat({
         base: effectiveCfg.chatBase,

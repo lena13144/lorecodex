@@ -734,8 +734,24 @@ function extractJsonObject(text) {
     const first = candidate.indexOf('{');
     const last = candidate.lastIndexOf('}');
     if (first >= 0 && last > first) {
+        const slice = candidate.slice(first, last + 1);
         try {
-            return JSON.parse(candidate.slice(first, last + 1));
+            return JSON.parse(slice);
+        } catch (_) {}
+        // Repair unescaped raw newlines inside JSON string literals (common when LLMs write long multi-paragraph guides)
+        try {
+            let inStr = false;
+            let esc = false;
+            let fixed = '';
+            for (let i = 0; i < slice.length; i++) {
+                const ch = slice[i];
+                if (esc) { fixed += ch; esc = false; continue; }
+                if (ch === '\\') { fixed += ch; esc = true; continue; }
+                if (ch === '"') { inStr = !inStr; fixed += ch; continue; }
+                if (inStr && (ch === '\n' || ch === '\r')) { fixed += ch === '\n' ? '\\n' : ''; continue; }
+                fixed += ch;
+            }
+            return JSON.parse(fixed);
         } catch (_) {}
     }
     return null;
@@ -5690,6 +5706,12 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
         let finalTurn = 1;
         for (let turn = 1; turn <= maxTurns; turn++) {
             finalTurn = turn;
+            if (turn === maxTurns && turn > 1) {
+                messages.push({
+                    role: 'user',
+                    content: '已到达最后一轮，请立即停止调用工具，基于已读原文直接输出单个严格 JSON 对象（包含 selected_nodes 与完整 guide，字符串内换行请用 \\n 转义）。',
+                });
+            }
             const tReq = Date.now();
             const resp = await callChat({
                 base: apiCfg.chatBase,
