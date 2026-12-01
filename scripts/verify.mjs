@@ -1448,17 +1448,21 @@ function testHygieneAndSyntax() {
   }
   execFileSync('node', ['--check', path.join(extDir, 'index.js')], { stdio: 'inherit' });
   execFileSync('node', ['--check', path.join(extDir, 'browser_engine.js')], { stdio: 'inherit' });
+  const engineDir = path.join(extDir, 'engine');
+  for (const f of fs.readdirSync(engineDir).filter((x) => x.endsWith('.js'))) {
+    execFileSync('node', ['--check', path.join(engineDir, f)], { stdio: 'inherit' });
+  }
   assert(fs.existsSync(path.join(ROOT, 'skills', 'lorecodex', 'SKILL.md')), 'skills/lorecodex/SKILL.md must exist');
-  // browser_engine.js cannot require() src/llm_stream.js, so it carries a copy: keep them identical.
+  // engine/llm_stream.js is the ESM counterpart of src/llm_stream.js: keep them identical.
   {
     const nodeSrc = fs.readFileSync(path.join(ROOT, 'src', 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
-    const brSrc = fs.readFileSync(path.join(extDir, 'browser_engine.js'), 'utf8').replace(/\r\n/g, '\n');
+    const brSrc = fs.readFileSync(path.join(engineDir, 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
     const fnBody = (src, sig) => {
       const i = src.indexOf(sig);
       return i < 0 ? null : src.slice(i, src.indexOf('\n}\n', i) + 2);
     };
     for (const sig of ['async function postChatCompletion(', 'function parseChatPayloadText(', 'function createChatStreamAccumulator(']) {
-      assert(fnBody(nodeSrc, sig) && fnBody(nodeSrc, sig) === fnBody(brSrc, sig), `${sig} differs between src/llm_stream.js and browser_engine.js`);
+      assert(fnBody(nodeSrc, sig) && fnBody(nodeSrc, sig) === fnBody(brSrc, sig), `${sig} differs between src/llm_stream.js and engine/llm_stream.js`);
     }
   }
   console.log('  PASS: zero leaked secrets/private paths & all JS modules syntax-verified');
