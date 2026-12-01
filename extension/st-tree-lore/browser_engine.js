@@ -748,7 +748,9 @@ function extractJsonObject(text) {
                 if (esc) { fixed += ch; esc = false; continue; }
                 if (ch === '\\') { fixed += ch; esc = true; continue; }
                 if (ch === '"') { inStr = !inStr; fixed += ch; continue; }
-                if (inStr && (ch === '\n' || ch === '\r')) { fixed += ch === '\n' ? '\\n' : ''; continue; }
+                if (inStr && ch === '\n') { fixed += '\\n'; continue; }
+                if (inStr && ch === '\r') { continue; }
+                if (inStr && ch === '\t') { fixed += '\\t'; continue; }
                 fixed += ch;
             }
             return JSON.parse(fixed);
@@ -4696,15 +4698,15 @@ export function createBrowserTreeAgent(pack) {
                         chatKey: apiCfg.chatKey || '',
                         embedModel,
                     }, { signal });
-                    const validVecs = Array.isArray(qVecs)
-                        ? qVecs.filter((v) => v && (!vecIdx.dims || v.length === vecIdx.dims))
+                    const validPairs = Array.isArray(qVecs)
+                        ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
                         : [];
-                    if (validVecs.length) {
-                        const cf = scoreVectorCrossFire(probes, validVecs, vecIdx.items, obiById, { limit: 80 });
+                    if (validPairs.length) {
+                        const cf = scoreVectorCrossFire(validPairs.map((x) => x.probe), validPairs.map((x) => x.vec), vecIdx.items, obiById, { limit: 80 });
                         vectorHits = cf.hits;
                         vectorWeight = cf.vectorWeight;
-                        vectorMeta = { probes: probes.length, confidence: cf.confidence, weight: cf.vectorWeight, z: cf.zScore };
-                        vectorStatus = `ok:${vectorHits.length}(p=${probes.length},c=${cf.confidence})`;
+                        vectorMeta = { probes: validPairs.length, confidence: cf.confidence, weight: cf.vectorWeight, z: cf.zScore };
+                        vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
                     }
                 } catch (e) {
                     vectorStatus = `fallback:${e?.message || 'embed_err'}`;
@@ -5173,13 +5175,15 @@ export function createBrowserTreeAgent(pack) {
                         chatKey: apiCfg.chatKey || '',
                         embedModel,
                     }, { signal });
-                    const validVecs = Array.isArray(qVecs) ? qVecs.filter((v) => v && (!vecIdx.dims || v.length === vecIdx.dims)) : [];
-                    if (validVecs.length) {
-                        const cf = scoreVectorCrossFire(probes, validVecs, vecIdx.items, obiById, { limit: 60 });
+                    const validPairs = Array.isArray(qVecs)
+                        ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
+                        : [];
+                    if (validPairs.length) {
+                        const cf = scoreVectorCrossFire(validPairs.map((x) => x.probe), validPairs.map((x) => x.vec), vecIdx.items, obiById, { limit: 60 });
                         vectorHits = cf.hits;
                         vectorWeight = cf.vectorWeight;
                         vectorConf = cf.confidence;
-                        vectorStatus = `ok:${vectorHits.length}(p=${probes.length},c=${cf.confidence})`;
+                        vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
                     }
                 } catch (e) {
                     if (signal?.aborted) throw e;

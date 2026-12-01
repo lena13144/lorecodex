@@ -49,8 +49,26 @@ function extractJsonObject(text) {
   const first = candidate.indexOf('{');
   const last = candidate.lastIndexOf('}');
   if (first >= 0 && last > first) {
+    const slice = candidate.slice(first, last + 1);
     try {
-      return JSON.parse(candidate.slice(first, last + 1));
+      return JSON.parse(slice);
+    } catch (_) {}
+    // Repair unescaped raw newlines / tabs inside JSON string literals (common when LLMs write long multi-paragraph guides)
+    try {
+      let inStr = false;
+      let esc = false;
+      let fixed = '';
+      for (let i = 0; i < slice.length; i++) {
+        const ch = slice[i];
+        if (esc) { fixed += ch; esc = false; continue; }
+        if (ch === '\\') { fixed += ch; esc = true; continue; }
+        if (ch === '"') { inStr = !inStr; fixed += ch; continue; }
+        if (inStr && ch === '\n') { fixed += '\\n'; continue; }
+        if (inStr && ch === '\r') { continue; }
+        if (inStr && ch === '\t') { fixed += '\\t'; continue; }
+        fixed += ch;
+      }
+      return JSON.parse(fixed);
     } catch (_) {}
   }
   return null;

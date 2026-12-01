@@ -2653,6 +2653,13 @@ async function testMcpAndBrowserEngine() {
         assert(agentToolMsg.includes('node_id=r5') && agentToolMsg.includes('精排0.97'), 'crossfire_search tool must return reranked candidate r5');
         assert(!agentToolMsg.includes('node_id=r9'), 'crossfire_search tool must respect maxOrder spoiler gate');
         assert.strictEqual(agRes.scenes[0]?.node_id, 'r5');
+
+        // 5k) Node-side extractJsonObject raw newline & tab repair inside multi-paragraph guide strings
+        const { extractJsonObject: nodeExtractJson } = require(path.join(ROOT, 'src', 'utils.js'));
+        const messyJson = '{\n  "skip": false,\n  "selected_nodes": ["r5"],\n  "guide": "第一段\n\t第二段带制表符"\n}';
+        const repairedNode = nodeExtractJson(messyJson);
+        assert.strictEqual(repairedNode?.skip, false, 'Node extractJsonObject must repair raw newline/tab inside string literals');
+        assert(repairedNode?.guide?.includes('第一段\n\t第二段带制表符'), 'Node extractJsonObject must preserve repaired newline and tab content');
       } finally {
         globalThis.fetch = origFetch;
       }
