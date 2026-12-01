@@ -137,8 +137,7 @@ function isPrivateOrLocalHostname(hostname) {
     .toLowerCase()
     .replace(/^\[|\]$/g, '');
   if (!h) return false;
-  if (h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1' || h === '0.0.0.0') return true;
-  if (h.endsWith('.local') || h.endsWith('.lan') || h.endsWith('.home') || h.endsWith('.ts.net')) return true;
+  if (h === 'localhost' || h.endsWith('.localhost') || h === '127.0.0.1' || h === '::1') return true;
   if (/^127\.\d+\.\d+\.\d+$/.test(h)) return true;
   if (/^10\.\d+\.\d+\.\d+$/.test(h)) return true;
   if (/^192\.168\.\d+\.\d+$/.test(h)) return true;
@@ -148,7 +147,7 @@ function isPrivateOrLocalHostname(hostname) {
   return false;
 }
 
-function isLocalOrAllowedOrigin(origin, req = null) {
+function isLocalOrAllowedOrigin(origin) {
   if (!origin) return true;
   const o = String(origin).trim();
   if (!o || o === 'null') return false;
@@ -161,8 +160,7 @@ function isLocalOrAllowedOrigin(origin, req = null) {
   try {
     const u = new URL(o);
     if (!/^(?:https?|tauri|capacitor|app):$/i.test(u.protocol)) return false;
-    const reqHost = String(req?.headers?.host || '').trim().toLowerCase();
-    if (reqHost && u.host.toLowerCase() === reqHost) return true;
+    // Never trust req.headers.host (DNS rebinding) or wildcard *.ts.net/*.local/*.lan suffixes.
     return isPrivateOrLocalHostname(u.hostname);
   } catch (_) {
     return false;
@@ -1047,11 +1045,13 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+if (!isLoopbackHost(HOST) && !API_TOKEN) {
+  console.error(
+    `[lorecodex] REFUSING TO START: binding to non-loopback host "${HOST}" without API_TOKEN (--token / API_TOKEN env) would expose all corpora, chat runs, and API keys without authentication.`
+  );
+  process.exit(1);
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`[lorecodex] listening on http://${HOST}:${PORT} (active=${bootAgent ? bootCorpus : 'none'})`);
-  if (!isLoopbackHost(HOST) && !API_TOKEN) {
-    console.error(
-      `[lorecodex] WARNING: listening on non-loopback host "${HOST}" without API_TOKEN (--token / API_TOKEN env). Mutating routes, /models, and /tree-search are unauthenticated!`
-    );
-  }
 });

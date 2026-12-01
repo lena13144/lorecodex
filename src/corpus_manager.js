@@ -164,10 +164,29 @@ function createCorpusManager(corporaDir, { fallbackSearchFn = null } = {}) {
     };
   }
 
+  const agentMtimeCache = new Map();
+
+  function getCorpusFilesStamp(dir) {
+    let stamp = '';
+    for (const f of ['tree_index.json', 'corpus.json']) {
+      try {
+        const st = fs.statSync(path.join(dir, f));
+        stamp += `${f}:${st.mtimeMs}:${st.size};`;
+      } catch (_) {}
+    }
+    return stamp;
+  }
+
   function getAgent(id) {
     const key = String(id || '').trim();
-    const desc = descriptors.get(key);
+    let desc = descriptors.get(key);
     if (!desc) return null;
+    const curStamp = getCorpusFilesStamp(desc.dir);
+    if (agentCache.has(key) && agentMtimeCache.get(key) !== curStamp) {
+      scan();
+      desc = descriptors.get(key);
+      if (!desc) return null;
+    }
     if (!agentCache.has(key)) {
       const agent = createTreeAgent({
         corpusId: desc.id,
@@ -176,6 +195,7 @@ function createCorpusManager(corporaDir, { fallbackSearchFn = null } = {}) {
         fallbackSearchFn,
       });
       agentCache.set(key, agent);
+      agentMtimeCache.set(key, getCorpusFilesStamp(desc.dir));
     }
     return agentCache.get(key);
   }
