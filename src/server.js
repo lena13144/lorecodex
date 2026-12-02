@@ -80,6 +80,7 @@ const defaultCfg = {
   decisionBase: '',
   decisionModel: 'gemini-decision-1',
   fastEngine: 'auto',
+  customRetrievalPrompt: '',
   maxTokens: null,
   temperature: null,
   reasoningEffort: null,
@@ -238,7 +239,7 @@ function applyCfgPatch(target, patch) {
       if (v && !/^\*+$/.test(v)) target[k] = v;
     }
   }
-  for (const k of ['embedModel', 'rerankModel', 'decisionModel', 'decisionBase', 'fastEngine']) {
+  for (const k of ['embedModel', 'rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }

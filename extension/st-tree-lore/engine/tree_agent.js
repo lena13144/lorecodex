@@ -979,6 +979,10 @@ export function createBrowserTreeAgent(pack) {
         const librarianHints = formatLibrarianHintsInBrowser(matchedNotes);
         const normRecall = normalizeSessionRecall(sessionRecall);
         const repLimit = Math.min(maxScenes, 3);
+        const customPromptText = String(apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
+        const customBlock = customPromptText
+            ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
+            : '';
         const sysPrompt =
             `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「多探针向量交火 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
             `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
@@ -987,7 +991,8 @@ export function createBrowserTreeAgent(pack) {
             `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
             `2) 优先采信多路交叉命中（如[向量+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
             `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
-            (pov ? `4) 当前检索视角角色：${pov}。\n` : '');
+            (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
+            customBlock;
         const userPrompt =
             (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
             (librarianHints ? `${librarianHints}\n\n` : '') +
@@ -1521,6 +1526,11 @@ export function createBrowserTreeAgent(pack) {
             ? `\n【核心世界观与设定术语】\n` + filteredGlossary.join('\n')
             : '';
 
+        const customPromptText = String(apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
+        const customBlock = customPromptText
+            ? `\n\n【用户自定义检索指令（在不破坏上述工具核实与严格 JSON 输出协议的前提下优先遵循）】\n${customPromptText}`
+            : '';
+
         const sysPrompt = `你是《${corpusConfig.name}》树形记忆检索 Agent（${stats.arcs} 卷 / ${stats.scenes} 幕 / ${formatCharCount(stats.total_chars)}）。${maxOrder ? `防剧透锁定：order <= ${maxOrder}，严禁泄露后续内容。` : ''}
 ${corpusConfig.world_premise || ''}${glossaryBlock}
 【规则】
@@ -1529,7 +1539,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
 3. 选幕：紧扣当前对话直接焦点，严禁发散联想外围大设定或无关背景词（够答即停、勿画蛇添足）；定点查证 1~3 幕；宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 selected_arcs。
 4. 原作未载：对话往事可能来自同人、角色卡或本局经历。grep_scenes 未命中先翻相关人物目录（list_story_arcs + get_arc_scenes）一轮；仍找不到即停搜，最多再 read_scene 一次补原作背景后输出（无背景则 skip）。guide 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
 5. 停止调工具后仅输出单个严格 JSON：
-{"skip":false,"selected_nodes":["经read_scene核实的node_id"],"selected_arcs":["可选宏观arc_id"],"timeline_note":"时间线阶段","guide":"结构化导读并标注[node_id]","memory_note":{"topic":"可选：8~24字主题","triggers":["3~6个角色+场景线索词"],"summary":"1句话路标"}}`;
+{"skip":false,"selected_nodes":["经read_scene核实的node_id"],"selected_arcs":["可选宏观arc_id"],"timeline_note":"时间线阶段","guide":"结构化导读并标注[node_id]","memory_note":{"topic":"可选：8~24字主题","triggers":["3~6个角色+场景线索词"],"summary":"1句话路标"}}${customBlock}`;
 
         if (typeof indexedDB !== 'undefined') {
             librarianNotes = await idbGetLibrarianMemory(corpusId);

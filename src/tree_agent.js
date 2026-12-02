@@ -1793,6 +1793,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const librarianHints = formatLibrarianHints(matchedNotes);
     const normRecall = normalizeSessionRecall(sessionRecall);
     const repLimit = Math.min(maxScenes, 3);
+    const customPromptText = String(effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
+    const customBlock = customPromptText
+      ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
+      : '';
     const sysPrompt =
       `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「多探针向量交火 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
       `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
@@ -1801,7 +1805,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
       `2) 优先采信多路交叉命中（如[向量+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
       `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
-      (pov ? `4) 当前检索视角角色：${pov}。\n` : '');
+      (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
+      customBlock;
     const userPrompt =
       (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
       (librarianHints ? `${librarianHints}\n\n` : '') +
@@ -2036,6 +2041,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       hasFallback,
       visibleArcsCount: visibleArcs.length,
       queryContext,
+      customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
     });
 
     const userPrompt = buildUserMessage({

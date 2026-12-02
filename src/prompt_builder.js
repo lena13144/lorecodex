@@ -263,6 +263,7 @@ function buildSystemPrompt({
   hasFallback = false,
   visibleArcsCount = 0,
   queryContext = '',
+  customRetrievalPrompt = '',
 }) {
   const autoThreshold = corpusConfig?.hierarchy?.auto_series_threshold || 250;
   const needSeriesFirst = hasSeriesTool && visibleArcsCount > autoThreshold;
@@ -313,6 +314,11 @@ function buildSystemPrompt({
     ? '\n  "selected_chunks": ["可选 chunk_id，否则 []"],'
     : '';
 
+  const customPromptText = String(customRetrievalPrompt || '').trim();
+  const customBlock = customPromptText
+    ? `\n\n【用户自定义检索指令（在不破坏上述工具核实与严格 JSON 输出协议的前提下优先遵循）】\n${customPromptText}`
+    : '';
+
   return `你是《${corpusConfig.name}》树形记忆检索 Agent，负责核实原著文本供正文衔接（${stats.arcs} 卷 / ${stats.scenes} 幕 / ${formatCharCount(stats.total_chars)}；分类：${categories.join('、') || '通用'}${toneTags.length ? `；tone：${toneTags.join('、')}` : ''}）。
 ${corpusConfig.world_premise}
 ${spoilerBlock}${glossaryBlock}
@@ -329,7 +335,7 @@ ${gateRule}未收录原创/外部设定${ocHint}直接 skip。
   "timeline_note": "时间线阶段或跨度",
   "guide": "结构化导读并标注 [node_id]",
   "memory_note": {"topic": "可选：8~24字主题（仅核实有复用价值的原文时填）", "triggers": ["3~6个角色+场景线索词"], "summary": "1句话路标"}
-}`;
+}${customBlock}`;
 }
 
 /** 本局记忆召回：数据库插件附在用户消息里的「编号(摘要)」条目，由扩展端提取后传入。 */

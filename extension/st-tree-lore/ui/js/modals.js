@@ -446,7 +446,7 @@ export async function openSettingsModal() {
         : Promise.resolve({ supported: false, count: 0, total: 0 }),
     ]);
     if (seq !== modalSeq) return;
-    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.decisionKeys || (cfg.fastEngine && cfg.fastEngine !== 'auto') || cfg.retrievalMode === 'low-cost');
+    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.decisionKeys || (cfg.fastEngine && cfg.fastEngine !== 'auto') || cfg.retrievalMode === 'low-cost' || cfg.customRetrievalPrompt);
     const totalScenes = Number(state.index?.stats?.scenes) || vecStatus.total || vecStatus.count;
     const vecSummary = vecStatus.supported
       ? vecStatus.count > 0
@@ -558,6 +558,29 @@ export async function openSettingsModal() {
                 <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
               </div>
             </div>
+            <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
+              <label class="fld" style="display:flex;justify-content:space-between;align-items:center;">
+                <span>自定义检索补充提示词（可选 · 同时生效于 Agent 与单轮模式）</span>
+                <button type="button" id="cfgClearRetrievalPromptBtn" class="btn-mini" style="font-size:11px;padding:1px 6px;">清空恢复默认</button>
+              </label>
+              <textarea id="cfgCustomRetrievalPrompt" rows="3" placeholder="留空即使用内置默认。附加在检索系统提示词末尾（不会破坏底层工具与 JSON 输出协议），例如：导读控制在 150 字以内；优先关注角色间的台词原话与情感细节；纯日常对话不要轻易跳过。">${esc(cfg.customRetrievalPrompt || '')}</textarea>
+              <details style="margin-top:6px;">
+                <summary style="cursor:pointer;font-size:11px;color:var(--ink-2);">查看内置默认检索提示词（只读参考）</summary>
+                <pre style="margin:6px 0 0;padding:8px;max-height:220px;overflow:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;background:var(--bg-2,rgba(128,128,128,.08));border:1px solid var(--rule);border-radius:6px;color:var(--ink-2);">${esc(`【多轮深挖 Agent 默认规则】
+1. 跳过判定：纯无关闲聊或未收录原创设定直接输出 {"skip":true,"reason":"..."}；涉及过往经历、设定或台词细节时主动检索。
+2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 read_scene 核实；总结人物完整过往优先调用 get_character_timeline；查询具体事件/细节优先调用 crossfire_search（单主题 1 次，上限 2 次；冷门词可并行 grep_scenes），Turn 2 批量 read_scene（1~10 个）精读核实。selected_nodes 须经 read_scene 核实，严禁编造。
+3. 选幕：紧扣当前对话直接焦点，严禁发散联想外围大设定或无关背景词；定点查证 1~3 幕，宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 selected_arcs。
+4. 原作未载：未命中先翻相关人物目录一轮；仍找不到即停搜，guide 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
+5. 停止调工具后仅输出单个严格 JSON（含 skip / selected_nodes / selected_arcs / timeline_note / guide / memory_note）。
+
+【低成本单轮 (low-cost) 默认规则】
+1) 纯日常闲聊或原作未载的同人/原创设定设 skip=true。
+2) 优先采信多路交叉命中或附带精确「正文线索」的幕；scene_node_ids 精选 1~3 幕注入完整原文；跨章节问题把其他阶段放入 outline_node_ids（最多 8 条）。
+3) 所有 node_id 必须来自候选列表，严禁编造。
+
+（你上方填写的自定义指令将附加在末尾，并在不破坏上述工具核实与 JSON 协议的前提下优先遵循）`)}</pre>
+              </details>
+            </div>
           </div>
         </details>
         <div id="cfgStatus" class="pane-sub"></div>
@@ -568,6 +591,10 @@ export async function openSettingsModal() {
       </div>
     `;
     $('#modalDialog').querySelectorAll('[data-close-modal]').forEach((b) => b.addEventListener('click', closeModal));
+    $('#cfgClearRetrievalPromptBtn')?.addEventListener('click', () => {
+      const el = $('#cfgCustomRetrievalPrompt');
+      if (el) el.value = '';
+    });
 
     $('#toggleCfgKey').addEventListener('click', () => {
       const inp = $('#cfgKey');
@@ -647,6 +674,7 @@ export async function openSettingsModal() {
           fastEngine: ($('#cfgFastEngine')?.value || 'auto').trim(),
           decisionModel: ($('#cfgDecisionModel')?.value || 'gemini-decision-1').trim(),
           decisionBase: ($('#cfgDecisionBase')?.value || '').trim(),
+          customRetrievalPrompt: ($('#cfgCustomRetrievalPrompt')?.value || '').trim(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
@@ -667,6 +695,7 @@ export async function openSettingsModal() {
             fastEngine: patch.fastEngine,
             decisionModel: patch.decisionModel,
             decisionBase: patch.decisionBase,
+            customRetrievalPrompt: patch.customRetrievalPrompt,
           };
           if (newEmbedKey) stSync.embedKey = newEmbedKey;
           if (newRerankKey) stSync.rerankKey = newRerankKey;

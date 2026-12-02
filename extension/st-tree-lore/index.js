@@ -75,6 +75,7 @@ const defaultSettings = {
     decisionBase: '',
     decisionModel: 'gemini-decision-1',
     fastEngine: 'auto',
+    customRetrievalPrompt: '',
     maxTokens: '',
     temperature: '',
     reasoningEffort: '',
@@ -120,6 +121,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         cfg.rerankBase || '',
         cfg.fastEngine || 'auto',
         cfg.decisionModel || '',
+        cfg.customRetrievalPrompt || '',
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
@@ -361,6 +363,7 @@ function buildApiConfig(cfg) {
     if (cfg.decisionBase) out.decisionBase = cfg.decisionBase.trim();
     if (cfg.decisionModel) out.decisionModel = cfg.decisionModel.trim();
     if (cfg.fastEngine) out.fastEngine = cfg.fastEngine.trim();
+    if (cfg.customRetrievalPrompt) out.customRetrievalPrompt = cfg.customRetrievalPrompt.trim();
     out.retrievalMode = cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
     const mt = Number(cfg.maxTokens);
     if (Number.isFinite(mt) && mt > 0) out.maxTokens = Math.floor(mt);
@@ -457,6 +460,7 @@ function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}
             decisionBase: cfg.decisionBase || '',
             decisionModel: cfg.decisionModel || 'gemini-decision-1',
             fastEngine: cfg.fastEngine || 'auto',
+            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
             retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
             maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
             temperature: optionalTempOrNull(cfg.temperature),
@@ -1045,6 +1049,7 @@ jQuery(async () => {
             decisionBase: cfg.decisionBase || '',
             decisionModel: cfg.decisionModel || 'gemini-decision-1',
             fastEngine: cfg.fastEngine || 'auto',
+            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
             ragServer: cfg.ragServer || 'http://127.0.0.1:5240',
             corpus: cfg.corpus || '',
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
@@ -1387,6 +1392,7 @@ jQuery(async () => {
                     if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
                     if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
                     if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
+                    if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
                 } else {
                     if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
                         cfg.maxTokens = Number(localCfg.maxTokens);
@@ -1729,6 +1735,7 @@ jQuery(async () => {
                 if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
                 if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
                 if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
+                if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
             }
         }
         lastRetrievalCache = null;
@@ -1778,6 +1785,7 @@ jQuery(async () => {
             if (p.decisionBase !== undefined) cfg.decisionBase = String(p.decisionBase || '').trim();
             if (p.decisionModel !== undefined) cfg.decisionModel = String(p.decisionModel || '').trim() || 'gemini-decision-1';
             if (p.fastEngine !== undefined) cfg.fastEngine = String(p.fastEngine || 'auto').trim();
+            if (p.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(p.customRetrievalPrompt || '').trim();
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);

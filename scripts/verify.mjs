@@ -1892,8 +1892,9 @@ async function testMcpAndBrowserEngine() {
       const slimCfg = { ...demoCfgData, glossary: bigGlossary };
       const chitchatSys = buildSystemPrompt({ corpusConfig: slimCfg, stats: demoIdxData.stats, categories: [], seriesList: [], toneTags: [], queryContext: '今天天气真不错，晚上吃什么？' });
       assert(!chitchatSys.includes('术语1：') && !chitchatSys.includes('苍穹信标：'), '>15 glossary must be omitted on unrelated chitchat');
-      const hitSys = buildSystemPrompt({ corpusConfig: slimCfg, stats: demoIdxData.stats, categories: [], seriesList: [], toneTags: [], queryContext: '查一下苍穹信标的来历' });
+      const hitSys = buildSystemPrompt({ corpusConfig: slimCfg, stats: demoIdxData.stats, categories: [], seriesList: [], toneTags: [], queryContext: '查一下苍穹信标的来历', customRetrievalPrompt: '导读控制在100字以内' });
       assert(hitSys.includes('苍穹信标：位于第33条的深空坐标装置') && !hitSys.includes('术语1：'), 'matching glossary entry past #30 must be included while unrelated ones are omitted');
+      assert(hitSys.includes('【用户自定义检索指令') && hitSys.includes('导读控制在100字以内') && hitSys.includes('"selected_nodes"'), 'customRetrievalPrompt must append safely after JSON protocol');
 
       const demoTextsData = JSON.parse(fs.readFileSync(path.join(ROOT, 'corpora', 'demo-chronicles', 'tree_texts.json'), 'utf8'));
       const slimBrowserAgent = browserMod.createBrowserTreeAgent({ id: 'demo-slim', config: slimCfg, indexData: demoIdxData, textsData: demoTextsData });
@@ -1902,9 +1903,10 @@ async function testMcpAndBrowserEngine() {
       const bChitSys = seen[0]?.sysPrompt || '';
       assert(!bChitSys.includes('人物本名/化名/代号对照表') && !bChitSys.includes('核心世界观与设定术语') && !bChitSys.includes('术语1：'), 'browser sysPrompt must omit aliasBlock and >15 glossary on chitchat');
       seen.length = 0;
-      await slimBrowserAgent.search({ ...q, query: '查一下苍穹信标的来历' }, apiCfg);
+      await slimBrowserAgent.search({ ...q, query: '查一下苍穹信标的来历' }, { ...apiCfg, customRetrievalPrompt: '优先关注角色台词原话' });
       const bHitSys = seen[0]?.sysPrompt || '';
       assert(bHitSys.includes('苍穹信标：位于第33条的深空坐标装置') && !bHitSys.includes('术语1：'), 'browser sysPrompt must include matching glossary entry past #30 while omitting unrelated entries');
+      assert(bHitSys.includes('【用户自定义检索指令') && bHitSys.includes('优先关注角色台词原话') && bHitSys.includes('"selected_nodes"'), 'browser customRetrievalPrompt must append safely');
 
       // v2.5 browser parity: grep diversity/rarity + offset, read_scene focus_query, virtual series & existingPack append, Python locked merge
       const bDiv = slimBrowserAgent.grepScenes('苏璃', { sort_by: 'diversity', limit: 2, offset: 0 });
