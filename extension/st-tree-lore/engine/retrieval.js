@@ -1203,10 +1203,10 @@ export async function runDecisionPoolSearch(
         });
     }
 
-    // 2. Fair per-pool quota for Shot 2 (prevents huge GF1 arcs from crowding out GF2 / side pools!)
-    const totalShot2Budget = 72;
-    const perPoolBudget = Math.max(10, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)));
-    const maxScenesPerArc = 8;
+    // 2. Collect ALL scenes from winning arcs (no blind sequential slicing!) and batch Shot 2 if > 72
+    const maxShot2Total = 216;
+    const shot2BatchSize = 72;
+    const perPoolBudget = Math.max(24, Math.floor((maxShot2Total - candMap.size) / Math.max(1, poolResults.length)));
 
     for (const { data } of poolResults) {
         const ans = data?.answers || {};
@@ -1220,9 +1220,8 @@ export async function runDecisionPoolSearch(
             if (addedForPool >= perPoolBudget) break;
             const entry = arcEntryMap.get(aid);
             if (!entry) continue;
-            let addedForArc = 0;
             for (const sc of entry.scenes || []) {
-                if (addedForPool >= perPoolBudget || addedForArc >= maxScenesPerArc) break;
+                if (addedForPool >= perPoolBudget) break;
                 const nid = String(sc.node_id);
                 if (!candMap.has(nid)) {
                     candMap.set(nid, {
@@ -1236,7 +1235,6 @@ export async function runDecisionPoolSearch(
                         prio: p * 10,
                     });
                     addedForPool += 1;
-                    addedForArc += 1;
                 } else {
                     candMap.get(nid).sources.push('decision');
                 }
@@ -1244,37 +1242,51 @@ export async function runDecisionPoolSearch(
         }
     }
 
-    const candidates = [...candMap.values()].slice(0, totalShot2Budget);
+    const candidates = [...candMap.values()].slice(0, maxShot2Total);
     if (!candidates.length) {
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'gemini-decision-1', rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
     }
 
-    // Shot 2: score merged candidates on the key with lowest token usage so far
-    const shot2Idx = keyToks.indexOf(Math.min(...keyToks));
-    const scLines = [
-        `用户查询：${q}`,
-        aliasHint,
-        '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
-        '',
-    ];
-    const scQs = {};
-    candidates.forEach((c, i) => {
-        scLines.push(`[S${i}] ${c.text.slice(0, 360)}${c.grepNote ? ' | ' + c.grepNote : ''}`);
-        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
-    });
-    const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
-        apiKey: keys[shot2Idx],
-        fallbackKeys: keys.filter((_, i) => i !== shot2Idx),
-        decisionBase,
-        decisionModel,
-        signal,
-    });
-    totalTokens += Number(r2?.usage?.total_input_tokens || 0);
-    const ans2 = r2?.answers || {};
+    // Shot 2: score ALL merged candidates in parallel batches (single batch when <= 72)
+    const shot2Batches = [];
+    for (let i = 0; i < candidates.length; i += shot2BatchSize) {
+        shot2Batches.push(candidates.slice(i, i + shot2BatchSize));
+    }
+    const keyOrder = keyToks
+        .map((tok, idx) => ({ tok, idx }))
+        .sort((a, b) => a.tok - b.tok)
+        .map((x) => x.idx);
+    const batchAnswers = await Promise.all(
+        shot2Batches.map(async (batch, bIdx) => {
+            const kIdx = keyOrder[bIdx % keyOrder.length];
+            const scLines = [
+                `用户查询：${q}`,
+                aliasHint,
+                '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
+                '',
+            ];
+            const scQs = {};
+            batch.forEach((c, i) => {
+                scLines.push(`[S${i}] ${c.text.slice(0, 360)}${c.grepNote ? ' | ' + c.grepNote : ''}`);
+                scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
+            });
+            const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
+                apiKey: keys[kIdx],
+                fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                decisionBase,
+                decisionModel,
+                signal,
+            });
+            totalTokens += Number(r2?.usage?.total_input_tokens || 0);
+            return r2?.answers || {};
+        })
+    );
 
     const scoredScenes = candidates
-        .map((c, i) => {
-            const sc = Number(ans2[`s_${i}`]?.score || 0);
+        .map((c, globalIdx) => {
+            const bIdx = Math.floor(globalIdx / shot2BatchSize);
+            const localIdx = globalIdx % shot2BatchSize;
+            const sc = Number(batchAnswers[bIdx]?.[`s_${localIdx}`]?.score || 0);
             return {
                 node_id: c.node_id,
                 arc_id: c.arc.arc_id,
@@ -1378,18 +1390,16 @@ export async function runChunkedRerankSearch(
         });
     }
 
-    // Fair per-pool scene budget so pool1_gf1 never truncates pool2_gf2 / pool3_side
-    const totalBudget = 150;
-    const perPoolBudget = Math.max(24, Math.floor((totalBudget - candMap.size) / Math.max(1, pools.length)));
-    const maxScenesPerArc = 12;
+    // Fair per-pool scene budget so pool1_gf1 never truncates pool2_gf2 / pool3_side (no blind 12-scene arc truncation)
+    const totalBudget = 240;
+    const perPoolBudget = Math.max(40, Math.floor((totalBudget - candMap.size) / Math.max(1, pools.length)));
     for (const p of pools) {
         let addedForPool = 0;
         const poolArcs = arcHits.filter((x) => poolOfArc.get(String(x.item.arc.arc_id)) === p.name).slice(0, 4);
         for (const h of poolArcs) {
             if (addedForPool >= perPoolBudget) break;
-            let addedForArc = 0;
             for (const sc of h.item.scenes || []) {
-                if (addedForPool >= perPoolBudget || addedForArc >= maxScenesPerArc) break;
+                if (addedForPool >= perPoolBudget) break;
                 const nid = String(sc.node_id);
                 if (!candMap.has(nid)) {
                     candMap.set(nid, {
@@ -1401,7 +1411,6 @@ export async function runChunkedRerankSearch(
                         sources: ['rerank'],
                     });
                     addedForPool += 1;
-                    addedForArc += 1;
                 } else {
                     candMap.get(nid).sources.push('rerank');
                 }
