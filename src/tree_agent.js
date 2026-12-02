@@ -533,15 +533,69 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return { ranked, rerankStatus };
   }
 
-  async function runAgentCrossFireTool(rawQuery, effectiveCfg, { visibleArcs, maxOrder, limit = 10, retrieval }) {
+  async function runAgentCrossFireTool(rawQuery, effectiveCfg, { visibleArcs, maxOrder, limit = 18, retrieval }) {
     const t0 = Date.now();
     const q = String(rawQuery || '').trim();
-    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 16);
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
     if (!q) return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
 
     const { obiById } = buildVisibleObiPool(visibleArcs, retrieval);
     const bm25fIdx = getBm25fIndex(retrieval);
     const signals = bm25fIdx.extractQuerySignals(q, '', { expandAliases: grepEngine.expandAliases });
+    const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 18, cameoBoost: false });
+
+    // Fast zero-vector engines: Gemini Decision (with instant failover to chunked-rerank on 429)
+    const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
+    const hasChunkedRerank = Boolean(
+      typeof retrieval.runChunkedRerankSearch === 'function' &&
+      String(effectiveCfg.rerankModel || '').trim() &&
+      (String(effectiveCfg.rerankBase || '').trim() || String(effectiveCfg.embedBase || '').trim()) &&
+      (String(effectiveCfg.rerankKey || '').trim() || String(effectiveCfg.embedKey || '').trim())
+    );
+    let tryChunkedRerank = fastEngine === 'chunked-rerank';
+    if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
+      try {
+        const decRes = await retrieval.runDecisionPoolSearch(q, visibleArcs, {
+          decisionKeys: effectiveCfg.decisionKeys || effectiveCfg.decisionKey,
+          decisionBase: effectiveCfg.decisionBase,
+          decisionModel: effectiveCfg.decisionModel,
+          aliases: corpusConfig.aliases || [],
+          grepHits,
+          limit: cap,
+        });
+        if (decRes.candidates.length) {
+          return {
+            ...decRes,
+            candidates: decRes.candidates.map((c) => ({ ...obiById.get(c.node_id), ...c, _grep: grepHitMap.get(c.node_id) || c._grep || null })),
+          };
+        }
+      } catch (err) {
+        console.warn(`[tree-agent:${corpusId}] decision search failed, falling back:`, err?.message || err);
+        if (hasChunkedRerank) tryChunkedRerank = true;
+      }
+    }
+    if (tryChunkedRerank && hasChunkedRerank) {
+      try {
+        const rrRes = await retrieval.runChunkedRerankSearch(q, visibleArcs, {
+          rerankBase: effectiveCfg.rerankBase,
+          rerankKey: effectiveCfg.rerankKey,
+          rerankModel: effectiveCfg.rerankModel,
+          embedBase: effectiveCfg.embedBase,
+          embedKey: effectiveCfg.embedKey,
+          aliases: corpusConfig.aliases || [],
+          grepHits,
+          limit: cap,
+        });
+        if (rrRes.candidates.length) {
+          return {
+            ...rrRes,
+            candidates: rrRes.candidates.map((c) => ({ ...obiById.get(c.node_id), ...c, _grep: grepHitMap.get(c.node_id) || c._grep || null })),
+          };
+        }
+      } catch (err) {
+        console.warn(`[tree-agent:${corpusId}] chunked-rerank failed, falling back:`, err?.message || err);
+      }
+    }
 
     const { vectorHits, vectorStatus, vectorWeight, vectorMeta } = await runVectorCrossFire(
       signals.vectorProbes,
@@ -556,8 +610,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const bm25Hits = signals.bm25Groups.length
       ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
       : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
-
-    const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 12, cameoBoost: false });
 
     const { hasRerankCfg } = getRerankConfig(effectiveCfg);
     const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0;
@@ -1032,6 +1084,23 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       };
     }
 
+    if (name === 'get_character_timeline') {
+      const ch = String(args?.character || '').trim();
+      const tl = state.retrieval.buildCharacterTimeline(ch, getVisibleArcs(maxOrder), {
+        aliases: corpusConfig.aliases || [],
+        category: args?.category || '',
+      });
+      tl.arcIds.forEach((id) => state.traversal.listedArcs.add(id));
+      return {
+        text: tl.text,
+        meta: {
+          arc_ids: tl.arcIds,
+          node_ids: tl.nodeIds,
+          summary: `人物时间线 "${ch}" -> ${tl.totalArcs} 卷 / ${tl.totalScenes} 幕 (${tl.took_ms}ms)`,
+        },
+      };
+    }
+
     if (name === 'crossfire_search') {
       const cf = await runAgentCrossFireTool(args?.query || '', effectiveCfg, {
         visibleArcs: getVisibleArcs(maxOrder),
@@ -1042,7 +1111,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       const nodeIds = cf.candidates.map((c) => c.node_id);
       const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];
       arcIds.forEach((id) => state.traversal.listedArcs.add(id));
-      const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排' };
+      const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
       const text = cf.candidates.length
         ? `[交火检索 ${cf.took_ms}ms | 向量:${cf.vectorStatus} | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
           cf.candidates.map((c, idx) => {
@@ -1530,14 +1599,76 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       rerankEntities.length ? `相关人物:${[...new Set(rerankEntities)].slice(0, 6).join('、')}` : '',
     ].filter(Boolean).join('\n');
 
-    const { ranked: rankedFused, rerankStatus } = await runOptionalRerank(
-      rerankQuery,
-      fused,
-      obiById,
-      effectiveCfg,
-      retrieval,
-      { minFused: 4, cap: 22 }
-    );
+    let rankedFused = [];
+    let rerankStatus = 'off';
+    const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
+    if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
+      try {
+        const fastGrep = [
+          ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
+          ...memHits.map((m) => ({ node_id: m.node_id, score: 1.5, snippet: '' })),
+        ];
+        const fastRes = await retrieval.runDecisionPoolSearch(primaryQuery, visibleArcs, {
+          decisionKeys: effectiveCfg.decisionKeys || effectiveCfg.decisionKey,
+          decisionBase: effectiveCfg.decisionBase,
+          decisionModel: effectiveCfg.decisionModel,
+          aliases: corpusConfig.aliases || [],
+          grepHits: fastGrep,
+          limit: 22,
+        });
+        if (fastRes.candidates.length) {
+          rankedFused = fastRes.candidates.map((c) => ({
+            node_id: c.node_id,
+            rrfScore: c._score || 0,
+            rerankScore: c._score ?? null,
+            sources: c._rrf?.sources || ['decision'],
+          }));
+          rerankStatus = `ok:${fastRes.rerankStatus}`;
+        }
+      } catch (e) {
+        rerankStatus = `fallback:${String(e?.message || 'decision_err').slice(0, 60)}`;
+      }
+    } else if (fastEngine === 'chunked-rerank' && typeof retrieval.runChunkedRerankSearch === 'function') {
+      try {
+        const fastGrep = [
+          ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
+          ...memHits.map((m) => ({ node_id: m.node_id, score: 1.5, snippet: '' })),
+        ];
+        const fastRes = await retrieval.runChunkedRerankSearch(primaryQuery, visibleArcs, {
+          rerankBase: effectiveCfg.rerankBase,
+          rerankKey: effectiveCfg.rerankKey,
+          rerankModel: effectiveCfg.rerankModel,
+          embedBase: effectiveCfg.embedBase,
+          embedKey: effectiveCfg.embedKey,
+          aliases: corpusConfig.aliases || [],
+          grepHits: fastGrep,
+          limit: 22,
+        });
+        if (fastRes.candidates.length) {
+          rankedFused = fastRes.candidates.map((c) => ({
+            node_id: c.node_id,
+            rrfScore: c._score || 0,
+            rerankScore: c._score ?? null,
+            sources: c._rrf?.sources || ['rerank'],
+          }));
+          rerankStatus = `ok:${fastRes.rerankStatus}`;
+        }
+      } catch (e) {
+        rerankStatus = `fallback:${String(e?.message || 'chunked_err').slice(0, 60)}`;
+      }
+    }
+    if (!rankedFused.length) {
+      const rrOut = await runOptionalRerank(
+        rerankQuery,
+        fused,
+        obiById,
+        effectiveCfg,
+        retrieval,
+        { minFused: 4, cap: 22 }
+      );
+      rankedFused = rrOut.ranked;
+      rerankStatus = rrOut.rerankStatus;
+    }
 
     // Continuity Expansion: attach up to 2 immediate ±1 neighbor scenes of Top-2 core hits
     const candidates = rankedFused

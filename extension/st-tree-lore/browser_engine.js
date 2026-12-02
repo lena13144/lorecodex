@@ -23,10 +23,17 @@ export {
 } from './engine/librarian_memory.js';
 
 export {
+    buildCharacterTimeline,
     buildSceneObiText,
     createBm25fIndex,
+    parseDecisionKeys,
+    partitionArcsIntoPools,
+    requestGeminiDecisions,
     requestSceneRerank,
     requestTocEmbeddings,
+    resolveFastEngine,
+    runChunkedRerankSearch,
+    runDecisionPoolSearch,
 } from './engine/retrieval.js';
 
 export {

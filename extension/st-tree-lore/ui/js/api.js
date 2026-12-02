@@ -138,6 +138,10 @@ async function getLocalApiConfig(be) {
     rerankBase: cfg.rerankBase || '',
     rerankKey: cfg.rerankKey || '',
     rerankModel: cfg.rerankModel || '',
+    decisionKeys: cfg.decisionKeys || '',
+    decisionBase: cfg.decisionBase || '',
+    decisionModel: cfg.decisionModel || 'gemini-decision-1',
+    fastEngine: cfg.fastEngine || 'auto',
     retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
     maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
     temperature: parseOptionalTemp(cfg.temperature),
@@ -435,11 +439,18 @@ export async function saveConfig(patch) {
         ? cur.rerankKey || ''
         : String(patch.rerankKey).trim(),
     rerankModel: patch.rerankModel !== undefined ? String(patch.rerankModel).trim() : cur.rerankModel || '',
+    decisionKeys:
+      patch.decisionKeys === undefined || /^\*+$/.test(String(patch.decisionKeys).trim())
+        ? cur.decisionKeys || ''
+        : String(patch.decisionKeys).trim(),
+    decisionBase: patch.decisionBase !== undefined ? String(patch.decisionBase).trim() : cur.decisionBase || '',
+    decisionModel: patch.decisionModel !== undefined ? String(patch.decisionModel).trim() : cur.decisionModel || 'gemini-decision-1',
+    fastEngine: patch.fastEngine !== undefined ? String(patch.fastEngine).trim() : cur.fastEngine || 'auto',
   };
   await be.idbSetMeta('local_api_config', next);
   return {
     ok: true,
-    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '' },
+    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '', decisionKeys: next.decisionKeys ? '***' : '' },
   };
 }
 

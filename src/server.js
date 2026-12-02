@@ -76,6 +76,10 @@ const defaultCfg = {
   rerankBase: '',
   rerankKey: '',
   rerankModel: '',
+  decisionKeys: '',
+  decisionBase: '',
+  decisionModel: 'gemini-decision-1',
+  fastEngine: 'auto',
   maxTokens: null,
   temperature: null,
   reasoningEffort: null,
@@ -107,6 +111,10 @@ if (process.env.EMBED_MODEL) runtimeCfg.embedModel = process.env.EMBED_MODEL.tri
 if (process.env.RERANK_BASE) runtimeCfg.rerankBase = cleanApiBaseUrl(process.env.RERANK_BASE);
 if (process.env.RERANK_KEY) runtimeCfg.rerankKey = process.env.RERANK_KEY.trim();
 if (process.env.RERANK_MODEL) runtimeCfg.rerankModel = process.env.RERANK_MODEL.trim();
+if (process.env.DECISION_KEYS) runtimeCfg.decisionKeys = process.env.DECISION_KEYS.trim();
+if (process.env.DECISION_BASE) runtimeCfg.decisionBase = process.env.DECISION_BASE.trim();
+if (process.env.DECISION_MODEL) runtimeCfg.decisionModel = process.env.DECISION_MODEL.trim();
+if (process.env.FAST_ENGINE) runtimeCfg.fastEngine = process.env.FAST_ENGINE.trim().toLowerCase();
 if (process.env.CHAT_MAX_TOKENS !== undefined) runtimeCfg.maxTokens = parseOptionalMaxTokens(process.env.CHAT_MAX_TOKENS);
 if (process.env.CHAT_TEMPERATURE !== undefined) runtimeCfg.temperature = parseOptionalTemperature(process.env.CHAT_TEMPERATURE);
 if (process.env.CHAT_REASONING_EFFORT !== undefined) runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(process.env.CHAT_REASONING_EFFORT);
@@ -230,10 +238,15 @@ function applyCfgPatch(target, patch) {
       if (v && !/^\*+$/.test(v)) target[k] = v;
     }
   }
-  for (const k of ['embedModel', 'rerankModel']) {
+  for (const k of ['embedModel', 'rerankModel', 'decisionModel', 'decisionBase', 'fastEngine']) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }
+  }
+  if (typeof patch.decisionKeys === 'string') {
+    const dk = patch.decisionKeys.trim();
+    if (!dk) target.decisionKeys = '';
+    else if (!/^\*+$/.test(dk)) target.decisionKeys = dk;
   }
   if (typeof patch.retrievalMode === 'string') {
     target.retrievalMode = normalizeRetrievalMode(patch.retrievalMode);
@@ -276,6 +289,7 @@ function safeCfg() {
   if (out.chatKey) out.chatKey = '***';
   if (out.embedKey) out.embedKey = '***';
   if (out.rerankKey) out.rerankKey = '***';
+  if (out.decisionKeys) out.decisionKeys = '***';
   return out;
 }
 

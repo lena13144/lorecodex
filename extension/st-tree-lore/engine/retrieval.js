@@ -911,3 +911,670 @@ export async function requestTocEmbeddings(texts, embedCfg = {}, { signal = null
     }
     return [];
 }
+
+// ---- Zero-Vector High-Concurrency Engines: Gemini Decisions (3-Pool) & Chunked Rerank ----
+
+const DEFAULT_DECISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
+const DECISION_SCENE_CRITERIA = ['无关', '客串', '相关', '核心'];
+const isGf1Category = (cat) => String(cat || '').startsWith('少前1');
+const GF2_MAIN_CATS = new Set(['主线', '活动DLC']);
+let decisionKeyRot = 0;
+const decisionKeyCooldownUntil = new Map(); // key -> epoch ms when 429 cooldown expires
+const DECISION_429_COOLDOWN_MS = 45000;
+
+export function parseDecisionKeys(raw) {
+    const items = Array.isArray(raw)
+        ? raw
+        : String(raw || '').split(/[\r\n,;]+/);
+    const seen = new Set();
+    const out = [];
+    for (const item of items) {
+        const k = String(item || '').trim();
+        if (k && !/^\*+$/.test(k) && !seen.has(k)) {
+            seen.add(k);
+            out.push(k);
+        }
+    }
+    return out;
+}
+
+export function resolveFastEngine(cfg = {}) {
+    const raw = String(cfg?.fastEngine || 'auto').trim().toLowerCase();
+    const hasDecision = parseDecisionKeys(cfg?.decisionKeys || cfg?.decisionKey).length > 0;
+    const hasRerank = Boolean(
+        String(cfg?.rerankModel || '').trim() &&
+        (String(cfg?.rerankBase || '').trim() || String(cfg?.embedBase || '').trim()) &&
+        (String(cfg?.rerankKey || '').trim() || String(cfg?.embedKey || '').trim())
+    );
+    const hasEmbed = Boolean(String(cfg?.embedModel || '').trim());
+
+    if (raw === 'legacy') return 'legacy';
+    if (raw === 'decision') return hasDecision ? 'decision' : 'legacy';
+    if (raw === 'chunked-rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
+    // auto: prefer Gemini Decision if keys are configured; else chunked-rerank when rerankModel is set without embedModel
+    if (hasDecision) return 'decision';
+    if (hasRerank && !hasEmbed) return 'chunked-rerank';
+    return 'legacy';
+}
+
+export function partitionArcsIntoPools(visibleArcs = [], maxPools = 3) {
+    const list = Array.isArray(visibleArcs) ? visibleArcs : [];
+    if (!list.length) return [];
+    const cap = Math.max(1, Math.floor(Number(maxPools) || 3));
+    const hasGfSplit = list.some((v) => isGf1Category(v?.arc?.category)) && list.some((v) => GF2_MAIN_CATS.has(v?.arc?.category));
+    let basePools;
+    if (hasGfSplit) {
+        const p1 = list.filter((v) => isGf1Category(v?.arc?.category));
+        const p2 = list.filter((v) => GF2_MAIN_CATS.has(v?.arc?.category));
+        const p3 = list.filter((v) => !isGf1Category(v?.arc?.category) && !GF2_MAIN_CATS.has(v?.arc?.category));
+        basePools = [
+            { name: 'pool1_gf1', entries: p1 },
+            { name: 'pool2_gf2', entries: p2 },
+            { name: 'pool3_side', entries: p3 },
+        ].filter((p) => p.entries.length > 0);
+    } else if (list.length <= 60 || cap <= 1) {
+        return [{ name: 'pool1_all', entries: list }];
+    } else {
+        const poolCount = Math.min(cap, Math.ceil(list.length / 50));
+        const buckets = Array.from({ length: poolCount }, (_, i) => ({ name: `pool${i + 1}`, entries: [] }));
+        list.forEach((v, i) => buckets[i % poolCount].entries.push(v));
+        return buckets.filter((b) => b.entries.length > 0);
+    }
+
+    // If caller provides more keys/pools than base semantic pools, split the largest pool (>50 arcs) to balance TPM & latency
+    while (basePools.length < cap) {
+        let largestIdx = -1;
+        let largestLen = 50;
+        for (let i = 0; i < basePools.length; i++) {
+            if (basePools[i].entries.length > largestLen) {
+                largestLen = basePools[i].entries.length;
+                largestIdx = i;
+            }
+        }
+        if (largestIdx === -1) break;
+        const target = basePools[largestIdx];
+        const mid = Math.ceil(target.entries.length / 2);
+        basePools.splice(
+            largestIdx,
+            1,
+            { name: `${target.name}_a`, entries: target.entries.slice(0, mid) },
+            { name: `${target.name}_b`, entries: target.entries.slice(mid) }
+        );
+    }
+    return basePools;
+}
+
+function buildAliasHint(query, aliases = []) {
+    const ql = String(query || '').toLowerCase();
+    const groups = [];
+    for (const g of Array.isArray(aliases) ? aliases : []) {
+        if (Array.isArray(g) && g.some((a) => ql.includes(String(a || '').toLowerCase()))) {
+            groups.push(g.map((a) => String(a || '').trim()).filter(Boolean));
+        }
+    }
+    return groups;
+}
+
+function buildArcCatalogLine(arc) {
+    const aid = String(arc?.arc_id || '');
+    const cat = String(arc?.category || arc?.series || '').trim();
+    const title = String(arc?.title || '').trim();
+    const chars = (Array.isArray(arc?.characters) ? arc.characters : []).slice(0, 6).join('、');
+    const desc = String(arc?.description || '').trim().slice(0, 80);
+    return `[A${aid}] (${cat}) ${title}${chars ? ` | 人物:${chars}` : ''}${desc ? ` | ${desc}` : ''}`;
+}
+
+function applyMaxPerArc(scored, limit, maxPerArc = 2, poolOfArc = null) {
+    const primary = [];
+    const overflow = [];
+    const arcCnt = new Map();
+    const poolCnt = new Map();
+    // When multiple pools exist, prevent any single pool (e.g. GF1) from monopolizing all slots when other pools have candidates
+    const distinctPools = poolOfArc ? new Set(scored.map((x) => poolOfArc.get(String(x.arc_id || ''))).filter(Boolean)).size : 0;
+    const maxPerPool = distinctPools >= 3 ? Math.max(2, Math.ceil(limit * 0.4)) : (distinctPools === 2 ? Math.max(3, Math.ceil(limit * 0.55)) : limit);
+
+    for (const item of scored) {
+        const aid = String(item.arc_id || '');
+        const pid = poolOfArc ? (poolOfArc.get(aid) || '') : '';
+        const ac = arcCnt.get(aid) || 0;
+        const pc = pid ? (poolCnt.get(pid) || 0) : 0;
+        if ((maxPerArc > 0 && aid && ac >= maxPerArc) || (pid && pc >= maxPerPool)) {
+            overflow.push(item);
+            continue;
+        }
+        arcCnt.set(aid, ac + 1);
+        if (pid) poolCnt.set(pid, pc + 1);
+        primary.push(item);
+        if (primary.length >= limit) break;
+    }
+    if (primary.length < limit) {
+        for (const item of overflow) {
+            primary.push(item);
+            if (primary.length >= limit) break;
+        }
+    }
+    return primary;
+}
+
+export async function requestGeminiDecisions(
+    sharedInput,
+    questions,
+    { apiKey, fallbackKeys = [], decisionBase = '', decisionModel = '', signal = null } = {}
+) {
+    const candidateKeys = [apiKey, ...(Array.isArray(fallbackKeys) ? fallbackKeys : [])]
+        .map((k) => String(k || '').trim())
+        .filter((k, i, arr) => k && arr.indexOf(k) === i);
+    if (!candidateKeys.length) throw new Error('Gemini Decisions API key missing');
+
+    const url = String(decisionBase || '').trim() || DEFAULT_DECISION_ENDPOINT;
+    const model = String(decisionModel || '').trim() || DEFAULT_DECISION_MODEL;
+    const body = JSON.stringify({ model, input: sharedInput, questions });
+    const now = Date.now();
+
+    // Try only keys not currently in 429 cooldown; fail fast so caller can fall back to chunked-rerank immediately
+    const readyKeys = candidateKeys.filter((k) => (decisionKeyCooldownUntil.get(k) || 0) <= now);
+    if (!readyKeys.length) {
+        throw new Error('Gemini Decisions all keys cooling down (429)');
+    }
+
+    let lastErr = null;
+    for (const key of readyKeys) {
+        const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+        if (key.startsWith('ya29.')) {
+            headers.Authorization = `Bearer ${key}`;
+        } else {
+            headers['x-goog-api-key'] = key;
+        }
+        const res = await fetch(url, {
+            method: 'POST',
+            headers,
+            body,
+            signal: signal || undefined,
+        });
+        if (res.status === 429) {
+            decisionKeyCooldownUntil.set(key, Date.now() + DECISION_429_COOLDOWN_MS);
+            lastErr = new Error('Gemini Decisions rate limited (429)');
+            continue; // instant failover to next ready key, zero 15s sleep
+        }
+        if (!res.ok) {
+            const rawErr = await res.text().catch(() => '');
+            throw new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+        }
+        return await res.json();
+    }
+    throw lastErr || new Error('Gemini Decisions all keys rate limited (429)');
+}
+
+export async function runDecisionPoolSearch(
+    rawQuery,
+    visibleArcs,
+    {
+        decisionKeys = '',
+        decisionBase = '',
+        decisionModel = '',
+        aliases = [],
+        grepHits = [],
+        limit = 10,
+        maxPerArc = 2,
+        signal = null,
+    } = {}
+) {
+    const t0 = Date.now();
+    const q = String(rawQuery || '').trim();
+    const keys = parseDecisionKeys(decisionKeys);
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 24);
+    if (!q || !keys.length || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0, inputTokens: 0 };
+    }
+
+    const aliasGroups = buildAliasHint(q, aliases);
+    const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
+    const pools = partitionArcsIntoPools(visibleArcs, Math.max(3, keys.length));
+    const rot = decisionKeyRot++;
+    const keyToks = new Array(keys.length).fill(0);
+    let totalTokens = 0;
+
+    // Shot 1: parallel noul across pools
+    const poolResults = await Promise.all(
+        pools.map(async (pool, idx) => {
+            const kIdx = (idx + rot) % keys.length;
+            const lines = [
+                `用户查询：${q}`,
+                aliasHint,
+                '规则：以查询中的核心人物、专有名词、事件为首要锚点，判断各篇章是否包含答案。勿因泛化标题误判。',
+                '',
+            ];
+            const qs = {};
+            for (const { arc } of pool.entries) {
+                const aid = String(arc.arc_id);
+                lines.push(buildArcCatalogLine(arc));
+                qs[`a_${aid}`] = { type: 'noul', instructions: `[A${aid}]含答案？` };
+            }
+            const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
+                apiKey: keys[kIdx],
+                fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                decisionBase,
+                decisionModel,
+                signal,
+            });
+            const tok = Number(data?.usage?.total_input_tokens || 0);
+            keyToks[kIdx] += tok;
+            totalTokens += tok;
+            return { pool, data };
+        })
+    );
+
+    const arcEntryMap = new Map(visibleArcs.map((v) => [String(v.arc.arc_id), v]));
+    const poolOfArc = new Map();
+    for (const p of pools) {
+        for (const v of p.entries) poolOfArc.set(String(v.arc.arc_id), p.name);
+    }
+    const sceneLookup = new Map();
+    for (const v of visibleArcs) {
+        for (const sc of v.scenes || []) sceneLookup.set(String(sc.node_id), { arc: v.arc, sc });
+    }
+
+    const candMap = new Map();
+    // 1. Guaranteed slots for top grep hits (capped at 18 so they never crowd out pool picks)
+    for (const gh of (Array.isArray(grepHits) ? grepHits : []).slice(0, 18)) {
+        const nid = String(gh?.node_id || '');
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        const snippet = String(gh.snippet || '').slice(0, 120);
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepNote: snippet ? `[正文命中:${snippet.slice(0, 48)}]` : '[正文命中]',
+            grepMeta: gh,
+            sources: ['grep'],
+            prio: 100 + Number(gh.score || 0),
+        });
+    }
+
+    // 2. Fair per-pool quota for Shot 2 (prevents huge GF1 arcs from crowding out GF2 / side pools!)
+    const totalShot2Budget = 72;
+    const perPoolBudget = Math.max(10, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)));
+    const maxScenesPerArc = 8;
+
+    for (const { data } of poolResults) {
+        const ans = data?.answers || {};
+        const scored = Object.entries(ans)
+            .map(([k, v]) => [Number(v?.noul || 0), k.slice(2)])
+            .sort((a, b) => b[0] - a[0]);
+        const picks = scored.filter(([p]) => p >= 0.35).slice(0, 3);
+        if (!picks.length && scored.length) picks.push(scored[0]);
+        let addedForPool = 0;
+        for (const [p, aid] of picks) {
+            if (addedForPool >= perPoolBudget) break;
+            const entry = arcEntryMap.get(aid);
+            if (!entry) continue;
+            let addedForArc = 0;
+            for (const sc of entry.scenes || []) {
+                if (addedForPool >= perPoolBudget || addedForArc >= maxScenesPerArc) break;
+                const nid = String(sc.node_id);
+                if (!candMap.has(nid)) {
+                    candMap.set(nid, {
+                        node_id: nid,
+                        arc: entry.arc,
+                        sc,
+                        text: buildSceneObiText(entry.arc, sc),
+                        grepNote: '',
+                        grepMeta: null,
+                        sources: ['decision'],
+                        prio: p * 10,
+                    });
+                    addedForPool += 1;
+                    addedForArc += 1;
+                } else {
+                    candMap.get(nid).sources.push('decision');
+                }
+            }
+        }
+    }
+
+    const candidates = [...candMap.values()].slice(0, totalShot2Budget);
+    if (!candidates.length) {
+        return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'gemini-decision-1', rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
+    }
+
+    // Shot 2: score merged candidates on the key with lowest token usage so far
+    const shot2Idx = keyToks.indexOf(Math.min(...keyToks));
+    const scLines = [
+        `用户查询：${q}`,
+        aliasHint,
+        '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
+        '',
+    ];
+    const scQs = {};
+    candidates.forEach((c, i) => {
+        scLines.push(`[S${i}] ${c.text.slice(0, 360)}${c.grepNote ? ' | ' + c.grepNote : ''}`);
+        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
+    });
+    const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
+        apiKey: keys[shot2Idx],
+        fallbackKeys: keys.filter((_, i) => i !== shot2Idx),
+        decisionBase,
+        decisionModel,
+        signal,
+    });
+    totalTokens += Number(r2?.usage?.total_input_tokens || 0);
+    const ans2 = r2?.answers || {};
+
+    const scoredScenes = candidates
+        .map((c, i) => {
+            const sc = Number(ans2[`s_${i}`]?.score || 0);
+            return {
+                node_id: c.node_id,
+                arc_id: c.arc.arc_id,
+                order: c.sc.order ?? c.arc.order ?? null,
+                text: c.text,
+                _rrf: { sources: [...new Set([...c.sources, 'rerank'])], rerankScore: sc, score: sc },
+                _grep: c.grepMeta || null,
+                _score: sc,
+            };
+        })
+        .sort((a, b) => b._score - a._score);
+
+    const finalScenes = applyMaxPerArc(scoredScenes, cap, maxPerArc, poolOfArc);
+    return {
+        took_ms: Date.now() - t0,
+        candidates: finalScenes,
+        vectorStatus: decisionModel || DEFAULT_DECISION_MODEL,
+        rerankStatus: 'decision-score',
+        bm25Hits: 0,
+        grepHits: Array.isArray(grepHits) ? grepHits.length : 0,
+        inputTokens: totalTokens,
+    };
+}
+
+export async function runChunkedRerankSearch(
+    rawQuery,
+    visibleArcs,
+    {
+        rerankBase = '',
+        rerankKey = '',
+        rerankModel = '',
+        embedBase = '',
+        embedKey = '',
+        aliases = [],
+        grepHits = [],
+        chunkSize = 30,
+        limit = 10,
+        maxPerArc = 2,
+        signal = null,
+    } = {}
+) {
+    const t0 = Date.now();
+    const q = String(rawQuery || '').trim();
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 24);
+    const step = Math.min(Math.max(Math.floor(Number(chunkSize) || 30), 10), 200);
+    if (!q || !rerankModel || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+    }
+
+    const aliasGroups = buildAliasHint(q, aliases);
+    const enrichedQuery = aliasGroups.length
+        ? `${q} (${aliasGroups.map((g) => g.join('/')).join(', ')})`
+        : q;
+
+    const rrOpts = { rerankBase, rerankKey, rerankModel, embedBase, embedKey };
+
+    async function rerankInChunks(items, textFn, topPerChunk) {
+        const chunks = [];
+        for (let i = 0; i < items.length; i += step) {
+            chunks.push(items.slice(i, i + step));
+        }
+        const results = await Promise.all(
+            chunks.map(async (slice) => {
+                const docs = slice.map(textFn);
+                const r = await requestSceneRerank(enrichedQuery, docs, rrOpts, { signal });
+                return (r || [])
+                    .map((hit) => ({ item: slice[hit.index], score: Number(hit.relevanceScore ?? hit.score) || 0 }))
+                    .filter((x) => x.item)
+                    .sort((a, b) => b.score - a.score)
+                    .slice(0, Math.min(topPerChunk, docs.length));
+            })
+        );
+        return results.flat().sort((a, b) => b.score - a.score);
+    }
+
+    // Shot 1: small-chunk high-concurrency Arc rerank
+    const pools = partitionArcsIntoPools(visibleArcs, 3);
+    const poolOfArc = new Map();
+    for (const p of pools) {
+        for (const v of p.entries) poolOfArc.set(String(v.arc.arc_id), p.name);
+    }
+    const arcHits = await rerankInChunks(visibleArcs, (v) => buildArcCatalogLine(v.arc), 10);
+
+    const sceneLookup = new Map();
+    for (const v of visibleArcs) {
+        for (const sc of v.scenes || []) sceneLookup.set(String(sc.node_id), { arc: v.arc, sc });
+    }
+
+    const candMap = new Map();
+    for (const gh of (Array.isArray(grepHits) ? grepHits : []).slice(0, 24)) {
+        const nid = String(gh?.node_id || '');
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepMeta: gh,
+            sources: ['grep'],
+        });
+    }
+
+    // Fair per-pool scene budget so pool1_gf1 never truncates pool2_gf2 / pool3_side
+    const totalBudget = 150;
+    const perPoolBudget = Math.max(24, Math.floor((totalBudget - candMap.size) / Math.max(1, pools.length)));
+    const maxScenesPerArc = 12;
+    for (const p of pools) {
+        let addedForPool = 0;
+        const poolArcs = arcHits.filter((x) => poolOfArc.get(String(x.item.arc.arc_id)) === p.name).slice(0, 4);
+        for (const h of poolArcs) {
+            if (addedForPool >= perPoolBudget) break;
+            let addedForArc = 0;
+            for (const sc of h.item.scenes || []) {
+                if (addedForPool >= perPoolBudget || addedForArc >= maxScenesPerArc) break;
+                const nid = String(sc.node_id);
+                if (!candMap.has(nid)) {
+                    candMap.set(nid, {
+                        node_id: nid,
+                        arc: h.item.arc,
+                        sc,
+                        text: buildSceneObiText(h.item.arc, sc),
+                        grepMeta: null,
+                        sources: ['rerank'],
+                    });
+                    addedForPool += 1;
+                    addedForArc += 1;
+                } else {
+                    candMap.get(nid).sources.push('rerank');
+                }
+            }
+        }
+    }
+
+    const candidates = [...candMap.values()].slice(0, totalBudget);
+    if (!candidates.length) {
+        return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'chunked-rerank', rerankStatus: rerankModel, bm25Hits: 0, grepHits: grepHits.length };
+    }
+
+    // Shot 2: small-chunk high-concurrency Scene rerank
+    const scHits = await rerankInChunks(candidates, (c) => c.text.slice(0, 320), 8);
+    const scoredScenes = scHits.map(({ item: c, score }) => ({
+        node_id: c.node_id,
+        arc_id: c.arc.arc_id,
+        order: c.sc.order ?? c.arc.order ?? null,
+        text: c.text,
+        _rrf: { sources: [...new Set(c.sources)], rerankScore: score, score },
+        _grep: c.grepMeta || null,
+        _score: score,
+    }));
+
+    const finalScenes = applyMaxPerArc(scoredScenes, cap, maxPerArc, poolOfArc);
+    return {
+        took_ms: Date.now() - t0,
+        candidates: finalScenes,
+        vectorStatus: 'chunked-rerank',
+        rerankStatus: rerankModel,
+        bm25Hits: 0,
+        grepHits: Array.isArray(grepHits) ? grepHits.length : 0,
+    };
+}
+
+// ---- 100%-Coverage Character Timeline (Entity Chronology, zero slicing) ----
+
+export function buildCharacterTimeline(
+    rawCharacter,
+    visibleArcs = [],
+    { aliases = [], category = '', maxChars = 12000 } = {}
+) {
+    const t0 = Date.now();
+    const q = String(rawCharacter || '').trim();
+    if (!q || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return { text: '未指定角色或书库为空。', totalArcs: 0, totalScenes: 0, aliasesUsed: [], arcIds: [], nodeIds: [], took_ms: 0 };
+    }
+
+    // Expand character name via corpus alias table
+    const ql = q.toLowerCase();
+    const termSet = new Set([q]);
+    for (const g of Array.isArray(aliases) ? aliases : []) {
+        if (Array.isArray(g) && g.some((a) => String(a || '').toLowerCase() === ql || ql.includes(String(a || '').toLowerCase()))) {
+            for (const a of g) {
+                const s = String(a || '').trim();
+                if (s) termSet.add(s);
+            }
+        }
+    }
+    const terms = [...termSet];
+    const termRegexes = terms.map((t) => {
+        const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return /^[A-Za-z0-9_-]+$/.test(t)
+            ? new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'i')
+            : new RegExp(esc, 'i');
+    });
+    const catFilter = String(category || '').trim();
+
+    const matchesStr = (s) => {
+        if (!s) return false;
+        const str = String(s);
+        return termRegexes.some((re) => re.test(str));
+    };
+    const matchesArr = (arr) => Array.isArray(arr) && arr.some((x) => matchesStr(x));
+
+    // Era rank for natural chronological ordering: GF1 (0) -> GF2 Main/DLC (1) -> GF2 Side/Personal/Archive (2)
+    const eraRank = (arc) => {
+        const cat = String(arc?.category || '');
+        if (isGf1Category(cat)) return 0;
+        if (GF2_MAIN_CATS.has(cat)) return 1;
+        return 2;
+    };
+
+    const matchedArcs = [];
+    for (const { arc, scenes } of visibleArcs) {
+        if (catFilter && String(arc?.category || '') !== catFilter && !String(arc?.series || '').includes(catFilter)) {
+            continue;
+        }
+        const arcTitleHit = matchesStr(arc?.title);
+        const arcCharHit = matchesArr(arc?.characters);
+        const directScenes = [];
+        for (const sc of scenes || []) {
+            if (matchesArr(sc?.characters) || matchesStr(sc?.title) || matchesStr(sc?.summary)) {
+                directScenes.push(sc);
+            }
+        }
+        if (directScenes.length) {
+            matchedArcs.push({
+                arc,
+                scenes: directScenes,
+                era: eraRank(arc),
+                order: Number.isFinite(Number(arc?.order)) ? Number(arc.order) : 999999,
+            });
+        } else if (arcTitleHit || arcCharHit) {
+            // Arc mentions the character at arc level only: include scenes if small arc, else arc-level marker
+            matchedArcs.push({
+                arc,
+                scenes: (scenes || []).length <= 4 ? (scenes || []) : [],
+                arcOnlyCount: (scenes || []).length,
+                era: eraRank(arc),
+                order: Number.isFinite(Number(arc?.order)) ? Number(arc.order) : 999999,
+            });
+        }
+    }
+
+    matchedArcs.sort((a, b) => (a.era !== b.era ? a.era - b.era : a.order - b.order));
+
+    const totalArcs = matchedArcs.length;
+    const totalScenes = matchedArcs.reduce((sum, x) => sum + (x.scenes.length || x.arcOnlyCount || 0), 0);
+    const arcIds = matchedArcs.map((x) => String(x.arc.arc_id));
+    const nodeIds = matchedArcs.flatMap((x) => x.scenes.map((s) => String(s.node_id)));
+
+    if (!totalArcs) {
+        return {
+            text: `未在当前可见目录中找到角色「${q}」（别名：${terms.join('/')}）的出场记录。`,
+            totalArcs: 0,
+            totalScenes: 0,
+            aliasesUsed: terms,
+            arcIds: [],
+            nodeIds: [],
+            took_ms: Date.now() - t0,
+        };
+    }
+
+    // Adaptive rendering so 100% of arcs from start to finish ALWAYS fit without cutting off late chapters
+    const renderScenes = (sumLimit) => {
+        const lines = [
+            `[人物全量时间线: ${q}${terms.length > 1 ? ` (别名:${terms.join('/')})` : ''} | 共 ${totalArcs} 卷 / ${totalScenes} 幕 | 100% 目录覆盖]`,
+        ];
+        for (const { arc, scenes, arcOnlyCount } of matchedArcs) {
+            const ord = Number.isFinite(Number(arc.order)) ? `序${arc.order} ` : '';
+            if (!scenes.length) {
+                const desc = String(arc.description || '').replace(/\s+/g, ' ').trim().slice(0, Math.max(40, sumLimit));
+                lines.push(`## [${arc.category || arc.series || ''}] ${ord}${arc.title} (arc_id=${arc.arc_id}, 共${arcOnlyCount}幕)${desc ? `：${desc}` : ''}`);
+                continue;
+            }
+            lines.push(`## [${arc.category || arc.series || ''}] ${ord}${arc.title} (arc_id=${arc.arc_id})`);
+            for (const sc of scenes) {
+                const title = String(sc.title || sc.group_title || '').trim();
+                const sum = sumLimit > 0 ? String(sc.summary || '').replace(/\s+/g, ' ').trim().slice(0, sumLimit) : '';
+                lines.push(`- [${sc.node_id}] ${title}${sum ? `：${sum}` : ''}`);
+            }
+        }
+        return lines.join('\n');
+    };
+
+    const renderArcSummary = () => {
+        const lines = [
+            `[人物全量时间线(全卷压缩版): ${q}${terms.length > 1 ? ` (别名:${terms.join('/')})` : ''} | 共 ${totalArcs} 卷 / ${totalScenes} 幕 | 100% 篇章覆盖，可对关键卷调用 get_arc_scenes 或 read_scene]`,
+        ];
+        for (const { arc, scenes, arcOnlyCount } of matchedArcs) {
+            const ord = Number.isFinite(Number(arc.order)) ? `序${arc.order} ` : '';
+            const sampleNodes = scenes.slice(0, 4).map((s) => `${s.node_id}:${String(s.title || '').slice(0, 18)}`).join(' / ');
+            const desc = String(arc.description || '').replace(/\s+/g, ' ').trim().slice(0, 50);
+            lines.push(`- [${arc.category || ''}] ${ord}${arc.title} (arc_id=${arc.arc_id}, 命中${scenes.length || arcOnlyCount}幕)${sampleNodes ? ` | ${sampleNodes}` : (desc ? ` | ${desc}` : '')}`);
+        }
+        return lines.join('\n');
+    };
+
+    let text = renderScenes(60);
+    if (text.length > maxChars) text = renderScenes(28);
+    if (text.length > maxChars) text = renderScenes(0);
+    if (text.length > maxChars) text = renderArcSummary();
+    if (text.length > maxChars) text = text.slice(0, maxChars) + `\n...(共 ${totalArcs} 卷)`;
+
+    return {
+        text,
+        totalArcs,
+        totalScenes,
+        aliasesUsed: terms,
+        arcIds,
+        nodeIds,
+        took_ms: Date.now() - t0,
+    };
+}

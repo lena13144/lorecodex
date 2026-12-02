@@ -446,7 +446,7 @@ export async function openSettingsModal() {
         : Promise.resolve({ supported: false, count: 0, total: 0 }),
     ]);
     if (seq !== modalSeq) return;
-    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.retrievalMode === 'low-cost');
+    const vecOpen = Boolean(cfg.embedModel || cfg.embedBase || cfg.rerankModel || cfg.rerankBase || cfg.decisionKeys || (cfg.fastEngine && cfg.fastEngine !== 'auto') || cfg.retrievalMode === 'low-cost');
     const totalScenes = Number(state.index?.stats?.scenes) || vecStatus.total || vecStatus.count;
     const vecSummary = vecStatus.supported
       ? vecStatus.count > 0
@@ -510,35 +510,30 @@ export async function openSettingsModal() {
           <span>流式请求（推荐）：长时间思考不会被超时或中转站掐断。若接口不支持流式，关掉即可。</span>
         </label>
         <details style="margin-top:10px;border:1px solid var(--rule);border-radius:8px;padding:8px 10px;" ${vecOpen ? 'open' : ''}>
-          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式、Embedding 向量与 Rerank 精排（可选）</summary>
+          <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式与零向量高速引擎（Decision / Rerank，可选）</summary>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
             <div class="fld-row-2">
               <div class="fld-group">
                 <label class="fld">默认检索模式</label>
                 <select id="cfgRetrievalMode" class="fld-sel">
                   <option value="agent" ${cfg.retrievalMode !== 'low-cost' ? 'selected' : ''}>多轮深挖 Agent（默认）</option>
-                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（四路交火+可选精排 → 1次Chat）</option>
+                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（高速定位 → 1次Chat）</option>
                 </select>
               </div>
               <div class="fld-group">
-                <label class="fld">Embedding 模型名称</label>
-                <input id="cfgEmbedModel" type="text" value="${esc(cfg.embedModel || '')}" placeholder="如 BAAI/bge-m3 或 text-embedding-3-small" />
+                <label class="fld">零向量高速检索内核</label>
+                <select id="cfgFastEngine" class="fld-sel">
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（有 Decision Key 走决策，仅配 Rerank 走小分块并发）</option>
+                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
+                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
+                  <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
+                </select>
               </div>
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
-                <label class="fld">Embedding Base URL（留空复用上方 Base）</label>
-                <input id="cfgEmbedBase" type="text" value="${esc(cfg.embedBase || '')}" placeholder="留空默认复用上方 API Base" />
-              </div>
-              <div class="fld-group">
-                <label class="fld">Embedding API Key（同域名可留空）</label>
-                <input id="cfgEmbedKey" type="password" value="" placeholder="${cfg.embedKey ? '已配置密钥（留空不变）' : '留空复用上方 Key（仅同域名）'}" />
-              </div>
-            </div>
-            <div class="fld-row-2">
-              <div class="fld-group">
-                <label class="fld">Rerank 模型名称（可选 · 正文精排）</label>
-                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（留空关闭）" />
+                <label class="fld">Rerank 模型名称（可选 · 小分块高并发精排）</label>
+                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（硅基流动免费）" />
               </div>
               <div class="fld-group">
                 <label class="fld">Rerank Base URL（留空复用上方 Base）</label>
@@ -547,20 +542,22 @@ export async function openSettingsModal() {
             </div>
             <div class="fld-group">
               <label class="fld">Rerank API Key（同域名可留空）</label>
-              <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Embedding/Chat Key'}" />
+              <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Chat Key'}" />
             </div>
-            ${
-              vecStatus.supported && state.corpusId
-                ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                    <span id="cfgVecStatus" class="pane-sub" style="margin:0;">${esc(vecSummary)}</span>
-                    <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                      <button id="cfgBuildVecBtn" type="button" class="btn-sm">构建/更新书腰向量</button>
-                      <button id="cfgImportVecBtn" type="button" class="btn-sm">导入向量 JSON</button>
-                      <input id="cfgImportVecFile" type="file" accept=".json,application/json" style="display:none;" />
-                    </div>
-                  </div>`
-                : ''
-            }
+            <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
+              <label class="fld">Gemini Decision API Keys（可选 · 支持任意多个 Key 换行或逗号分隔自动分池与轮转）</label>
+              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 AI Studio Key，数量不限（多 Key 自动动态拆池并行并轮转均衡 TPM）'}"></textarea>
+            </div>
+            <div class="fld-row-2">
+              <div class="fld-group">
+                <label class="fld">Decision 模型名（默认 gemini-decision-1）</label>
+                <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
+              </div>
+              <div class="fld-group">
+                <label class="fld">Decision Endpoint（留空走官方地址）</label>
+                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
+              </div>
+            </div>
           </div>
         </details>
         <div id="cfgStatus" class="pane-sub"></div>
@@ -647,6 +644,9 @@ export async function openSettingsModal() {
           embedModel: ($('#cfgEmbedModel')?.value || '').trim(),
           rerankBase: ($('#cfgRerankBase')?.value || '').trim(),
           rerankModel: ($('#cfgRerankModel')?.value || '').trim(),
+          fastEngine: ($('#cfgFastEngine')?.value || 'auto').trim(),
+          decisionModel: ($('#cfgDecisionModel')?.value || 'gemini-decision-1').trim(),
+          decisionBase: ($('#cfgDecisionBase')?.value || '').trim(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
@@ -654,6 +654,8 @@ export async function openSettingsModal() {
         if (newEmbedKey) patch.embedKey = newEmbedKey;
         const newRerankKey = ($('#cfgRerankKey')?.value || '').trim();
         if (newRerankKey) patch.rerankKey = newRerankKey;
+        const newDecisionKeys = ($('#cfgDecisionKeys')?.value || '').trim();
+        if (newDecisionKeys) patch.decisionKeys = newDecisionKeys;
         const res = await saveConfig(patch);
         if (window.parent && window.parent !== window) {
           const stSync = {
@@ -662,9 +664,13 @@ export async function openSettingsModal() {
             embedModel: patch.embedModel,
             rerankBase: patch.rerankBase,
             rerankModel: patch.rerankModel,
+            fastEngine: patch.fastEngine,
+            decisionModel: patch.decisionModel,
+            decisionBase: patch.decisionBase,
           };
           if (newEmbedKey) stSync.embedKey = newEmbedKey;
           if (newRerankKey) stSync.rerankKey = newRerankKey;
+          if (newDecisionKeys) stSync.decisionKeys = newDecisionKeys;
           await requestStParent('lorecodex:st-save-settings', { patch: stSync }, 'lorecodex:st-settings-saved', 4000).catch(() => {});
         }
         state.modelName = res.config?.chatModel || patch.chatModel;
@@ -2261,10 +2267,10 @@ export async function openStSettingsModal() {
         </div>
         <div class="fld-group" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--rule);border-radius:8px;">
           <div style="font-size:11.5px;color:var(--ink-muted);line-height:1.5;">
-            <div><b>Embedding：</b>${st.embedModel ? esc(st.embedModel) : '未配置（纯本地运行）'}</div>
             <div><b>Rerank 精排：</b>${st.rerankModel ? esc(st.rerankModel) : '未配置（跳过精排）'}</div>
+            <div><b>高速引擎：</b>${esc(st.fastEngine || 'auto')}${st.decisionKeys ? '（已配 Gemini Decision Keys）' : ''}</div>
           </div>
-          <button type="button" id="stOpenModelConfigBtn" class="btn-sm" style="white-space:nowrap;">去配置向量 / Rerank →</button>
+          <button type="button" id="stOpenModelConfigBtn" class="btn-sm" style="white-space:nowrap;">去配置 Decision / Rerank →</button>
         </div>
 
         <details class="adv-details">

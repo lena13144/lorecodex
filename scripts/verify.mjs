@@ -2945,6 +2945,84 @@ async function testMcpAndBrowserEngine() {
         assert(nodeCfToolOut.includes('node_id='), 'Node Deep Agent crossfire_search must return candidate scenes');
         assert(!nodeCfToolOut.includes('序4') && !nodeCfToolOut.includes('序5') && !nodeCfToolOut.includes('序6'), 'Node crossfire_search must respect maxOrder=3 spoiler gate');
         assert(nodeCfRes.scenes.length >= 1, 'Node Deep Agent must hydrate scene selected via crossfire_search');
+
+        // 5m) Zero-vector fast engines: resolveFastEngine + runDecisionPoolSearch + runChunkedRerankSearch
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ decisionKeys: 'k1,k2' }), 'decision', 'auto must prefer decision when decisionKeys is set');
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ rerankBase: 'https://mock.local/v1', rerankKey: 'sk', rerankModel: 'bge-reranker-v2-m3' }), 'chunked-rerank', 'auto must pick chunked-rerank when rerankModel is set without embedModel');
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ embedModel: 'bge-m3', rerankBase: 'https://mock.local/v1', rerankKey: 'sk', rerankModel: 'bge-reranker-v2-m3' }), 'legacy', 'auto must keep legacy when embedModel is also configured');
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ decisionKeys: 'k1', fastEngine: 'legacy' }), 'legacy', 'explicit fastEngine=legacy must override');
+
+        const mockVisibleArcs = [
+          {
+            arc: { arc_id: 'a1', category: '少前1主线', title: '少前1主线第6章', characters: ['AR-15'], description: 'AR-15 断后牺牲' },
+            scenes: [{ node_id: 's1', title: 'AR-15断后', summary: 'AR-15 自爆掩护撤离', order: 1 }],
+          },
+          {
+            arc: { arc_id: 'a2', category: '主线', title: '主线第23章莫科什', characters: ['阿斯缇亚'], description: '莫科什保卫战' },
+            scenes: [{ node_id: 's2', title: '莫科什穹顶', summary: '丹德莱吐槽阿斯缇亚', order: 2 }],
+          },
+          {
+            arc: { arc_id: 'a3', category: '密会剧情', title: '密会剧情·阿斯缇亚', characters: ['阿斯缇亚'], description: '星空与休假' },
+            scenes: [{ node_id: 's3', title: '山顶告白', summary: '铭契之环', order: 3 }],
+          },
+        ];
+        const pools3 = shared.retrieval.partitionArcsIntoPools(mockVisibleArcs, 3);
+        assert.strictEqual(pools3.length, 3, 'GF1/GF2/side arcs must partition into 3 pools');
+
+        const usedDecKeys = new Set();
+        let decShot1Calls = 0;
+        let decShot2Calls = 0;
+        globalThis.fetch = async (url, init) => {
+          const u = String(url);
+          const body = JSON.parse(String(init?.body || '{}'));
+          if (u.includes('/decisions')) {
+            usedDecKeys.add(init?.headers?.['x-goog-api-key']);
+            const qs = body.questions || {};
+            const firstQ = Object.values(qs)[0];
+            if (firstQ?.type === 'noul') {
+              decShot1Calls += 1;
+              const answers = {};
+              for (const qk of Object.keys(qs)) answers[qk] = { type: 'noul', noul: 0.85, confidence: 0.85 };
+              return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 100, total_output_tokens: 0 } }) };
+            }
+            decShot2Calls += 1;
+            const answers = {};
+            for (const qk of Object.keys(qs)) {
+              const idx = Number(qk.slice(2));
+              answers[qk] = { type: 'score', score: idx === 0 ? 2.9 : 1.5, confidence: 0.9 };
+            }
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 120, total_output_tokens: 0 } }) };
+          }
+          if (u.endsWith('/rerank')) {
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({ results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('莫科什') ? 0.95 : 0.4 + i * 0.05 })) });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          throw new Error('Unexpected fetch URL in 5m: ' + u);
+        };
+
+        const decOut = await shared.retrieval.runDecisionPoolSearch('阿斯缇亚 罪与罚', mockVisibleArcs, {
+          decisionKeys: 'key_a\nkey_b,key_c',
+          aliases: [['阿斯缇亚', 'AR-15', 'AR15']],
+          grepHits: [{ node_id: 's2', score: 9, snippet: '罪与罚的中二病' }],
+          limit: 5,
+        });
+        assert.strictEqual(decShot1Calls, 3, 'runDecisionPoolSearch must fan out 3 parallel pool requests in Shot 1');
+        assert.strictEqual(decShot2Calls, 1, 'runDecisionPoolSearch must run 1 Shot 2 scoring request');
+        assert.strictEqual(usedDecKeys.size, 3, 'runDecisionPoolSearch must distribute calls across all 3 keys');
+        assert.strictEqual(decOut.candidates[0]?.node_id, 's2', 'grep-guaranteed top candidate must rank #1 after Shot 2');
+
+        const chunkOut = await shared.retrieval.runChunkedRerankSearch('阿斯缇亚 莫科什', mockVisibleArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-free',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          aliases: [['阿斯缇亚', 'AR-15']],
+          grepHits: [{ node_id: 's2', score: 9, snippet: '莫科什穹顶' }],
+          chunkSize: 10,
+          limit: 5,
+        });
+        assert.strictEqual(chunkOut.candidates[0]?.node_id, 's2', 'runChunkedRerankSearch must rank highest-scoring scene #1');
+        assert.strictEqual(chunkOut.vectorStatus, 'chunked-rerank');
       } finally {
         globalThis.fetch = origFetch;
       }
