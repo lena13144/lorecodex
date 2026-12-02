@@ -32,6 +32,7 @@ export {
     requestSceneRerank,
     requestTocEmbeddings,
     resolveFastEngine,
+    runBm25SeededPprSearch,
     runChunkedRerankSearch,
     runDecisionPoolSearch,
 } from './engine/retrieval.js';

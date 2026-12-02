@@ -555,12 +555,16 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     let tryChunkedRerank = fastEngine === 'chunked-rerank';
     if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
       try {
+        const fastBm25Hits = signals.bm25Groups.length
+          ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
+          : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
         const decRes = await retrieval.runDecisionPoolSearch(q, visibleArcs, {
           decisionKeys: effectiveCfg.decisionKeys || effectiveCfg.decisionKey,
           decisionBase: effectiveCfg.decisionBase,
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits,
+          bm25Hits: fastBm25Hits,
           limit: cap,
         });
         if (decRes.candidates.length) {
@@ -1614,6 +1618,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
+          bm25Hits,
           limit: 22,
         });
         if (fastRes.candidates.length) {

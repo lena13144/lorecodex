@@ -768,6 +768,8 @@ export function createBrowserTreeAgent(pack) {
                         decisionModel: apiCfg.decisionModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
+                        bm25Hits,
+                        graphEdges: Array.isArray(pack.graph) ? pack.graph : [],
                         limit: 22,
                         signal,
                     });
@@ -947,7 +949,7 @@ export function createBrowserTreeAgent(pack) {
         if (typeof onProgress === 'function') {
             onProgress({ turn: 1, kind: 'content', toolNames: [] });
         }
-        const sourceLabelMap = { vector: '向量', bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排' };
+        const sourceLabelMap = { vector: '向量', bm25: '词法', ppr: '多跳', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
         const candBlock = candidates
             .map((c, idx) => {
                 const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
@@ -1184,12 +1186,17 @@ export function createBrowserTreeAgent(pack) {
             let tryChunked = fastEngine === 'chunked-rerank';
             if (fastEngine === 'decision') {
                 try {
+                    const fastBm25Hits = signals.bm25Groups.length
+                        ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
+                        : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
                     const decRes = await runDecisionPoolSearch(q, visibleArcs, {
                         decisionKeys: apiCfg.decisionKeys || apiCfg.decisionKey,
                         decisionBase: apiCfg.decisionBase,
                         decisionModel: apiCfg.decisionModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
+                        bm25Hits: fastBm25Hits,
+                        graphEdges: Array.isArray(pack.graph) ? pack.graph : [],
                         limit: cap,
                         signal,
                     });
@@ -1794,7 +1801,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 const nodeIds = cf.candidates.map((c) => c.node_id);
                 const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];
                 arcIds.forEach((id) => listedArcsSet.add(id));
-                const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
+                const srcMap = { vector: '向量', bm25: '词法', ppr: '多跳', grep: '正文', rerank: '精排', decision: '决策' };
                 const text = cf.candidates.length
                     ? `[交火检索 ${cf.took_ms}ms | 向量:${cf.vectorStatus} | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
                       cf.candidates.map((c, idx) => {

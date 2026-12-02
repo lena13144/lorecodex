@@ -1115,6 +1115,240 @@ export async function requestGeminiDecisions(
     throw lastErr || new Error('Gemini Decisions all keys rate limited (429)');
 }
 
+// ---- BM25-Seeded Personalized PageRank (PPR) Multi-Hop Scene Retrieval ----
+
+export function runBm25SeededPprSearch(
+    bm25Hits = [],
+    visibleArcs = [],
+    {
+        aliases = [],
+        graphEdges = [],
+        seedTopK = 15,
+        alpha = 0.25,
+        iterations = 15,
+        limit = 40,
+    } = {}
+) {
+    if (!Array.isArray(bm25Hits) || !bm25Hits.length || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return [];
+    }
+
+    // 1. Build canonical alias lookup & collect visible scenes (strictly spoiler-gated by visibleArcs)
+    const aliasToCanon = new Map();
+    const entityMatchers = [];
+    const seenTerm = new Set();
+    for (const grp of Array.isArray(aliases) ? aliases : []) {
+        if (!Array.isArray(grp) || !grp.length) continue;
+        const canon = String(grp[0] || '').trim();
+        if (!canon) continue;
+        for (const raw of grp) {
+            const t = String(raw || '').trim();
+            if (!t) continue;
+            aliasToCanon.set(t.toLowerCase(), canon);
+            const tl = t.toLowerCase();
+            if (t.length >= 2 && !seenTerm.has(tl)) {
+                seenTerm.add(tl);
+                entityMatchers.push({ term: tl, canon });
+            }
+        }
+    }
+    const toCanon = (raw) => {
+        const s = String(raw || '').trim();
+        if (!s) return '';
+        return aliasToCanon.get(s.toLowerCase()) || s;
+    };
+
+    const sceneSet = new Set();
+    let maxVisibleOrder = 0;
+    const rawSceneEntities = new Map(); // node_id -> Map<canon, weight>
+    const arcScenesMap = new Map(); // arc_id -> node_id[]
+
+    const addSceneEnt = (nid, ent, w) => {
+        const c = toCanon(ent);
+        if (!c || c.length < 2) return;
+        let m = rawSceneEntities.get(nid);
+        if (!m) {
+            m = new Map();
+            rawSceneEntities.set(nid, m);
+        }
+        const prev = m.get(c) || 0;
+        if (w > prev) m.set(c, w);
+    };
+
+    // Also register arc/scene explicit characters & key_items into matchers for scene text scanning
+    for (const v of visibleArcs) {
+        const arc = v?.arc || {};
+        for (const ent of [...(arc.characters || []), ...(arc.key_items || [])]) {
+            const c = toCanon(ent);
+            const cl = c.toLowerCase();
+            if (c.length >= 2 && !seenTerm.has(cl)) {
+                seenTerm.add(cl);
+                entityMatchers.push({ term: cl, canon: c });
+            }
+        }
+        for (const sc of v?.scenes || []) {
+            for (const ent of [...(sc.characters || []), ...(sc.entities || []), ...(sc.key_items || [])]) {
+                const c = toCanon(ent);
+                const cl = c.toLowerCase();
+                if (c.length >= 2 && !seenTerm.has(cl)) {
+                    seenTerm.add(cl);
+                    entityMatchers.push({ term: cl, canon: c });
+                }
+            }
+        }
+    }
+
+    for (const v of visibleArcs) {
+        const arc = v?.arc || {};
+        const aid = String(arc.arc_id || '');
+        const arcEnts = [...(arc.characters || []), ...(arc.key_items || [])];
+        const orderedIds = [];
+        for (const sc of v?.scenes || []) {
+            const nid = String(sc.node_id || '');
+            if (!nid) continue;
+            sceneSet.add(nid);
+            orderedIds.push(nid);
+            const ord = Number(sc.order ?? arc.order ?? 0);
+            if (Number.isFinite(ord) && ord > maxVisibleOrder) maxVisibleOrder = ord;
+
+            // Direct scene metadata entities (strongest)
+            for (const ent of [...(sc.characters || []), ...(sc.entities || []), ...(sc.key_items || [])]) {
+                addSceneEnt(nid, ent, 2.5);
+            }
+            // Scene title & summary entity matches
+            const hay = `${sc.title || ''} ${sc.group_title || ''} ${sc.summary || ''}`.toLowerCase();
+            if (hay.trim()) {
+                for (const { term, canon } of entityMatchers) {
+                    if (hay.includes(term)) addSceneEnt(nid, canon, 2.0);
+                }
+            }
+            // Parent arc contextual entities (weaker tie so intra-arc links don't drown direct mentions)
+            for (const ent of arcEnts) {
+                addSceneEnt(nid, ent, 0.55);
+            }
+        }
+        if (aid && orderedIds.length > 1) arcScenesMap.set(aid, orderedIds);
+    }
+
+    // Filter seeds to visible scenes & build normalized personalization vector
+    const validSeeds = bm25Hits
+        .filter((h) => h && sceneSet.has(String(h.node_id || '')) && Number(h.score || 0) > 0)
+        .slice(0, Math.max(1, seedTopK));
+    if (!validSeeds.length) return [];
+
+    // 2. Build weighted undirected adjacency list (hub-dampened by entity document frequency)
+    const entDf = new Map();
+    for (const m of rawSceneEntities.values()) {
+        for (const c of m.keys()) entDf.set(c, (entDf.get(c) || 0) + 1);
+    }
+
+    const adj = new Map(); // nodeKey -> Map<neighborKey, weight>
+    const addEdge = (u, v, w) => {
+        if (!u || !v || u === v || !(w > 0)) return;
+        let mu = adj.get(u);
+        if (!mu) { mu = new Map(); adj.set(u, mu); }
+        mu.set(v, (mu.get(v) || 0) + w);
+        let mv = adj.get(v);
+        if (!mv) { mv = new Map(); adj.set(v, mv); }
+        mv.set(u, (mv.get(u) || 0) + w);
+    };
+
+    for (const [nid, entMap] of rawSceneEntities.entries()) {
+        const sKey = `s:${nid}`;
+        for (const [canon, baseW] of entMap.entries()) {
+            const df = entDf.get(canon) || 1;
+            const idfDamp = 1 / Math.log2(2 + df);
+            addEdge(sKey, `e:${canon}`, baseW * idfDamp);
+        }
+    }
+
+    // Optional entity-entity triples from graph.json (strictly spoiler-gated by reveal_order)
+    for (const edge of Array.isArray(graphEdges) ? graphEdges : []) {
+        if (!edge) continue;
+        const rev = Number(edge.reveal_order);
+        if (Number.isFinite(rev) && rev > 0 && maxVisibleOrder > 0 && rev > maxVisibleOrder) continue;
+        const sCanon = toCanon(edge.s);
+        const oCanon = toCanon(edge.o);
+        if (!sCanon || !oCanon || sCanon === oCanon) continue;
+        const w = Math.min(5, Math.max(0.5, Number(edge.w || 1))) * 1.2;
+        addEdge(`e:${sCanon}`, `e:${oCanon}`, w);
+    }
+
+    // Gentle adjacent-scene narrative continuity edges within the same arc
+    for (const ids of arcScenesMap.values()) {
+        for (let i = 0; i + 1 < ids.length; i++) {
+            addEdge(`s:${ids[i]}`, `s:${ids[i + 1]}`, 0.4);
+        }
+    }
+
+    // Precompute outgoing weight sums
+    const outSum = new Map();
+    for (const [u, nbrs] of adj.entries()) {
+        let s = 0;
+        for (const w of nbrs.values()) s += w;
+        if (s > 0) outSum.set(u, s);
+    }
+
+    // 3. Initialize personalization vector from BM25 scores (power-scaled to sharpen top anchors)
+    const pVec = new Map();
+    const seedIdSet = new Set();
+    let pSum = 0;
+    for (const h of validSeeds) {
+        const nid = String(h.node_id);
+        seedIdSet.add(nid);
+        const k = `s:${nid}`;
+        const pw = Math.pow(Number(h.score || 0), 1.2);
+        pVec.set(k, (pVec.get(k) || 0) + pw);
+        pSum += pw;
+    }
+    if (!(pSum > 0)) return [];
+    for (const [k, v] of pVec.entries()) pVec.set(k, v / pSum);
+
+    // 4. Power iteration: r_{t+1} = alpha * p + (1 - alpha) * P^T r_t
+    let rank = new Map(pVec);
+    const keep = 1 - alpha;
+    const iters = Math.min(Math.max(Math.floor(Number(iterations) || 15), 3), 30);
+    for (let it = 0; it < iters; it++) {
+        const next = new Map();
+        for (const [k, pv] of pVec.entries()) next.set(k, alpha * pv);
+        let danglingMass = 0;
+        for (const [u, rv] of rank.entries()) {
+            if (!(rv > 1e-12)) continue;
+            const denom = outSum.get(u);
+            if (!denom) {
+                danglingMass += rv;
+                continue;
+            }
+            const nbrs = adj.get(u);
+            const scale = (keep * rv) / denom;
+            for (const [v, w] of nbrs.entries()) {
+                next.set(v, (next.get(v) || 0) + scale * w);
+            }
+        }
+        if (danglingMass > 0) {
+            for (const [k, pv] of pVec.entries()) {
+                next.set(k, (next.get(k) || 0) + keep * danglingMass * pv);
+            }
+        }
+        rank = next;
+    }
+
+    // 5. Extract ranked Scene nodes
+    const out = [];
+    for (const [k, score] of rank.entries()) {
+        if (!k.startsWith('s:') || !(score > 0)) continue;
+        const nid = k.slice(2);
+        if (!sceneSet.has(nid)) continue;
+        out.push({
+            node_id: nid,
+            score,
+            isMultiHop: !seedIdSet.has(nid),
+        });
+    }
+    out.sort((a, b) => b.score - a.score);
+    return out.slice(0, Math.max(1, limit));
+}
+
 export async function runDecisionPoolSearch(
     rawQuery,
     visibleArcs,
@@ -1124,6 +1358,9 @@ export async function runDecisionPoolSearch(
         decisionModel = '',
         aliases = [],
         grepHits = [],
+        bm25Hits = [],
+        graphEdges = [],
+        usePprFastPath = true,
         limit = 10,
         maxPerArc = 2,
         signal = null,
@@ -1144,7 +1381,133 @@ export async function runDecisionPoolSearch(
     const keyToks = new Array(keys.length).fill(0);
     let totalTokens = 0;
 
-    // Shot 1: parallel noul across pools
+    const poolOfArc = new Map();
+    for (const p of pools) {
+        for (const v of p.entries) poolOfArc.set(String(v.arc.arc_id), p.name);
+    }
+    const sceneLookup = new Map();
+    for (const v of visibleArcs) {
+        for (const sc of v.scenes || []) sceneLookup.set(String(sc.node_id), { arc: v.arc, sc });
+    }
+
+    // Fast 1-Shot Path: BM25 + BM25-seeded PPR parallel union (NO RRF) -> direct Decision score
+    const validBm25 = Array.isArray(bm25Hits)
+        ? bm25Hits.filter((h) => h && sceneLookup.has(String(h.node_id || '')) && Number(h.score || 0) > 0)
+        : [];
+    if (usePprFastPath && validBm25.length > 0) {
+        const [bm25Branch, pprBranch] = await Promise.all([
+            Promise.resolve(validBm25.slice(0, 30)),
+            Promise.resolve(runBm25SeededPprSearch(validBm25, visibleArcs, {
+                aliases,
+                graphEdges,
+                seedTopK: 15,
+                alpha: 0.25,
+                iterations: 15,
+                limit: 48,
+            })),
+        ]);
+
+        const fastCandMap = new Map();
+        const addFastCand = (nid, source, grepMeta = null) => {
+            const found = sceneLookup.get(nid);
+            if (!found) return false;
+            const existing = fastCandMap.get(nid);
+            if (existing) {
+                if (!existing.sources.includes(source)) existing.sources.push(source);
+                if (grepMeta && !existing.grepMeta) {
+                    const snippet = String(grepMeta.snippet || '').slice(0, 120);
+                    existing.grepMeta = grepMeta;
+                    existing.grepNote = snippet ? `[正文命中:${snippet.slice(0, 48)}]` : '[正文命中]';
+                }
+                return false;
+            }
+            const snippet = grepMeta ? String(grepMeta.snippet || '').slice(0, 120) : '';
+            fastCandMap.set(nid, {
+                node_id: nid,
+                arc: found.arc,
+                sc: found.sc,
+                text: buildSceneObiText(found.arc, found.sc),
+                grepNote: grepMeta ? (snippet ? `[正文命中:${snippet.slice(0, 48)}]` : '[正文命中]') : '',
+                grepMeta,
+                sources: [source],
+            });
+            return true;
+        };
+
+        // Direct union deduplication without RRF: Grep anchors + BM25 direct + PPR multi-hop
+        for (const gh of (Array.isArray(grepHits) ? grepHits : []).slice(0, 16)) {
+            addFastCand(String(gh?.node_id || ''), 'grep', gh);
+        }
+        for (const bh of bm25Branch.slice(0, 28)) {
+            addFastCand(String(bh.node_id), 'bm25');
+        }
+        // Prioritize novel multi-hop PPR discoveries first, then top overall PPR nodes
+        const pprNovel = pprBranch.filter((x) => x.isMultiHop);
+        const pprRest = pprBranch.filter((x) => !x.isMultiHop);
+        let pprAdded = 0;
+        for (const ph of [...pprNovel, ...pprRest]) {
+            if (fastCandMap.size >= 72 || pprAdded >= 28) break;
+            if (addFastCand(String(ph.node_id), 'ppr')) pprAdded += 1;
+        }
+
+        if (fastCandMap.size >= 3) {
+            // Order candidates chronologically so Decision sees coherent narrative context
+            const fastCandidates = [...fastCandMap.values()]
+                .slice(0, 72)
+                .sort((a, b) => Number(a.sc.order ?? a.arc.order ?? 0) - Number(b.sc.order ?? b.arc.order ?? 0));
+
+            const kIdx = rot % keys.length;
+            const scLines = [
+                `用户查询：${q}`,
+                aliasHint,
+                '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
+                '',
+            ];
+            const scQs = {};
+            fastCandidates.forEach((c, i) => {
+                scLines.push(`[S${i}] ${c.text.slice(0, 360)}${c.grepNote ? ' | ' + c.grepNote : ''}`);
+                scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
+            });
+            const rDirect = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
+                apiKey: keys[kIdx],
+                fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                decisionBase,
+                decisionModel,
+                signal,
+            });
+            totalTokens += Number(rDirect?.usage?.total_input_tokens || 0);
+            const ansDirect = rDirect?.answers || {};
+
+            const scoredFast = fastCandidates
+                .map((c, i) => {
+                    const sc = Number(ansDirect[`s_${i}`]?.score || 0);
+                    return {
+                        node_id: c.node_id,
+                        arc_id: c.arc.arc_id,
+                        order: c.sc.order ?? c.arc.order ?? null,
+                        text: c.text,
+                        _rrf: { sources: [...new Set([...c.sources, 'decision'])], rerankScore: sc, score: sc },
+                        _grep: c.grepMeta || null,
+                        _score: sc,
+                    };
+                })
+                .sort((a, b) => b._score - a._score);
+
+            const finalFast = applyMaxPerArc(scoredFast, cap, maxPerArc, poolOfArc);
+            return {
+                took_ms: Date.now() - t0,
+                candidates: finalFast,
+                vectorStatus: decisionModel || DEFAULT_DECISION_MODEL,
+                rerankStatus: 'decision-ppr-score',
+                bm25Hits: validBm25.length,
+                pprHits: pprBranch.length,
+                grepHits: Array.isArray(grepHits) ? grepHits.length : 0,
+                inputTokens: totalTokens,
+            };
+        }
+    }
+
+    // Fallback Shot 1: parallel noul across pools (when BM25 has no lexical seeds)
     const poolResults = await Promise.all(
         pools.map(async (pool, idx) => {
             const kIdx = (idx + rot) % keys.length;
@@ -1175,14 +1538,6 @@ export async function runDecisionPoolSearch(
     );
 
     const arcEntryMap = new Map(visibleArcs.map((v) => [String(v.arc.arc_id), v]));
-    const poolOfArc = new Map();
-    for (const p of pools) {
-        for (const v of p.entries) poolOfArc.set(String(v.arc.arc_id), p.name);
-    }
-    const sceneLookup = new Map();
-    for (const v of visibleArcs) {
-        for (const sc of v.scenes || []) sceneLookup.set(String(sc.node_id), { arc: v.arc, sc });
-    }
 
     const candMap = new Map();
     // 1. Guaranteed slots for top grep hits (capped at 18 so they never crowd out pool picks)
