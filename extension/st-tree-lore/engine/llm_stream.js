@@ -12,6 +12,15 @@
  *
  * Errors carry `.status` (HTTP code) and `.retryAfterMs` when the server sent Retry-After.
  */
+// Replace unpaired UTF-16 surrogates (e.g. from .slice() splitting an emoji) so strict JSON parsers never return HTTP 400.
+function safeJsonStringify(value) {
+    return JSON.stringify(value, (_k, v) => {
+        if (typeof v !== 'string') return v;
+        if (typeof v.toWellFormed === 'function') return v.toWellFormed();
+        return v.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+    });
+}
+
 export async function postChatCompletion({ url, key, body, stream = true, idleMs = 90000, totalMs = 60000, signal = null, onDelta = null }) {
     const effectiveTotalMs = Number(totalMs) > 0 ? Number(totalMs) : 60000;
     const attemptOnce = async (useStream) => {
@@ -50,7 +59,7 @@ export async function postChatCompletion({ url, key, body, stream = true, idleMs
                     Accept: useStream ? 'text/event-stream, application/json' : 'application/json',
                     Authorization: `Bearer ${key}`,
                 },
-                body: JSON.stringify(reqBody),
+                body: safeJsonStringify(reqBody),
                 signal: ctrl.signal,
             });
             if (!resp.ok) {

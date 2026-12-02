@@ -745,6 +745,15 @@ export function resolveRerankEndpoint(rawBase) {
 }
 
 // Cross-Encoder Rerank gateway (zero host/CSRF headers, same-origin key isolation, abortable 30s timeout)
+// Replace unpaired UTF-16 surrogates (e.g. from .slice() splitting an emoji) so strict JSON parsers never return HTTP 400.
+function safeJsonStringify(value) {
+    return JSON.stringify(value, (_k, v) => {
+        if (typeof v !== 'string') return v;
+        if (typeof v.toWellFormed === 'function') return v.toWellFormed();
+        return v.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, '\uFFFD');
+    });
+}
+
 export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 30000 } = {}) {
     const q = String(query || '').trim();
     const docs = Array.isArray(documents) ? documents.map((d) => String(d ?? '').trim().slice(0, 2000)) : [];
@@ -793,7 +802,7 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${apiKey}`,
             },
-            body: JSON.stringify({ model, query: q, documents: docs, return_documents: false }),
+            body: safeJsonStringify({ model, query: q, documents: docs, return_documents: false }),
             signal: controller.signal,
         });
         const rawText = await res.text();
@@ -867,7 +876,7 @@ export async function requestTocEmbeddings(texts, embedCfg = {}, { signal = null
                 'Content-Type': 'application/json',
                 Authorization: `Bearer ${apiKey}`,
             },
-            body: JSON.stringify({ model, input: list }),
+            body: safeJsonStringify({ model, input: list }),
             signal: signal || undefined,
         });
         if (!res.ok) {
@@ -1069,7 +1078,7 @@ export async function requestGeminiDecisions(
 
     const url = String(decisionBase || '').trim() || DEFAULT_DECISION_ENDPOINT;
     const model = String(decisionModel || '').trim() || DEFAULT_DECISION_MODEL;
-    const body = JSON.stringify({ model, input: sharedInput, questions });
+    const body = safeJsonStringify({ model, input: sharedInput, questions });
     const now = Date.now();
 
     // Try only keys not currently in 429 cooldown; fail fast so caller can fall back to chunked-rerank immediately
