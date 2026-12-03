@@ -724,6 +724,7 @@ export function createBrowserTreeAgent(pack) {
                         decisionModel: apiCfg.decisionModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
+                        bm25Hits,
                         limit: 22,
                         signal,
                     });
@@ -750,6 +751,7 @@ export function createBrowserTreeAgent(pack) {
                         rerankModel: apiCfg.rerankModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
+                        bm25Hits,
                         limit: 22,
                         signal,
                     });
@@ -1131,6 +1133,7 @@ export function createBrowserTreeAgent(pack) {
                     fastGrepHits.push({ node_id: h.node_id, score: h.score || 1, snippet: h.snippet || '', cameo: h.cameo || false });
                 }
             }
+            const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
             let tryChunked = fastEngine === 'chunked-rerank';
             if (fastEngine === 'decision') {
                 try {
@@ -1140,6 +1143,7 @@ export function createBrowserTreeAgent(pack) {
                         decisionModel: apiCfg.decisionModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
+                        bm25Hits: fastBm25Hits,
                         limit: cap,
                         signal,
                     });
@@ -1162,6 +1166,7 @@ export function createBrowserTreeAgent(pack) {
                         rerankModel: apiCfg.rerankModel,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
+                        bm25Hits: fastBm25Hits,
                         limit: cap,
                         signal,
                     });
@@ -1547,7 +1552,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                     text:
                         shown
                             .map(({ arc, scenes }) => {
-                                const castStr = (arc.characters || []).length ? ` | 人物:${arc.characters.slice(0, 8).join('、')}` : '';
+                                const castStr = (arc.characters || []).length ? ` | 人物:${arc.characters.join('、')}` : '';
                                 return `- [${arc.arc_id}] (${arc.series || arc.category}${arc.order != null ? '·序' + arc.order : ''}) 《${arc.title}》 (${scenes.length}幕${castStr}): ${arc.description || ''}`;
                             })
                             .join('\n') || '无匹配篇章',
@@ -1556,7 +1561,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 };
             }
             if (fnName === 'get_arc_scenes') {
-                const ids = (Array.isArray(args?.arc_ids) ? args.arc_ids : []).map(String).slice(0, 5);
+                const ids = (Array.isArray(args?.arc_ids) ? args.arc_ids : []).map(String).slice(0, 12);
                 const hitArcs = [];
                 const hitNodes = [];
                 const text = ids

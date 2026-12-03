@@ -3234,6 +3234,56 @@ async function testMcpAndBrowserEngine() {
         });
         assert.strictEqual(chunkOut.candidates[0]?.node_id, 's2', 'runChunkedRerankSearch must rank highest-scoring scene #1');
         assert.strictEqual(chunkOut.vectorStatus, 'chunked-rerank');
+
+        // 5n) SubQ SystemOne compatibility (single-pool <=120 arcs, Bearer auth, state field) & large-arc climax preservation (>8 scenes)
+        let subqShot1 = 0;
+        let subqShot2 = 0;
+        let subqSawScene17 = false;
+        const bigArc = {
+          arc: { arc_id: 'big1', category: '主线', title: '主线第15章《希岸深渊》', characters: ['欧菲露妮'], description: '乐园计划终局' },
+          scenes: Array.from({ length: 20 }, (_, i) => ({
+            node_id: `b_${i + 1}`,
+            title: i === 16 ? '欧菲露妮的告别与遗忘' : `过渡幕${i + 1}`,
+            summary: i === 16 ? '欧菲露妮把自己留在希岸空间' : '常规推进',
+            order: i + 1,
+          })),
+        };
+        globalThis.fetch = async (url, init = {}) => {
+          assert.strictEqual(String(url), 'https://api.subq.ai/v1/systemone', 'SubQ base URL must resolve to /v1/systemone');
+          assert.strictEqual(init.headers?.Authorization, 'Bearer sk-subq-test', 'SubQ must send Bearer auth header');
+          const body = JSON.parse(String(init.body || '{}'));
+          assert.strictEqual(typeof body.state, 'string', 'SubQ payload must use state instead of input');
+          const qKeys = Object.keys(body.questions || {});
+          const answers = {};
+          if (qKeys.some((k) => k.startsWith('a_'))) {
+            subqShot1 += 1;
+            for (const k of qKeys) {
+              assert(body.questions[k].criteria?.true && body.questions[k].criteria?.false, 'SubQ noul must include criteria');
+              answers[k] = { type: 'noul', noul: 0.9 };
+            }
+          } else {
+            subqShot2 += 1;
+            if (body.state.includes('欧菲露妮的告别与遗忘')) subqSawScene17 = true;
+            for (const k of qKeys) {
+              const idx = Number(k.slice(2));
+              const m = body.state.match(new RegExp(`\\[S${idx}\\][^\\n]*`));
+              const isClimax = m && m[0].includes('欧菲露妮的告别与遗忘');
+              answers[k] = { type: 'score', score: isClimax ? 2.9 : 0.2 };
+            }
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 320, output_tokens: 0 } }) };
+        };
+        const subqOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'subq-snap-1.2',
+          limit: 5,
+        });
+        assert.strictEqual(subqShot1, 1, 'SubQ with <=120 arcs must use single unpooled Shot 1');
+        assert.strictEqual(subqShot2, 1, 'SubQ must run 1 Shot 2 scoring call');
+        assert.strictEqual(subqSawScene17, true, 'Large-arc scene #17/20 must NOT be truncated away in Shot 2');
+        assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
+        assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
       } finally {
         globalThis.fetch = origFetch;
       }

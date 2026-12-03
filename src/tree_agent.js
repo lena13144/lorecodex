@@ -489,6 +489,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const bm25fIdx = getBm25fIndex(retrieval);
     const signals = bm25fIdx.extractQuerySignals(q, '', { expandAliases: grepEngine.expandAliases });
     const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 18, cameoBoost: false });
+    const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
 
     // Fast zero-vector engines: Gemini Decision (with instant failover to chunked-rerank on 429)
     const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
@@ -507,6 +508,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits,
+          bm25Hits: fastBm25Hits,
           limit: cap,
         });
         if (decRes.candidates.length) {
@@ -528,6 +530,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankModel: effectiveCfg.rerankModel,
           aliases: corpusConfig.aliases || [],
           grepHits,
+          bm25Hits: fastBm25Hits,
           limit: cap,
         });
         if (rrRes.candidates.length) {
@@ -771,7 +774,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         const toneStr = (arc.tone_tags || []).length ? ` | 氛围:${arc.tone_tags.slice(0, 2).join(',')}` : '';
         const keyStr = keyPreview ? ` | 节选:${keyPreview}` : '';
         rows.push(
-          `[${arc.arc_id}] ${orderStr}${arc.title} | 人物:${(arc.characters || []).slice(0, 5).join(',')}${toneStr}${keyStr}${hitSceneNote} | ${String(arc.description || '').slice(0, 48)}`
+          `[${arc.arc_id}] ${orderStr}${arc.title} | 人物:${(arc.characters || []).join(',')}${toneStr}${keyStr}${hitSceneNote} | ${String(arc.description || '')}`
         );
       }
 
@@ -795,7 +798,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
 
     if (name === 'get_arc_scenes') {
       const rawAids = args?.arc_ids ?? args?.arc_id ?? [];
-      const aids = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean).slice(0, 5);
+      const aids = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean).slice(0, 12);
       const out = [];
       let sceneCount = 0;
 
@@ -1531,6 +1534,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           decisionModel: effectiveCfg.decisionModel,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
+          bm25Hits,
           limit: 22,
         });
         if (fastRes.candidates.length) {
@@ -1557,6 +1561,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankModel: effectiveCfg.rerankModel,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
+          bm25Hits,
           limit: 22,
         });
         if (fastRes.candidates.length) {
