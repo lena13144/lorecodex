@@ -730,8 +730,10 @@ with zipfile.ZipFile(epub_path, "w") as zf:
         {
           scene_summaries: {
             [firstSceneId]: {
+              title: '星港会合与坐标确认',
               summary: '林岚与零七在星港会合，确认遗失档案的坐标。',
               characters: ['林岚', '零七'],
+              tone_tags: ['权谋/悬疑', '轻松撒娇'],
               keywords: ['星港', '坐标'],
             },
           },
@@ -771,6 +773,16 @@ with zipfile.ZipFile(epub_path, "w") as zf:
       packedObj.indexData.arcs[0].scenes[0].chars,
       String(JSON.parse(fs.readFileSync(path.join(outDir, 'epub-smoke', 'tree_texts.json'), 'utf8'))[firstSceneId].text).length,
       'pack_lorepack must count chars from the text inside each tree_texts record'
+    );
+    assert.strictEqual(packedObj.indexData.arcs[0].scenes[0].title, '星港会合与坐标确认', 'pack_lorepack must apply scene title');
+    assert.deepStrictEqual(
+      packedObj.indexData.arcs[0].scenes[0].tone_tags,
+      ['权谋/悬疑', '温情/日常'],
+      'pack_lorepack must normalize scene tone_tags to canonical vocabulary'
+    );
+    assert(
+      Array.isArray(packedObj.indexData.arcs[0].tone_tags) && packedObj.indexData.arcs[0].tone_tags.includes('权谋/悬疑'),
+      'pack_lorepack must aggregate scene tone_tags to arc level'
     );
 
     // Index-only .loreindex.json export (Python + JS) & cross-edition anchor hydration test

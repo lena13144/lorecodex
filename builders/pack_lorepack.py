@@ -16,12 +16,59 @@ Usage:
 """
 
 import argparse
+import collections
 import datetime
 import json
 import os
+import re
 import secrets
 import sys
 import unicodedata
+
+ALLOWED_TONE_TAGS = (
+    "战斗/危机",
+    "温情/日常",
+    "心理/独白",
+    "权谋/悬疑",
+    "设定/档案",
+    "叙事/剧情",
+)
+_TONE_TAG_KEYWORDS = (
+    ("战斗/危机", ("战斗", "危机", "打斗", "交锋", "激战", "追杀", "遇袭", "生死", "斗法")),
+    ("温情/日常", ("温情", "日常", "温馨", "休闲", "治愈", "相处", "轻松", "欢快", "撒娇", "发糖")),
+    ("心理/独白", ("心理", "独白", "内心", "回忆", "情感", "情绪", "纠葛", "纠结", "迷惘", "感伤", "暧昧", "悲伤", "告别")),
+    ("权谋/悬疑", ("权谋", "悬疑", "阴谋", "暗流", "谜团", "揭秘", "推理", "秘密", "密谋", "侦查", "诡秘")),
+    ("设定/档案", ("设定", "档案", "世界观", "背景", "资料", "科普", "说明", "介绍")),
+    ("叙事/剧情", ("叙事", "剧情", "主线", "推进", "过渡", "转折", "发展")),
+)
+
+
+def normalize_tone_tags(raw, fallback=None, limit=2):
+    raw_items = [raw] if isinstance(raw, str) else (list(raw) if isinstance(raw, (list, tuple, set)) else [])
+    items = []
+    for entry in raw_items:
+        text = str(entry or "").strip()
+        if not text:
+            continue
+        for part in re.split(r"[,，、;；|]+", text):
+            p = part.strip()
+            if p:
+                items.append(p)
+    out = []
+    for s in items:
+        matched = s if s in ALLOWED_TONE_TAGS else None
+        if not matched:
+            for canon, kws in _TONE_TAG_KEYWORDS:
+                if any(k in s for k in kws):
+                    matched = canon
+                    break
+        if matched and matched not in out:
+            out.append(matched)
+            if len(out) >= limit:
+                break
+    if not out and fallback:
+        return normalize_tone_tags(fallback, fallback=None, limit=limit)
+    return out[:limit]
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -125,7 +172,7 @@ def _glossary_head(item):
     return item.strip().lstrip("- ").lower()
 
 
-def merge_glossary(existing, incoming, max_items=80):
+def merge_glossary(existing, incoming, max_items=0):
     """Merge by term head (the text before "："); a longer definition replaces a shorter one."""
     out, head_idx = [], {}
     for item in glossary_to_list(existing) + glossary_to_list(incoming):
@@ -138,7 +185,7 @@ def merge_glossary(existing, incoming, max_items=80):
             continue
         head_idx[h] = len(out)
         out.append(item)
-    return out[:max_items]
+    return out[:max_items] if max_items and max_items > 0 else out
 
 
 def scene_text(texts_data, nid):
@@ -179,6 +226,8 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                     arc_updated_desc = True
                 if isinstance(val.get("characters"), list):
                     arc["characters"] = [str(x).strip() for x in val["characters"] if str(x).strip()]
+                if val.get("tone_tags"):
+                    arc["tone_tags"] = normalize_tone_tags(val.get("tone_tags"), fallback=arc.get("tone_tags"), limit=3)
                 arc_hits += 1
         if arc_updated_desc:
             arc["_llm_desc"] = True
@@ -194,6 +243,8 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                     sc["_llm_done"] = True
                     scene_hits += 1
                 elif isinstance(val, dict):
+                    if str(val.get("title") or "").strip():
+                        sc["title"] = str(val["title"]).strip()
                     if str(val.get("summary") or "").strip():
                         sc["summary"] = str(val["summary"]).strip()
                         sc["_llm_done"] = True
@@ -201,17 +252,24 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                         sc["characters"] = [str(x).strip() for x in val["characters"] if str(x).strip()]
                     if isinstance(val.get("keywords"), list):
                         sc["keywords"] = [str(x).strip() for x in val["keywords"] if str(x).strip()]
+                    if val.get("tone_tags"):
+                        sc["tone_tags"] = normalize_tone_tags(val.get("tone_tags"), fallback=sc.get("tone_tags"), limit=2)
                     scene_hits += 1
             if not sc.get("_llm_done"):
                 all_done = False
 
         scene_chars = []
+        tone_counter = collections.Counter()
         for sc in scenes:
             for c in sc.get("characters") or []:
                 if c not in scene_chars:
                     scene_chars.append(c)
+            for t in normalize_tone_tags(sc.get("tone_tags"), limit=2):
+                tone_counter[t] += 1
         if scene_chars and not (isinstance(arc_updates.get(aid), dict) and arc_updates[aid].get("characters")):
-            arc["characters"] = list(dict.fromkeys(scene_chars + list(arc.get("characters") or [])))[:8]
+            arc["characters"] = list(dict.fromkeys(scene_chars + list(arc.get("characters") or [])))
+        if tone_counter and not (isinstance(arc_updates.get(aid), dict) and arc_updates[aid].get("tone_tags")):
+            arc["tone_tags"] = [k for k, _ in tone_counter.most_common(3)]
 
         if all_done and scenes:
             if len(scenes) == 1:
@@ -221,7 +279,9 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                 if aid not in arc_updates:
                     arc["description"] = str(scenes[0].get("summary") or "").strip() or arc.get("description", "")
                     if scenes[0].get("characters"):
-                        arc["characters"] = list(scenes[0]["characters"])[:8]
+                        arc["characters"] = list(scenes[0]["characters"])
+                    if scenes[0].get("tone_tags"):
+                        arc["tone_tags"] = list(scenes[0]["tone_tags"])
             elif (arc_updated_desc or arc.get("_llm_desc") or arc.get("_llm_done")) and str(arc.get("description") or "").strip():
                 arc["_llm_done"] = True
                 arc.pop("_llm_desc", None)
