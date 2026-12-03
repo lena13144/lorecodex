@@ -78,6 +78,7 @@ const defaultCfg = {
   decisionModel: 'gemini-decision-1',
   fastEngine: 'auto',
   customRetrievalPrompt: '',
+  retrievalLimits: {},
   maxTokens: null,
   temperature: null,
   reasoningEffort: null,
@@ -266,6 +267,16 @@ function applyCfgPatch(target, patch) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }
+  }
+  if (patch.retrievalLimits && typeof patch.retrievalLimits === 'object' && !Array.isArray(patch.retrievalLimits)) {
+    const clean = {};
+    for (const k of ['decisionBatchSize', 'shot2Budget', 'maxPerArc', 'maxReadScenes', 'maxExpandArcs', 'timelineMaxChars', 'rerankDocMaxChars']) {
+      if (patch.retrievalLimits[k] !== undefined && patch.retrievalLimits[k] !== '' && patch.retrievalLimits[k] !== null) {
+        const n = Number(patch.retrievalLimits[k]);
+        if (Number.isFinite(n) && n >= 0) clean[k] = Math.floor(n);
+      }
+    }
+    target.retrievalLimits = clean;
   }
   if (typeof patch.decisionKeys === 'string') {
     const dk = patch.decisionKeys.trim();

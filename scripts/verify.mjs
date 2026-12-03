@@ -3249,8 +3249,8 @@ async function testMcpAndBrowserEngine() {
           })),
         };
         globalThis.fetch = async (url, init = {}) => {
-          assert.strictEqual(String(url), 'https://api.subq.ai/v1/systemone', 'SubQ base URL must resolve to /v1/systemone');
-          assert.strictEqual(init.headers?.Authorization, 'Bearer sk-subq-test', 'SubQ must send Bearer auth header');
+          assert(String(url).endsWith('/v1/systemone'), 'SystemOne base URL must resolve to /v1/systemone');
+          assert(String(init.headers?.Authorization || '').startsWith('Bearer sk-'), 'Custom/SystemOne key must send Bearer auth header');
           const body = JSON.parse(String(init.body || '{}'));
           assert.strictEqual(typeof body.state, 'string', 'SubQ payload must use state instead of input');
           const qKeys = Object.keys(body.questions || {});
@@ -3284,6 +3284,20 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(subqSawScene17, true, 'Large-arc scene #17/20 must NOT be truncated away in Shot 2');
         assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
         assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
+
+        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 120), Infinity, '0 must resolve to Infinity (unlimited)');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 120), Infinity, '"0" must resolve to Infinity');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 120), 250, 'custom positive limit must be preserved verbatim');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 120), 120, 'blank must fall back to default');
+        const unlimOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://custom-relay.example.com/v1/systemone',
+          decisionKeys: 'sk-custom-test',
+          decisionModel: 'custom-decision-v2',
+          retrievalLimits: { decisionBatchSize: 0, shot2Budget: 0, maxPerArc: 0 },
+          limit: 6,
+        });
+        assert.strictEqual(unlimOut.candidates.length, 6, 'maxPerArc=0 must allow all 6 scenes from the same arc without capping');
       } finally {
         globalThis.fetch = origFetch;
       }

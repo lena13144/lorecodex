@@ -140,6 +140,7 @@ async function getLocalApiConfig(be) {
     decisionModel: cfg.decisionModel || 'gemini-decision-1',
     fastEngine: cfg.fastEngine || 'auto',
     customRetrievalPrompt: cfg.customRetrievalPrompt || '',
+    retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
     retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
     maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
     temperature: parseOptionalTemp(cfg.temperature),
@@ -438,6 +439,9 @@ export async function saveConfig(patch) {
     decisionModel: patch.decisionModel !== undefined ? String(patch.decisionModel).trim() : cur.decisionModel || 'gemini-decision-1',
     fastEngine: patch.fastEngine !== undefined ? String(patch.fastEngine).trim() : cur.fastEngine || 'auto',
     customRetrievalPrompt: patch.customRetrievalPrompt !== undefined ? String(patch.customRetrievalPrompt).trim() : cur.customRetrievalPrompt || '',
+    retrievalLimits: patch.retrievalLimits !== undefined
+      ? (patch.retrievalLimits && typeof patch.retrievalLimits === 'object' ? patch.retrievalLimits : {})
+      : (cur.retrievalLimits && typeof cur.retrievalLimits === 'object' ? cur.retrievalLimits : {}),
   };
   await be.idbSetMeta('local_api_config', next);
   return {

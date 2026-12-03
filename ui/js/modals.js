@@ -542,12 +542,12 @@ export async function openSettingsModal() {
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
-                <label class="fld">Decision 模型名（默认 gemini-decision-1）</label>
+                <label class="fld">Decision 模型名（支持任意决策模型，如 gemini-decision-1 / subq-snap-1.2）</label>
                 <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
               </div>
               <div class="fld-group">
-                <label class="fld">Decision Endpoint（留空走官方地址）</label>
-                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://generativelanguage.googleapis.com/v1beta/decisions" />
+                <label class="fld">Decision Endpoint（支持任意兼容端点/中转，留空走默认）</label>
+                <input id="cfgDecisionBase" type="text" value="${esc(cfg.decisionBase || '')}" placeholder="https://api.subq.ai/v1/systemone 或自定义端点" />
               </div>
             </div>
             <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
@@ -573,6 +573,46 @@ export async function openSettingsModal() {
 （你上方填写的自定义指令将附加在末尾，并在不破坏上述工具核实与 JSON 协议的前提下优先遵循）`)}</pre>
               </details>
             </div>
+            <details style="margin-top:8px;padding-top:8px;border-top:1px dashed var(--rule);">
+              <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">高级限制选项（默认留空沿用默认值 · 填 0 表示不限制，按所填原样生效）</summary>
+              <div style="font-size:11px;color:var(--ink-2);margin:6px 0 8px;line-height:1.5;">
+                展开此区默认你清楚所选模型与接口的上下文/协议边界；系统不会在后台静默改写或强行压低你填的值。
+              </div>
+              <div class="fld-row-2">
+                <div class="fld-group">
+                  <label class="fld">Decision 单批卷数（默认 120 · 0=不分池全量一次送入）</label>
+                  <input id="cfgLimDecisionBatch" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.decisionBatchSize ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                </div>
+                <div class="fld-group">
+                  <label class="fld">Shot 2 候选幕预算（默认 112/150 · 0=不限制）</label>
+                  <input id="cfgLimShot2Budget" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.shot2Budget ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                </div>
+              </div>
+              <div class="fld-row-2">
+                <div class="fld-group">
+                  <label class="fld">单卷最多入选幕数（默认 4 · 0=不限制单卷上限）</label>
+                  <input id="cfgLimMaxPerArc" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.maxPerArc ?? '')}" placeholder="留空默认 4（填 0 纯按相关度排序）" />
+                </div>
+                <div class="fld-group">
+                  <label class="fld">Agent 单次 read_scene 幕数（默认 10 · 0=不限制）</label>
+                  <input id="cfgLimMaxReadScenes" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.maxReadScenes ?? '')}" placeholder="留空默认 10（大上下文模型可调高）" />
+                </div>
+              </div>
+              <div class="fld-row-2">
+                <div class="fld-group">
+                  <label class="fld">Agent 单次展开卷数（默认 12 · 0=不限制）</label>
+                  <input id="cfgLimMaxExpandArcs" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.maxExpandArcs ?? '')}" placeholder="留空默认 12" />
+                </div>
+                <div class="fld-group">
+                  <label class="fld">角色时间线字符上限（默认 32000 · 0=不截断全量）</label>
+                  <input id="cfgLimTimelineChars" type="number" min="0" step="1000" value="${esc(cfg.retrievalLimits?.timelineMaxChars ?? '')}" placeholder="留空默认 32000" />
+                </div>
+              </div>
+              <div class="fld-group">
+                <label class="fld">Rerank 单文档字符上限（默认 2000 · 0=不截断）</label>
+                <input id="cfgLimRerankDocChars" type="number" min="0" step="500" value="${esc(cfg.retrievalLimits?.rerankDocMaxChars ?? '')}" placeholder="留空默认 2000（适配小窗口如 BGE-M3；长窗口可调高或填 0）" />
+              </div>
+            </details>
           </div>
         </details>
         <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px dashed var(--line);border-radius:6px;margin-top:4px;">
@@ -669,6 +709,25 @@ export async function openSettingsModal() {
           decisionModel: ($('#cfgDecisionModel')?.value || 'gemini-decision-1').trim(),
           decisionBase: ($('#cfgDecisionBase')?.value || '').trim(),
           customRetrievalPrompt: ($('#cfgCustomRetrievalPrompt')?.value || '').trim(),
+          retrievalLimits: (() => {
+            const out = {};
+            const map = [
+              ['decisionBatchSize', '#cfgLimDecisionBatch'],
+              ['shot2Budget', '#cfgLimShot2Budget'],
+              ['maxPerArc', '#cfgLimMaxPerArc'],
+              ['maxReadScenes', '#cfgLimMaxReadScenes'],
+              ['maxExpandArcs', '#cfgLimMaxExpandArcs'],
+              ['timelineMaxChars', '#cfgLimTimelineChars'],
+              ['rerankDocMaxChars', '#cfgLimRerankDocChars'],
+            ];
+            for (const [k, sel] of map) {
+              const raw = ($('#cfgLimDecisionBatch') ? ($(sel)?.value ?? '') : '').trim();
+              if (raw === '') continue;
+              const n = Number(raw);
+              if (Number.isFinite(n) && n >= 0) out[k] = Math.floor(n);
+            }
+            return out;
+          })(),
         };
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
@@ -686,6 +745,7 @@ export async function openSettingsModal() {
             decisionModel: patch.decisionModel,
             decisionBase: patch.decisionBase,
             customRetrievalPrompt: patch.customRetrievalPrompt,
+            retrievalLimits: patch.retrievalLimits,
           };
           if (newRerankKey) stSync.rerankKey = newRerankKey;
           if (newDecisionKeys) stSync.decisionKeys = newDecisionKeys;

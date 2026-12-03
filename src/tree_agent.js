@@ -509,6 +509,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           aliases: corpusConfig.aliases || [],
           grepHits,
           bm25Hits: fastBm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: cap,
         });
         if (decRes.candidates.length) {
@@ -531,6 +532,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           aliases: corpusConfig.aliases || [],
           grepHits,
           bm25Hits: fastBm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: cap,
         });
         if (rrRes.candidates.length) {
@@ -798,7 +800,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
 
     if (name === 'get_arc_scenes') {
       const rawAids = args?.arc_ids ?? args?.arc_id ?? [];
-      const aids = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean).slice(0, 12);
+      const rawExp = effectiveCfg?.retrievalLimits?.maxExpandArcs;
+      const expCap = rawExp === 0 || rawExp === '0' ? Infinity : (Number(rawExp) > 0 ? Math.floor(Number(rawExp)) : 12);
+      const rawAidsList = (Array.isArray(rawAids) ? rawAids : [rawAids]).map((x) => String(x)).filter(Boolean);
+      const aids = Number.isFinite(expCap) ? rawAidsList.slice(0, expCap) : rawAidsList;
       const out = [];
       let sceneCount = 0;
 
@@ -851,7 +856,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     if (name === 'read_scene') {
       const rawSids =
         args?.scene_node_ids ?? args?.node_ids ?? args?.scene_ids ?? args?.node_id ?? args?.scene_id ?? args?.id ?? [];
-      const sids = (Array.isArray(rawSids) ? rawSids : [rawSids]).map(normalizeNodeId).filter(Boolean).slice(0, 10);
+      const rawRead = effectiveCfg?.retrievalLimits?.maxReadScenes;
+      const readCap = rawRead === 0 || rawRead === '0' ? Infinity : (Number(rawRead) > 0 ? Math.floor(Number(rawRead)) : 10);
+      const rawSidsList = (Array.isArray(rawSids) ? rawSids : [rawSids]).map(normalizeNodeId).filter(Boolean);
+      const sids = Number.isFinite(readCap) ? rawSidsList.slice(0, readCap) : rawSidsList;
       const focusQuery = String(args?.focus_query || '').trim();
       const focusTerms = focusQuery
         ? [
@@ -1023,6 +1031,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       const tl = state.retrieval.buildCharacterTimeline(ch, getVisibleArcs(maxOrder), {
         aliases: corpusConfig.aliases || [],
         category: args?.category || '',
+        maxChars: effectiveCfg?.retrievalLimits?.timelineMaxChars,
       });
       tl.arcIds.forEach((id) => state.traversal.listedArcs.add(id));
       return {
@@ -1535,6 +1544,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
           bm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: 22,
         });
         if (fastRes.candidates.length) {
@@ -1562,6 +1572,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
           bm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
           limit: 22,
         });
         if (fastRes.candidates.length) {

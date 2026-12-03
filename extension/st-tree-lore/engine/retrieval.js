@@ -600,9 +600,22 @@ function safeJsonStringify(value) {
     });
 }
 
+export function resolveOptionalLimit(val, fallback) {
+    if (val === 0 || val === '0') return Infinity;
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
+}
+
 export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 30000 } = {}) {
     const q = String(query || '').trim();
-    const docs = Array.isArray(documents) ? documents.map((d) => String(d ?? '').trim().slice(0, 2000)) : [];
+    const docCap = resolveOptionalLimit(rerankCfg?.retrievalLimits?.rerankDocMaxChars ?? rerankCfg?.rerankDocMaxChars, 2000);
+    const docs = Array.isArray(documents)
+        ? documents.map((d) => {
+            const s = String(d ?? '').trim();
+            return Number.isFinite(docCap) ? s.slice(0, docCap) : s;
+        })
+        : [];
     if (!q || !docs.length) return [];
     const rawRerankBase = String(rerankCfg.rerankBase || '').trim();
     const rawChatBase = String(rerankCfg.chatBase || '').trim();
@@ -876,7 +889,8 @@ function applyMaxPerArc(scored, limit, maxPerArc = 4, poolOfArc = null) {
     const overflow = [];
     const arcCnt = new Map();
     const poolCnt = new Map();
-    const distinctPools = poolOfArc ? new Set(scored.map((x) => poolOfArc.get(String(x.arc_id || ''))).filter(Boolean)).size : 0;
+    const unlimitedArc = !Number.isFinite(maxPerArc) || maxPerArc <= 0;
+    const distinctPools = !unlimitedArc && poolOfArc ? new Set(scored.map((x) => poolOfArc.get(String(x.arc_id || ''))).filter(Boolean)).size : 0;
     const maxPerPool = distinctPools >= 3 ? Math.max(4, Math.ceil(limit * 0.6)) : (distinctPools === 2 ? Math.max(4, Math.ceil(limit * 0.7)) : limit);
 
     for (const item of scored) {
@@ -884,7 +898,7 @@ function applyMaxPerArc(scored, limit, maxPerArc = 4, poolOfArc = null) {
         const pid = poolOfArc ? (poolOfArc.get(aid) || '') : '';
         const ac = arcCnt.get(aid) || 0;
         const pc = pid ? (poolCnt.get(pid) || 0) : 0;
-        if ((maxPerArc > 0 && aid && ac >= maxPerArc) || (pid && pc >= maxPerPool)) {
+        if ((!unlimitedArc && aid && ac >= maxPerArc) || (!unlimitedArc && pid && pc >= maxPerPool)) {
             overflow.push(item);
             continue;
         }
@@ -976,6 +990,7 @@ export async function runDecisionPoolSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        retrievalLimits = null,
         limit = 10,
         maxPerArc = 4,
         signal = null,
@@ -989,11 +1004,27 @@ export async function runDecisionPoolSearch(
         return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0, inputTokens: 0 };
     }
 
+    const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
+        ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
+        : maxPerArc;
     const aliasGroups = buildAliasHint(q, aliases);
     const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
     const isSystemOne = isSystemOneProtocol(decisionBase, decisionModel);
+    const userBatchSize = lim.decisionBatchSize !== undefined && lim.decisionBatchSize !== '' && lim.decisionBatchSize !== null
+        ? resolveOptionalLimit(lim.decisionBatchSize, SYSTEMONE_MAX_QUESTIONS)
+        : null;
     let pools;
-    if (isSystemOne) {
+    if (userBatchSize !== null) {
+        if (!Number.isFinite(userBatchSize) || visibleArcs.length <= userBatchSize) {
+            pools = [{ name: 'pool1_all', entries: visibleArcs }];
+        } else {
+            pools = [];
+            for (let i = 0; i < visibleArcs.length; i += userBatchSize) {
+                pools.push({ name: `batch_${pools.length + 1}`, entries: visibleArcs.slice(i, i + userBatchSize) });
+            }
+        }
+    } else if (isSystemOne) {
         if (visibleArcs.length <= SYSTEMONE_MAX_QUESTIONS) {
             pools = [{ name: 'pool1_all', entries: visibleArcs }];
         } else {
@@ -1099,9 +1130,11 @@ export async function runDecisionPoolSearch(
         bm25Added += 1;
     }
 
-    // 2. Fair per-pool quota for Shot 2 (112 fits SubQ's 128-question cap; no hard 8-scene head truncation)
-    const totalShot2Budget = 112;
-    const perPoolBudget = Math.max(16, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)));
+    // 2. Fair per-pool quota for Shot 2 (respects user shot2Budget; 0 = unlimited)
+    const totalShot2Budget = resolveOptionalLimit(lim.shot2Budget, 112);
+    const perPoolBudget = Number.isFinite(totalShot2Budget)
+        ? Math.max(16, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)))
+        : Infinity;
 
     for (const { data } of poolResults) {
         const ans = data?.answers || {};
@@ -1140,7 +1173,7 @@ export async function runDecisionPoolSearch(
         }
     }
 
-    const candidates = [...candMap.values()].slice(0, totalShot2Budget);
+    const candidates = Number.isFinite(totalShot2Budget) ? [...candMap.values()].slice(0, totalShot2Budget) : [...candMap.values()];
     if (!candidates.length) {
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'gemini-decision-1', rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
     }
@@ -1183,7 +1216,7 @@ export async function runDecisionPoolSearch(
         })
         .sort((a, b) => b._score - a._score);
 
-    const finalScenes = applyMaxPerArc(scoredScenes, cap, maxPerArc, poolOfArc);
+    const finalScenes = applyMaxPerArc(scoredScenes, cap, effectiveMaxPerArc, poolOfArc);
     return {
         took_ms: Date.now() - t0,
         candidates: finalScenes,
@@ -1205,6 +1238,7 @@ export async function runChunkedRerankSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        retrievalLimits = null,
         chunkSize = 30,
         limit = 10,
         maxPerArc = 4,
@@ -1219,12 +1253,16 @@ export async function runChunkedRerankSearch(
         return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
     }
 
+    const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
+        ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
+        : maxPerArc;
     const aliasGroups = buildAliasHint(q, aliases);
     const enrichedQuery = aliasGroups.length
         ? `${q} (${aliasGroups.map((g) => g.join('/')).join(', ')})`
         : q;
 
-    const rrOpts = { rerankBase, rerankKey, rerankModel };
+    const rrOpts = { rerankBase, rerankKey, rerankModel, retrievalLimits: lim };
 
     async function rerankInChunks(items, textFn, topPerChunk) {
         const chunks = [];
@@ -1301,9 +1339,11 @@ export async function runChunkedRerankSearch(
         bm25Added += 1;
     }
 
-    // Fair per-pool scene budget; no hard head-only truncation
-    const totalBudget = 150;
-    const perPoolBudget = Math.max(24, Math.floor((totalBudget - candMap.size) / Math.max(1, pools.length)));
+    // Fair per-pool scene budget; respects user shot2Budget (0 = unlimited)
+    const totalBudget = resolveOptionalLimit(lim.shot2Budget, 150);
+    const perPoolBudget = Number.isFinite(totalBudget)
+        ? Math.max(24, Math.floor((totalBudget - candMap.size) / Math.max(1, pools.length)))
+        : Infinity;
     for (const p of pools) {
         let addedForPool = 0;
         const poolArcs = arcHits.filter((x) => poolOfArc.get(String(x.item.arc.arc_id)) === p.name).slice(0, 6);
@@ -1332,7 +1372,7 @@ export async function runChunkedRerankSearch(
         }
     }
 
-    const candidates = [...candMap.values()].slice(0, totalBudget);
+    const candidates = Number.isFinite(totalBudget) ? [...candMap.values()].slice(0, totalBudget) : [...candMap.values()];
     if (!candidates.length) {
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'chunked-rerank', rerankStatus: rerankModel, bm25Hits: 0, grepHits: grepHits.length };
     }
@@ -1349,7 +1389,7 @@ export async function runChunkedRerankSearch(
         _score: score,
     }));
 
-    const finalScenes = applyMaxPerArc(scoredScenes, cap, maxPerArc, poolOfArc);
+    const finalScenes = applyMaxPerArc(scoredScenes, cap, effectiveMaxPerArc, poolOfArc);
     return {
         took_ms: Date.now() - t0,
         candidates: finalScenes,
@@ -1368,6 +1408,7 @@ export function buildCharacterTimeline(
     { aliases = [], category = '', maxChars = 32000 } = {}
 ) {
     const t0 = Date.now();
+    const effectiveMaxChars = resolveOptionalLimit(maxChars, 32000);
     const q = String(rawCharacter || '').trim();
     if (!q || !Array.isArray(visibleArcs) || !visibleArcs.length) {
         return { text: '未指定角色或书库为空。', totalArcs: 0, totalScenes: 0, aliasesUsed: [], arcIds: [], nodeIds: [], took_ms: 0 };
@@ -1463,14 +1504,17 @@ export function buildCharacterTimeline(
         for (const { arc, scenes, arcOnlyCount } of matchedArcs) {
             const ord = Number.isFinite(Number(arc.order)) ? `序${arc.order} ` : '';
             if (!scenes.length) {
-                const desc = String(arc.description || '').replace(/\s+/g, ' ').trim().slice(0, Math.max(40, sumLimit));
+                const desc = Number.isFinite(sumLimit)
+                    ? String(arc.description || '').replace(/\s+/g, ' ').trim().slice(0, Math.max(40, sumLimit))
+                    : String(arc.description || '').replace(/\s+/g, ' ').trim();
                 lines.push(`## [${arc.category || arc.series || ''}] ${ord}${arc.title} (arc_id=${arc.arc_id}, 共${arcOnlyCount}幕)${desc ? `：${desc}` : ''}`);
                 continue;
             }
             lines.push(`## [${arc.category || arc.series || ''}] ${ord}${arc.title} (arc_id=${arc.arc_id})`);
             for (const sc of scenes) {
                 const title = String(sc.title || sc.group_title || '').trim();
-                const sum = sumLimit > 0 ? String(sc.summary || '').replace(/\s+/g, ' ').trim().slice(0, sumLimit) : '';
+                const rawSum = String(sc.summary || '').replace(/\s+/g, ' ').trim();
+                const sum = !Number.isFinite(sumLimit) ? rawSum : (sumLimit > 0 ? rawSum.slice(0, sumLimit) : '');
                 lines.push(`- [${sc.node_id}] ${title}${sum ? `：${sum}` : ''}`);
             }
         }
@@ -1490,10 +1534,10 @@ export function buildCharacterTimeline(
         return lines.join('\n');
     };
 
-    let text = renderScenes(60);
-    if (text.length > maxChars) text = renderScenes(28);
-    if (text.length > maxChars) text = renderScenes(0);
-    if (text.length > maxChars) text = renderArcSummary();
+    let text = renderScenes(Number.isFinite(effectiveMaxChars) ? 60 : Infinity);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(28);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(0);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderArcSummary();
     if (text.length > maxChars) text = text.slice(0, maxChars) + `\n...(共 ${totalArcs} 卷)`;
 
     return {

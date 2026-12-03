@@ -725,6 +725,7 @@ export function createBrowserTreeAgent(pack) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
                         bm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
                         limit: 22,
                         signal,
                     });
@@ -752,6 +753,7 @@ export function createBrowserTreeAgent(pack) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
                         bm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
                         limit: 22,
                         signal,
                     });
@@ -1144,6 +1146,7 @@ export function createBrowserTreeAgent(pack) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
                         limit: cap,
                         signal,
                     });
@@ -1167,6 +1170,7 @@ export function createBrowserTreeAgent(pack) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
                         limit: cap,
                         signal,
                     });
@@ -1561,7 +1565,10 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 };
             }
             if (fnName === 'get_arc_scenes') {
-                const ids = (Array.isArray(args?.arc_ids) ? args.arc_ids : []).map(String).slice(0, 12);
+                const rawExp = apiCfg.retrievalLimits?.maxExpandArcs;
+                const expCap = rawExp === 0 || rawExp === '0' ? Infinity : (Number(rawExp) > 0 ? Math.floor(Number(rawExp)) : 12);
+                const rawList = (Array.isArray(args?.arc_ids) ? args.arc_ids : []).map(String);
+                const ids = Number.isFinite(expCap) ? rawList.slice(0, expCap) : rawList;
                 const hitArcs = [];
                 const hitNodes = [];
                 const text = ids
@@ -1583,10 +1590,12 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 };
             }
             if (fnName === 'read_scene') {
-                const ids = (Array.isArray(args?.scene_node_ids) ? args.scene_node_ids : [])
+                const rawRead = apiCfg.retrievalLimits?.maxReadScenes;
+                const readCap = rawRead === 0 || rawRead === '0' ? Infinity : (Number(rawRead) > 0 ? Math.floor(Number(rawRead)) : 10);
+                const allIds = (Array.isArray(args?.scene_node_ids) ? args.scene_node_ids : [])
                     .map((rawId) => String(rawId || '').replace(/^node:/i, '').split('|')[0].trim())
-                    .filter(Boolean)
-                    .slice(0, 10);
+                    .filter(Boolean);
+                const ids = Number.isFinite(readCap) ? allIds.slice(0, readCap) : allIds;
                 const focusQuery = String(args?.focus_query || '').trim();
                 const focusTerms = focusQuery
                     ? [...new Set(focusQuery.split(/[\s,，、]+/).filter(Boolean).flatMap((t) => expandAliases(t)).map((t) => t.toLowerCase()))]
@@ -1691,6 +1700,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 const tl = buildCharacterTimeline(ch, visibleArcs, {
                     aliases: corpusConfig.aliases || [],
                     category: args?.category || '',
+                    maxChars: apiCfg.retrievalLimits?.timelineMaxChars,
                 });
                 tl.arcIds.forEach((id) => listedArcsSet.add(id));
                 return {
