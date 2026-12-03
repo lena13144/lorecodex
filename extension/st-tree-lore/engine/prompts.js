@@ -250,8 +250,8 @@ ${gateRule}
 - 人物全书/跨卷完整过往与弧光：优先 \`get_character_timeline\` 拿全量出场脉络，再批量 \`read_scene\` 关键幕。
 - 指定卷/章全貌、时间线脉络，或命中某卷后需核对同卷前后幕因果：直接 ${treeEntry} 查看整卷分幕结构。
 ${eventRouting}${fallbackLine}
-- 精读铁律：定位后批量 \`read_scene\`（单次 ${readCapText}）核实原文；\`selected_nodes\` 必须经 \`read_scene\` 实际读过，严禁编造。
-3. 选幕（上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：紧扣当前对话焦点，够答即停，不发散无关大设定；定点查证精选核心幕（注意连读相邻幕），宏观/群像跨阶段覆盖并可填 \`selected_arcs\`${toneRoutingExtra}。
+- 精读铁律：定位后尽量将同卷或多幕合并为一次批量 \`read_scene\`（单次 ${readCapText}），避免逐幕串行单发或对同一幕先窗口读再全文重读；为全面核查可跨轮读超过 ${maxScenes} 幕，核心证据齐备即停搜。\`selected_nodes\` 必须经 \`read_scene\` 实际读过，严禁编造。
+3. 选幕与导读（原文注入上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：紧扣当前焦点，从全部已读幕中精选最核心、最具代表性的幕填入 \`selected_nodes\`（定点查证 1~3 幕并注意连读相邻幕；宏观/群像跨阶段覆盖）；**已读但未入选 \`selected_nodes\` 的相关幕，须在 \`guide\` 中精炼概括其关键事实并标注 \`[node_id]\`**，让正文模型不丢失次要脉络；宏观背景可填 \`selected_arcs\`${toneRoutingExtra}。
 4. 原作未载：若翻目录与扫描均无结果即停搜，最多再 \`read_scene\` 一次补原作背景（无背景则 skip）；\`guide\` 只写“此事原作未载”及原作能对上的部分，不编造、不纠正用户。
 5. 停止调工具后仅输出单个严格 JSON：
 {
@@ -315,7 +315,7 @@ export function getBuiltinPromptPreview() {
    - 人物全书/跨卷弧光：优先 get_character_timeline 拿全量出场脉络；
    - 指定卷/章全貌，或命中某卷后补全同卷前后因果：用 list_series / list_story_arcs → get_arc_scenes 展开整卷；
    - 跨卷事件 / 模糊情景 / 原句台词：启用 Decision/Rerank 时优先 crossfire_search + grep_scenes 并行；纯本地模式以翻树 + grep_scenes 为主；
-   - 精读铁律：selected_nodes 必须经 read_scene 读过原文，严禁编造。
+   - 精读与导读：同卷多幕合并批量 read_scene，避免逐幕串行或重复读；可多读核查，最终精选最核心幕进 selected_nodes，已读但未入选原文的相关幕同样在 guide 中概括并标 [node_id]。
 3. 选幕与原作未载：紧扣焦点够答即停；找不到即停搜，guide 如实标注“此事原作未载”，不编造不纠正用户。
 4. 停止调工具后仅输出单个严格 JSON。
 

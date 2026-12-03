@@ -565,7 +565,7 @@ export async function openSettingsModal() {
    - 人物全书/跨卷弧光：优先 get_character_timeline 拿全量出场脉络；
    - 指定卷/章全貌，或命中某卷后补全同卷前后因果：用 list_series / list_story_arcs → get_arc_scenes 展开整卷；
    - 跨卷事件 / 模糊情景 / 原句台词：启用 Decision/Rerank 时优先 crossfire_search + grep_scenes 并行；纯本地模式以翻树 + grep_scenes 为主；
-   - 精读铁律：selected_nodes 必须经 read_scene 读过原文，严禁编造。
+   - 精读与导读：同卷多幕合并批量 read_scene，避免逐幕串行或重复读；可多读核查，最终精选最核心幕进 selected_nodes，已读但未入选原文的相关幕同样在 guide 中概括并标 [node_id]。
 3. 选幕与原作未载：紧扣焦点够答即停；找不到即停搜，guide 如实标注“此事原作未载”，不编造不纠正用户。
 4. 停止调工具后仅输出单个严格 JSON。
 
