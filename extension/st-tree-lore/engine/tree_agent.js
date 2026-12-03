@@ -1809,47 +1809,58 @@ export function createBrowserTreeAgent(pack) {
         }
         baseTraversal.selected_nodes = finalScenes.map((s) => s.node_id);
 
+        // Do not inject unparsed raw LLM prose as a verified guide when JSON parsing fails.
+        const guide = parsed && typeof parsed.guide === 'string' ? parsed.guide.trim() : '';
+
+        // Only pass summaries of scenes actually read/interpreted by the model (not already in finalScenes), never dump unrelated arc filler
+        const interpretedIds = new Set();
+        for (const id of readScenesMap.keys()) {
+            if (!pickedIds.has(id)) interpretedIds.add(id);
+        }
+        const guideRefs = guide.match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
+        for (const raw of guideRefs) {
+            const id = raw.slice(1, -1).trim();
+            if (id && !pickedIds.has(id) && nodeMap.has(id)) interpretedIds.add(id);
+        }
         const wantedArcIds = [...new Set(
             (Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [])
                 .map((x) => String(x).trim())
                 .filter(Boolean)
-        )].slice(0, 10);
-        const allowedOutlineArcs = wantedArcIds
-            .map((aid) => visibleArcs.find((x) => x.arc.arc_id === aid))
-            .filter(Boolean);
-        const finalOutlines = [];
-        if (allowedOutlineArcs.length) {
-            const perArcBudget = Math.max(800, Math.floor(10000 / allowedOutlineArcs.length));
-            for (const found of allowedOutlineArcs) {
-                const scenes = found.scenes;
-                const lines = [];
-                let used = 0;
-                const sumCap = scenes.length > 18 ? 70 : 120;
-                for (let i = 0; i < scenes.length; i++) {
-                    const s = scenes[i];
-                    const sum = String(s.summary || '').replace(/\s+/g, ' ').trim();
-                    const shortSum = sum.length > sumCap ? sum.slice(0, sumCap) + '…' : sum;
-                    const line = `  - [${s.node_id}] 《${s.title}》${shortSum ? `: ${shortSum}` : ''}`;
-                    if (used + line.length > perArcBudget && lines.length >= 3) {
-                        lines.push(`  …（本卷共 ${scenes.length} 幕，后续 ${scenes.length - i} 幕从略）`);
-                        break;
-                    }
-                    lines.push(line);
-                    used += line.length + 1;
-                }
-                finalOutlines.push({
-                    arc_id: found.arc.arc_id,
-                    title: found.arc.title,
-                    category: found.arc.category || '',
-                    description: found.arc.description || '',
-                    scene_count: scenes.length,
-                    outline_text: lines.join('\n'),
-                });
-            }
+        )];
+        const outlineArcIdOrder = [];
+        const seenOutlineArcs = new Set();
+        const addOutlineArc = (aid) => {
+            if (!aid || seenOutlineArcs.has(aid)) return;
+            seenOutlineArcs.add(aid);
+            outlineArcIdOrder.push(aid);
+        };
+        for (const aid of wantedArcIds) addOutlineArc(aid);
+        for (const nid of interpretedIds) {
+            const rec = nodeMap.get(nid);
+            if (rec?.arc?.arc_id) addOutlineArc(rec.arc.arc_id);
         }
-
-        // Do not inject unparsed raw LLM prose as a verified guide when JSON parsing fails.
-        const guide = parsed && typeof parsed.guide === 'string' ? parsed.guide.trim() : '';
+        const finalOutlines = [];
+        for (const aid of outlineArcIdOrder) {
+            const found = visibleArcs.find((x) => x.arc.arc_id === aid);
+            if (!found) continue;
+            const relevantScenes = found.scenes.filter((s) => interpretedIds.has(String(s.node_id)));
+            const lines = relevantScenes.map((s) => {
+                const sum = String(s.summary || '').replace(/\s+/g, ' ').trim();
+                return `  - [${s.node_id}] 《${s.title}》${sum ? `: ${sum}` : ''}`;
+            });
+            const outlineText = lines.length
+                ? lines.join('\n')
+                : (String(found.arc.description || '').trim() ? `（卷总览）${String(found.arc.description).trim()}` : '');
+            if (!outlineText) continue;
+            finalOutlines.push({
+                arc_id: found.arc.arc_id,
+                title: found.arc.title,
+                category: found.arc.category || '',
+                description: found.arc.description || '',
+                scene_count: relevantScenes.length || found.scenes.length,
+                outline_text: outlineText,
+            });
+        }
         let savedMemory = null;
         const forcedFinal = steps.some((s) => s.kind === 'final_forced');
         if (finalScenes.length > 0 && payload.disableMemoryWrite !== true) {

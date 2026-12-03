@@ -1100,32 +1100,50 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
   }
 
-  function buildArcOutlines(wantedArcIds, maxOrder) {
-    const ids = [...new Set((wantedArcIds || []).map((x) => String(x).trim()).filter((id) => arcMap.has(id)))].slice(0, 10);
-    const allowedIds = ids.filter((aid) => isOrderAllowed(arcMap.get(aid)?.order, maxOrder));
-    if (!allowedIds.length) return [];
-    const perArcBudget = Math.max(800, Math.floor(10000 / allowedIds.length));
+  function buildArcOutlines(wantedArcIds, maxOrder, { readSceneIds = null, selectedNodeIds = null, guide = '' } = {}) {
+    const selectedSet = new Set(selectedNodeIds || []);
+    const interpretedSet = new Set();
+    for (const id of readSceneIds || []) {
+      const s = String(id || '').trim();
+      if (s && !selectedSet.has(s)) interpretedSet.add(s);
+    }
+    const guideMatches = String(guide || '').match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
+    for (const raw of guideMatches) {
+      const id = raw.slice(1, -1).trim();
+      if (id && !selectedSet.has(id) && nodeMap.has(id)) interpretedSet.add(id);
+    }
 
-    return allowedIds
+    const arcIdOrder = [];
+    const seenArcs = new Set();
+    const addArc = (aid) => {
+      const k = String(aid || '').trim();
+      if (!k || seenArcs.has(k) || !arcMap.has(k)) return;
+      if (!isOrderAllowed(arcMap.get(k)?.order, maxOrder)) return;
+      seenArcs.add(k);
+      arcIdOrder.push(k);
+    };
+    for (const x of wantedArcIds || []) addArc(x);
+    for (const nid of interpretedSet) {
+      const rec = nodeMap.get(nid);
+      if (rec?.arc_id) addArc(rec.arc_id);
+    }
+    if (!arcIdOrder.length) return [];
+
+    return arcIdOrder
       .map((aid) => {
         const arc = arcMap.get(aid);
-        const scenes = (arc.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, arc), maxOrder));
-        if (!scenes.length && (arc.scenes || []).length > 0) return null;
-        const lines = [];
-        let used = 0;
-        const sumCap = scenes.length > 18 ? 70 : 120;
-        for (let i = 0; i < scenes.length; i++) {
-          const s = scenes[i];
+        const visibleScenes = (arc.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, arc), maxOrder));
+        if (!visibleScenes.length && (arc.scenes || []).length > 0) return null;
+        // Only pass scenes actually read or cited by the model (never dump unrelated filler scenes from the arc)
+        const relevantScenes = visibleScenes.filter((s) => interpretedSet.has(String(s.node_id)));
+        const lines = relevantScenes.map((s) => {
           const sum = String(s.summary || '').replace(/\s+/g, ' ').trim();
-          const shortSum = sum.length > sumCap ? sum.slice(0, sumCap) + '…' : sum;
-          const line = `${i + 1}. [${s.node_id}] ${s.title}${shortSum ? `：${shortSum}` : ''}`;
-          if (used + line.length > perArcBudget && lines.length >= 3) {
-            lines.push(`…（本卷共 ${scenes.length} 幕，后续 ${scenes.length - i} 幕从略）`);
-            break;
-          }
-          lines.push(line);
-          used += line.length + 1;
-        }
+          return `- [${s.node_id}] ${s.title}${sum ? `：${sum}` : ''}`;
+        });
+        const outlineText = lines.length
+          ? lines.join('\n')
+          : (String(arc.description || '').trim() ? `（卷总览）${String(arc.description).trim()}` : '');
+        if (!outlineText) return null;
         return {
           arc_id: aid,
           title: arc.title,
@@ -1133,9 +1151,9 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           category: arc.category,
           order: arc.order ?? null,
           description: arc.description || '',
-          scene_count: scenes.length,
+          scene_count: relevantScenes.length || visibleScenes.length,
           total_chars: arc.total_chars || 0,
-          outline_text: lines.join('\n'),
+          outline_text: outlineText,
         };
       })
       .filter(Boolean);
@@ -1312,7 +1330,11 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         : String(rawAnswer || '').replace(/```[\s\S]*?```/g, '').trim().slice(0, 600);
     const timeline_note =
       parsed && typeof parsed.timeline_note === 'string' ? parsed.timeline_note.trim() : '';
-    const outlines = buildArcOutlines(Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [], maxOrder);
+    const outlines = buildArcOutlines(Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [], maxOrder, {
+      readSceneIds: state.traversal.readScenes,
+      selectedNodeIds: finalScenes.map((s) => s.node_id),
+      guide,
+    });
     const usedFallback = finalChunks.length > 0 || state.fallbackHits.size > 0;
 
     if (!finalScenes.length && !finalChunks.length && !outlines.length && !guide) {
