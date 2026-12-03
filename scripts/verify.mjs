@@ -3322,6 +3322,184 @@ async function testMcpAndBrowserEngine() {
         assert(decPrompt.includes('crossfire_search') && decPrompt.includes('get_arc_scenes'), 'decision mode prompt must combine crossfire_search with get_arc_scenes');
         const lcFullPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fullText: true, maxScenes: 6 });
         assert(lcFullPrompt.includes('完整无损原文') && lcFullPrompt.includes('最多 6 幕'), 'low-cost fullText prompt must reflect full-text mode and user maxScenes');
+
+        // 5q) Hybrid pipeline: Rerank Top-24 -> 4D parallel Decision + graceful Stage-2 fallback
+        assert.strictEqual(
+          shared.retrieval.resolveFastEngine({
+            rerankBase: 'https://mock.local/v1',
+            rerankKey: 'sk-rr',
+            rerankModel: 'BAAI/bge-reranker-v2-m3',
+            decisionKeys: 'sk-dec',
+          }),
+          'hybrid',
+          'auto must pick hybrid when both rerank and decision are configured'
+        );
+        assert.strictEqual(
+          shared.retrieval.resolveFastEngine({ decisionKeys: 'sk-dec', fastEngine: 'hybrid' }),
+          'decision',
+          'explicit hybrid without rerank must fall back to decision'
+        );
+
+        let hybridDecCalls = 0;
+        let hybridQuestionCount = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const body = JSON.parse(String(init.body || '{}'));
+          if (u.endsWith('/rerank')) {
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({ results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('山顶告白') ? 0.88 : (d.includes('莫科什') ? 0.92 : 0.45) })) });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          if (u.includes('/systemone')) {
+            hybridDecCalls += 1;
+            const qs = body.questions || {};
+            hybridQuestionCount = Object.keys(qs).length;
+            const answers = {};
+            for (const [k, qDef] of Object.entries(qs)) {
+              const [dim, idxStr] = k.split('_');
+              const m = body.state.match(new RegExp(`\\[S${idxStr}\\][^\\n]*`));
+              const isConfession = Boolean(m && m[0].includes('山顶告白'));
+              if (dim === 'r') {
+                answers[k] = { type: 'score', score: isConfession ? 2.8 : 0.9 };
+              } else {
+                assert(qDef.criteria?.true && qDef.criteria?.false, `Hybrid 4D noul question ${k} must carry true/false criteria`);
+                answers[k] = { type: 'noul', noul: isConfession ? 0.95 : (dim === 't' ? 0.25 : 0.3) };
+              }
+            }
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 410 } }) };
+          }
+          throw new Error('Unexpected fetch URL in 5q: ' + u);
+        };
+        const hybOut = await shared.retrieval.runHybridRerankDecisionSearch('阿斯缇亚 告白', mockVisibleArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq',
+          decisionModel: 'subq-snap-1.2',
+          contextHint: '轻松甜蜜日常氛围',
+          limit: 5,
+        });
+        assert.strictEqual(hybridDecCalls, 1, 'Hybrid Stage 2 must issue exactly 1 parallel Decision call');
+        assert.strictEqual(hybridQuestionCount, 12, 'Hybrid Stage 2 must send 4 questions per candidate (3 * 4 = 12)');
+        assert.strictEqual(hybOut.vectorStatus, 'hybrid');
+        assert.strictEqual(hybOut.candidates[0]?.node_id, 's3', 'Hybrid 4D composite must promote tone-aligned READ_FULL scene to #1');
+        assert.strictEqual(hybOut.candidates[0]?._multidim?.tier, 'READ_FULL');
+        assert(shared.retrieval.formatMultidimTag(hybOut.candidates[0]._multidim).includes('推荐读原文'), 'formatMultidimTag must render tier label');
+
+        // Verify 2-batch parallel 96x2 fan-out when Stage 1 yields >24 scenes (e.g. 30 scenes -> 24 + 6)
+        const manyArcs = Array.from({ length: 10 }, (_, ai) => ({
+          arc: { arc_id: `ha_${ai}`, category: ai % 2 === 0 ? '主线' : '密会剧情', title: `卷${ai}`, characters: ['测试角色'], description: '测试描述' },
+          scenes: Array.from({ length: 3 }, (_, si) => ({
+            node_id: `hs_${ai}_${si}`,
+            title: ai === 9 && si === 2 ? '深藏伏笔真相幕' : `常规幕_${ai}_${si}`,
+            summary: ai === 9 && si === 2 ? '隐藏在第30幕的核心暗号真相' : '普通过渡剧情',
+            order: ai * 3 + si + 1,
+          })),
+        }));
+        let batchCalls = 0;
+        const batchQCounts = [];
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const body = JSON.parse(String(init.body || '{}'));
+          if (u.endsWith('/rerank')) {
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({
+              results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('深藏伏笔真相幕') ? 0.31 : (0.95 - i * 0.01) })),
+            });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          if (u.includes('/systemone')) {
+            batchCalls += 1;
+            const qs = body.questions || {};
+            batchQCounts.push(Object.keys(qs).length);
+            const answers = {};
+            for (const k of Object.keys(qs)) {
+              const [dim, idxStr] = k.split('_');
+              const m = body.state.match(new RegExp(`\\[S${idxStr}\\][^\\n]*`));
+              const isHidden = Boolean(m && m[0].includes('深藏伏笔真相幕'));
+              answers[k] = dim === 'r'
+                ? { type: 'score', score: isHidden ? 2.95 : 0.7 }
+                : { type: 'noul', noul: isHidden ? 0.96 : 0.4 };
+            }
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 500 } }) };
+          }
+          throw new Error('Unexpected fetch URL in 5q-2batch: ' + u);
+        };
+        const hyb2Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq-1,sk-subq-2',
+          decisionModel: 'subq-snap-1.2',
+          limit: 10,
+        });
+        assert.strictEqual(batchCalls, 2, '30 Stage-1 candidates must fan out into 2 parallel Stage-2 Decision batches');
+        assert(batchQCounts.every((n) => n <= 96), `Each Stage-2 batch must stay <=96 questions, got ${batchQCounts.join(',')}`);
+        assert.strictEqual(hyb2Batch.candidates[0]?.node_id, 'hs_9_2', 'Second-batch hidden gem must be promoted to #1 after merged 4D scoring');
+        assert.strictEqual(hyb2Batch.inputTokens, 1000, 'Token usage across both parallel batches must be summed');
+
+        // Graceful fallback when Stage 2 Decision fails (e.g. HTTP 500) -> returns Stage 1 Rerank without failing
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const body = JSON.parse(String(init.body || '{}'));
+          if (u.endsWith('/rerank')) {
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({ results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('莫科什') ? 0.95 : 0.4 })) });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          return { ok: false, status: 500, headers: new Headers({ 'content-type': 'text/plain' }), text: async () => 'upstream error' };
+        };
+        const hybFallback = await shared.retrieval.runHybridRerankDecisionSearch('阿斯缇亚 莫科什', mockVisibleArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq',
+          decisionModel: 'subq-snap-1.2',
+          limit: 5,
+        });
+        assert.strictEqual(hybFallback.vectorStatus, 'hybrid-fallback', 'Stage 2 error must gracefully fall back to Stage 1 Rerank');
+        assert.strictEqual(hybFallback.candidates[0]?.node_id, 's2', 'Fallback must preserve Stage 1 top candidate');
+
+        // Low-confidence Rerank gate (top1 < 0.15, e.g. entity-less ensemble/mood query) -> escalate to full Decision pool search
+        let escalatedShot1 = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          const u = String(url);
+          const body = JSON.parse(String(init.body || '{}'));
+          if (u.endsWith('/rerank')) {
+            const docs = Array.isArray(body.documents) ? body.documents : [];
+            const payload = JSON.stringify({ results: docs.map((_, i) => ({ index: i, relevance_score: 0.04 })) });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          if (u.includes('/systemone')) {
+            const qs = body.questions || {};
+            const answers = {};
+            if (Object.keys(qs).some((k) => k.startsWith('a_'))) {
+              escalatedShot1 += 1;
+              for (const k of Object.keys(qs)) answers[k] = { type: 'noul', noul: 0.9 };
+            } else {
+              for (const k of Object.keys(qs)) answers[k] = { type: 'score', score: k === 's_0' ? 2.8 : 1.0 };
+            }
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 260 } }) };
+          }
+          throw new Error('Unexpected fetch URL in 5q-escalate: ' + u);
+        };
+        const hybEsc = await shared.retrieval.runHybridRerankDecisionSearch('恍惚中听见不同氛围的呼唤', mockVisibleArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq',
+          decisionModel: 'subq-snap-1.2',
+          limit: 5,
+        });
+        assert.strictEqual(escalatedShot1, 1, 'Low-confidence Rerank (top1 < 0.15) must escalate to full Decision Shot 1');
+        assert.strictEqual(hybEsc.vectorStatus, 'hybrid-escalated');
+
+        const hybPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fastEngine: 'hybrid' });
+        assert(hybPrompt.includes('四维并行 Decision'), 'low-cost prompt must describe hybrid 4D Decision pipeline');
       } finally {
         globalThis.fetch = origFetch;
       }

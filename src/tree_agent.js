@@ -491,7 +491,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const { grepHits, grepHitMap } = runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit: 18, cameoBoost: false });
     const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
 
-    // Fast zero-vector engines: Gemini Decision (with instant failover to chunked-rerank on 429)
+    // Fast zero-vector engines: Hybrid (Rerank Top-24 -> 4D Decision), Decision, or Chunked Rerank
     const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
     const hasChunkedRerank = Boolean(
       typeof retrieval.runChunkedRerankSearch === 'function' &&
@@ -500,6 +500,32 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       String(effectiveCfg.rerankKey || '').trim()
     );
     let tryChunkedRerank = fastEngine === 'chunked-rerank';
+    if (fastEngine === 'hybrid' && typeof retrieval.runHybridRerankDecisionSearch === 'function') {
+      try {
+        const hybRes = await retrieval.runHybridRerankDecisionSearch(q, visibleArcs, {
+          rerankBase: effectiveCfg.rerankBase,
+          rerankKey: effectiveCfg.rerankKey,
+          rerankModel: effectiveCfg.rerankModel,
+          decisionKeys: effectiveCfg.decisionKeys || effectiveCfg.decisionKey,
+          decisionBase: effectiveCfg.decisionBase,
+          decisionModel: effectiveCfg.decisionModel,
+          aliases: corpusConfig.aliases || [],
+          grepHits,
+          bm25Hits: fastBm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
+          limit: cap,
+        });
+        if (hybRes.candidates.length) {
+          return {
+            ...hybRes,
+            candidates: hybRes.candidates.map((c) => ({ ...obiById.get(c.node_id), ...c, _grep: grepHitMap.get(c.node_id) || c._grep || null })),
+          };
+        }
+      } catch (err) {
+        console.warn(`[tree-agent:${corpusId}] hybrid search failed, falling back:`, err?.message || err);
+        if (hasChunkedRerank) tryChunkedRerank = true;
+      }
+    }
     if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
       try {
         const decRes = await retrieval.runDecisionPoolSearch(q, visibleArcs, {
@@ -1059,6 +1085,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
         ? `[交火检索 ${cf.took_ms}ms | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
           cf.candidates.map((c, idx) => {
             const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (srcMap[s] || s)));
+            const mdTag = typeof state.retrieval?.formatMultidimTag === 'function'
+              ? state.retrieval.formatMultidimTag(c._multidim || c._rrf?.multidim)
+              : '';
+            if (mdTag) tags.unshift(mdTag);
             if (c._grep?.cameo) tags.push('客串');
             const head = `${idx + 1}. [node_id=${c.node_id} | arc_id=${c.arc_id} | order=${c.order ?? '?'}][${tags.join('+')}] ${c.text}`;
             const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
@@ -1553,7 +1583,45 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     let rankedFused = [];
     let rerankStatus = 'off';
     const fastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
-    if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
+    const lowCostCtxHint = recentChat
+      .slice(-2)
+      .map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 140))
+      .filter(Boolean)
+      .join(' | ');
+    if (fastEngine === 'hybrid' && typeof retrieval.runHybridRerankDecisionSearch === 'function') {
+      try {
+        const fastGrep = [
+          ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
+          ...memHits.map((m) => ({ node_id: m.node_id, score: 1.5, snippet: '' })),
+        ];
+        const fastRes = await retrieval.runHybridRerankDecisionSearch(primaryQuery, visibleArcs, {
+          rerankBase: effectiveCfg.rerankBase,
+          rerankKey: effectiveCfg.rerankKey,
+          rerankModel: effectiveCfg.rerankModel,
+          decisionKeys: effectiveCfg.decisionKeys || effectiveCfg.decisionKey,
+          decisionBase: effectiveCfg.decisionBase,
+          decisionModel: effectiveCfg.decisionModel,
+          aliases: corpusConfig.aliases || [],
+          grepHits: fastGrep,
+          bm25Hits,
+          retrievalLimits: effectiveCfg.retrievalLimits,
+          contextHint: lowCostCtxHint,
+          limit: 22,
+        });
+        if (fastRes.candidates.length) {
+          rankedFused = fastRes.candidates.map((c) => ({
+            node_id: c.node_id,
+            rrfScore: c._score || 0,
+            rerankScore: c._score ?? null,
+            sources: c._rrf?.sources || ['rerank', 'decision'],
+            multidim: c._multidim || c._rrf?.multidim || null,
+          }));
+          rerankStatus = `ok:${fastRes.rerankStatus}`;
+        }
+      } catch (e) {
+        rerankStatus = `fallback:${String(e?.message || 'hybrid_err').slice(0, 60)}`;
+      }
+    } else if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
       try {
         const fastGrep = [
           ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
@@ -1719,6 +1787,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const candBlock = candidates
       .map((c, idx) => {
         const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
+        const mdTag = typeof retrieval?.formatMultidimTag === 'function'
+          ? retrieval.formatMultidimTag(c._rrf?.multidim)
+          : '';
+        if (mdTag) tags.unshift(mdTag);
         if (c._grep?.cameo) tags.push('客串');
         const tagStr = tags.length ? `[${tags.join('+')}]` : '';
         const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;

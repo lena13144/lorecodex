@@ -515,7 +515,8 @@ export async function openSettingsModal() {
               <div class="fld-group">
                 <label class="fld">零向量高速检索内核</label>
                 <select id="cfgFastEngine" class="fld-sel">
-                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（有 Decision Key 走决策，仅配 Rerank 走小分块并发）</option>
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 BGE→多维Decision 黄金流水线，单配走各自高速引擎）</option>
+                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>BGE 广筛 → 多维 Decision 精分流（1.8s · 省 88% Token + 氛围防出戏）</option>
                   <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
                   <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
                   <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>

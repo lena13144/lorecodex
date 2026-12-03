@@ -699,6 +699,9 @@ const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
 const SYSTEMONE_MAX_QUESTIONS = 120;
 const DECISION_SCENE_CRITERIA = ['无关', '客串', '相关', '核心'];
 const SYSTEMONE_NOUL_CRITERIA = { true: '该篇章包含回答用户查询的核心剧情或细节', false: '无关或仅泛化提及' };
+const MULTIDIM_TONE_CRITERIA = { true: '情绪氛围契合当前对话或查询意图', false: '氛围违和、过重/过轻或出戏' };
+const MULTIDIM_PRIMARY_CRITERIA = { true: '第一手正史剧情或人物直接对话原貌', false: '图鉴、设定集、杂项档案或高度概括旁白' };
+const MULTIDIM_VERBATIM_CRITERIA = { true: '含具体台词、暗号或细节，需展开原文才能准确还原', false: '仅靠大纲摘要即可涵盖，无需展开全文' };
 
 function isSystemOneProtocol(decisionBase = '', decisionModel = '') {
     const b = String(decisionBase || '').trim().toLowerCase();
@@ -749,9 +752,16 @@ export function resolveFastEngine(cfg = {}) {
     );
 
     if (raw === 'legacy') return 'legacy';
+    if (raw === 'hybrid') {
+        if (hasRerank && hasDecision) return 'hybrid';
+        if (hasDecision) return 'decision';
+        if (hasRerank) return 'chunked-rerank';
+        return 'legacy';
+    }
     if (raw === 'decision') return hasDecision ? 'decision' : 'legacy';
     if (raw === 'chunked-rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
-    // auto: prefer Gemini Decision if keys are configured; else chunked-rerank when rerankModel is set
+    // auto: prefer Hybrid (Rerank Top-24 -> 4D Decision) when both are configured; else whichever is set
+    if (hasRerank && hasDecision) return 'hybrid';
     if (hasDecision) return 'decision';
     if (hasRerank) return 'chunked-rerank';
     return 'legacy';
@@ -1247,7 +1257,7 @@ export async function runChunkedRerankSearch(
 ) {
     const t0 = Date.now();
     const q = String(rawQuery || '').trim();
-    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 24);
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 64);
     const step = Math.min(Math.max(Math.floor(Number(chunkSize) || 30), 10), 200);
     if (!q || !rerankModel || !Array.isArray(visibleArcs) || !visibleArcs.length) {
         return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
@@ -1377,8 +1387,10 @@ export async function runChunkedRerankSearch(
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'chunked-rerank', rerankStatus: rerankModel, bm25Hits: 0, grepHits: grepHits.length };
     }
 
-    // Shot 2: small-chunk high-concurrency Scene rerank
-    const scHits = await rerankInChunks(candidates, (c) => c.text, 8);
+    // Shot 2: small-chunk high-concurrency Scene rerank (scale per-chunk keep count to satisfy requested cap)
+    const scChunkCount = Math.max(1, Math.ceil(candidates.length / step));
+    const scTopPerChunk = Math.max(8, Math.ceil(cap / scChunkCount));
+    const scHits = await rerankInChunks(candidates, (c) => c.text, scTopPerChunk);
     const scoredScenes = scHits.map(({ item: c, score }) => ({
         node_id: c.node_id,
         arc_id: c.arc.arc_id,
@@ -1397,6 +1409,207 @@ export async function runChunkedRerankSearch(
         rerankStatus: rerankModel,
         bm25Hits: bm25ScoreMap.size,
         grepHits: Array.isArray(grepHits) ? grepHits.length : 0,
+    };
+}
+
+export function formatMultidimTag(md) {
+    if (!md || typeof md !== 'object') return '';
+    const tierMap = { READ_FULL: '推荐读原文', OUTLINE: '仅放概要', DROP: '低优' };
+    const tierLabel = tierMap[md.tier] || md.tier || '';
+    const parts = [
+        tierLabel,
+        Number.isFinite(md.rel) ? `相关${md.rel.toFixed(1)}` : '',
+        Number.isFinite(md.tone) ? `氛围${Math.round(md.tone * 100)}%` : '',
+        Number.isFinite(md.prim) ? `一手${Math.round(md.prim * 100)}%` : '',
+    ].filter(Boolean);
+    return parts.join('|');
+}
+
+export async function runHybridRerankDecisionSearch(
+    rawQuery,
+    visibleArcs,
+    {
+        rerankBase = '',
+        rerankKey = '',
+        rerankModel = '',
+        decisionKeys = '',
+        decisionBase = '',
+        decisionModel = '',
+        aliases = [],
+        grepHits = [],
+        bm25Hits = [],
+        retrievalLimits = null,
+        contextHint = '',
+        chunkSize = 30,
+        limit = 18,
+        maxPerArc = 4,
+        signal = null,
+    } = {}
+) {
+    const t0 = Date.now();
+    const q = String(rawQuery || '').trim();
+    const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
+    const keys = parseDecisionKeys(decisionKeys);
+    if (!q || !rerankModel || !keys.length || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return { took_ms: 0, candidates: [], vectorStatus: 'hybrid', rerankStatus: 'off', bm25Hits: 0, grepHits: 0, inputTokens: 0 };
+    }
+
+    // Stage 1: Chunked Rerank wide sweep -> Top-48 (2 parallel batches of 24 * 4 = 96 questions <= 128 cap)
+    const STAGE2_BATCH_SCENES = 24;
+    const stage1Cap = 48;
+    const rrRes = await runChunkedRerankSearch(q, visibleArcs, {
+        rerankBase,
+        rerankKey,
+        rerankModel,
+        aliases,
+        grepHits,
+        bm25Hits,
+        retrievalLimits,
+        chunkSize,
+        limit: stage1Cap,
+        maxPerArc,
+        signal,
+    });
+    const stage1Candidates = Array.isArray(rrRes.candidates) ? rrRes.candidates.slice(0, stage1Cap) : [];
+    if (!stage1Candidates.length) {
+        return { ...rrRes, took_ms: Date.now() - t0, vectorStatus: 'hybrid', inputTokens: 0 };
+    }
+
+    // Confidence gate: if Stage 1 Rerank is blind-guessing (e.g. entity-less mood/ensemble query, top1 < 0.15),
+    // escalate directly to full-catalog Decision pool search so low-signal Rerank never starves Decision.
+    const stage1TopScore = Number(stage1Candidates[0]?._score ?? stage1Candidates[0]?._rrf?.rerankScore ?? 0);
+    if (stage1TopScore < 0.15) {
+        try {
+            const decRes = await runDecisionPoolSearch(q, visibleArcs, {
+                decisionKeys,
+                decisionBase,
+                decisionModel,
+                aliases,
+                grepHits,
+                bm25Hits,
+                retrievalLimits,
+                limit: cap,
+                maxPerArc,
+                signal,
+            });
+            if (decRes.candidates.length) {
+                return {
+                    ...decRes,
+                    took_ms: Date.now() - t0,
+                    vectorStatus: 'hybrid-escalated',
+                    rerankStatus: `hybrid-escalated:${decRes.rerankStatus}`,
+                    stage1Ms: rrRes.took_ms || 0,
+                };
+            }
+        } catch (err) {
+            if (signal?.aborted) throw err;
+            // If full Decision fails (e.g. 429), fall through to Stage 1 graceful fallback below
+        }
+    }
+
+    // Stage 2: Parallel 4D Decision in batches of 24 scenes (<=96 questions/call, <=128 SystemOne hard cap)
+    const aliasGroups = buildAliasHint(q, aliases);
+    const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
+    const ctxText = String(contextHint || '').trim().slice(0, 320);
+    const batches = [];
+    for (let i = 0; i < stage1Candidates.length; i += STAGE2_BATCH_SCENES) {
+        batches.push(stage1Candidates.slice(i, i + STAGE2_BATCH_SCENES));
+    }
+
+    const rot = decisionKeyRot++;
+    let batchResponses;
+    try {
+        batchResponses = await Promise.all(
+            batches.map(async (batch, bIdx) => {
+                const lines = [
+                    `用户查询：${q}`,
+                    ctxText ? `当前对话语境：${ctxText}` : '',
+                    aliasHint,
+                    '规则：对各候选幕同时评估 4 个独立维度——(1)与查询相关度(0-3)、(2)情绪氛围是否契合当前对话/意图、(3)是否为第一手剧情正文/对话(排除图鉴/大纲/杂项档案)、(4)是否含必须展开原文才能还原的具体台词或细节。',
+                    '',
+                ];
+                const qs = {};
+                batch.forEach((c, i) => {
+                    const grepSnippet = c._grep?.snippet ? ` | [正文命中:${String(c._grep.snippet).slice(0, 48)}]` : '';
+                    lines.push(`[S${i}] ${c.text}${grepSnippet}`);
+                    qs[`r_${i}`] = { type: 'score', instructions: `[S${i}]与查询的相关度`, criteria: DECISION_SCENE_CRITERIA };
+                    qs[`t_${i}`] = { type: 'noul', instructions: `[S${i}]情绪氛围是否契合当前对话或查询意图？`, criteria: MULTIDIM_TONE_CRITERIA };
+                    qs[`p_${i}`] = { type: 'noul', instructions: `[S${i}]是否为第一手剧情正文或人物对话原貌（非图鉴/档案/大纲）？`, criteria: MULTIDIM_PRIMARY_CRITERIA };
+                    qs[`v_${i}`] = { type: 'noul', instructions: `[S${i}]是否含必须展开原文才能还原的具体台词、暗号或细节？`, criteria: MULTIDIM_VERBATIM_CRITERIA };
+                });
+                const kIdx = (rot + bIdx) % keys.length;
+                const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
+                    apiKey: keys[kIdx],
+                    fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                    decisionBase,
+                    decisionModel,
+                    signal,
+                });
+                return { batch, data };
+            })
+        );
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        // Graceful degradation: preserve Stage 1 Rerank results without repeating any API call
+        return {
+            ...rrRes,
+            took_ms: Date.now() - t0,
+            candidates: stage1Candidates.slice(0, cap),
+            vectorStatus: 'hybrid-fallback',
+            rerankStatus: `hybrid-fallback:${rerankModel}`,
+            inputTokens: 0,
+        };
+    }
+
+    let totalTokens = 0;
+    const scored = [];
+    for (const { batch, data } of batchResponses) {
+        totalTokens += Number(data?.usage?.total_input_tokens ?? data?.usage?.input_tokens ?? 0);
+        const ans = data?.answers || {};
+        batch.forEach((c, i) => {
+            const rel = Number(ans[`r_${i}`]?.score || 0);
+            const tone = Number(ans[`t_${i}`]?.noul || 0);
+            const prim = Number(ans[`p_${i}`]?.noul || 0);
+            const verb = Number(ans[`v_${i}`]?.noul || 0);
+            const bgeScore = Number(c._score ?? c._rrf?.rerankScore ?? 0);
+            const composite = rel * (0.60 + 0.25 * tone + 0.15 * prim) + 0.25 * verb;
+            const tier = (rel >= 1.5 && tone >= 0.5 && prim >= 0.45 && verb >= 0.5)
+                ? 'READ_FULL'
+                : ((rel >= 0.65 && tone >= 0.35) ? 'OUTLINE' : 'DROP');
+            const multidim = { rel, tone, prim, verb, tier, composite, bgeScore };
+            const prevSources = Array.isArray(c._rrf?.sources) ? c._rrf.sources : ['rerank'];
+            scored.push({
+                ...c,
+                _score: composite,
+                _multidim: multidim,
+                _rrf: {
+                    ...(c._rrf || {}),
+                    sources: [...new Set([...prevSources, 'rerank', 'decision'])],
+                    rerankScore: composite,
+                    score: composite,
+                    multidim,
+                },
+            });
+        });
+    }
+    scored.sort((a, b) => (b._score !== a._score ? b._score - a._score : (b._multidim.bgeScore - a._multidim.bgeScore)));
+
+    const kept = scored.filter((x) => x._multidim.tier !== 'DROP');
+    const minFloor = Math.min(cap, 6);
+    const finalList = kept.length >= minFloor
+        ? kept.slice(0, cap)
+        : [...kept, ...scored.filter((x) => x._multidim.tier === 'DROP')].slice(0, minFloor);
+
+    const effDecModel = String(decisionModel || '').trim() || (isSystemOneProtocol(decisionBase, decisionModel) ? 'subq-snap-1.2' : DEFAULT_DECISION_MODEL);
+    return {
+        took_ms: Date.now() - t0,
+        candidates: finalList,
+        vectorStatus: 'hybrid',
+        rerankStatus: `hybrid:${rerankModel}+${effDecModel}`,
+        bm25Hits: rrRes.bm25Hits || 0,
+        grepHits: rrRes.grepHits || 0,
+        inputTokens: totalTokens,
+        stage1Ms: rrRes.took_ms || 0,
     };
 }
 

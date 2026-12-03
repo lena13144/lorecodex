@@ -22,7 +22,7 @@ export function buildAgentTools({
     const readText = resolveCapText(lim.maxReadScenes, 10, '个');
     const catDesc = categories.length ? categories.join(' / ') : '全部分类';
     const toneDesc = toneTags.length ? toneTags.join(' / ') : '战斗/危机 / 温情/日常 / 设定/档案 / 心理/独白 / 权谋/悬疑';
-    const isSemanticFast = fastEngine === 'decision' || fastEngine === 'chunked-rerank';
+    const isSemanticFast = fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank';
     const tools = [];
 
     if (hasSeriesTool) {
@@ -196,7 +196,7 @@ export function buildAgentSystemPrompt({
     customRetrievalPrompt = '',
 } = {}) {
     const name = corpusConfig.name || 'LoreCodex';
-    const isSemanticFast = fastEngine === 'decision' || fastEngine === 'chunked-rerank';
+    const isSemanticFast = fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank';
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
     const readCapText = resolveCapText(lim.maxReadScenes, 10, '幕');
     const autoThreshold = corpusConfig?.hierarchy?.auto_series_threshold || 250;
@@ -285,11 +285,13 @@ export function buildLowCostSystemPrompt({
         }).slice(0, 12);
     const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
     const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).trim()}\n` : '';
-    const prefilterDesc = fastEngine === 'decision'
-        ? '决策模型两枪精筛 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
-        : (fastEngine === 'chunked-rerank'
-            ? '零向量分块 Rerank + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
-            : '领域词法 BM25F + 正文精确扫描 + 司书手账 + 邻幕脉络');
+    const prefilterDesc = fastEngine === 'hybrid'
+        ? '外部 Rerank 广筛 + 四维并行 Decision（相关/氛围/一手正文/需读原文）+ 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
+        : (fastEngine === 'decision'
+            ? '决策模型两枪精筛 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
+            : (fastEngine === 'chunked-rerank'
+                ? '零向量分块 Rerank + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
+                : '领域词法 BM25F + 正文精确扫描 + 司书手账 + 邻幕脉络'));
     const customPromptText = String(customRetrievalPrompt || '').trim();
     const customBlock = customPromptText
         ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`

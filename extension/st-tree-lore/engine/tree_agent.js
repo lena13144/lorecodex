@@ -1,7 +1,7 @@
 import { stripMarkup, formatCharCount, normalizeOrder, isOrderAllowed, extractJsonObject, normalizeCorpusConfig } from './core_utils.js';
 import { postChatCompletion } from './llm_stream.js';
 import { normalizeLibrarianMemoryInBrowser, matchLibrarianNotesInBrowser, formatLibrarianHintsInBrowser, deriveLibrarianNoteInBrowser, recordLibrarianNoteInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
-import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, rrfFuseLists, requestSceneRerank, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
+import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, rrfFuseLists, requestSceneRerank, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch, runHybridRerankDecisionSearch, formatMultidimTag } from './retrieval.js';
 import { buildAgentTools, buildAgentSystemPrompt, buildLowCostSystemPrompt } from './prompts.js';
 import { idbGetLibrarianMemory, persistLibrarianMemory } from './storage.js';
 
@@ -706,7 +706,12 @@ export function createBrowserTreeAgent(pack) {
         let rerankStatus = hasRerankCfg ? 'skipped' : 'off';
         let rankedFused = [];
         const fastEngine = resolveFastEngine(apiCfg);
-        if (fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
+        const lowCostCtxHint = recentChat
+            .slice(-2)
+            .map((m) => cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 140))
+            .filter(Boolean)
+            .join(' | ');
+        if (fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
             const fastGrep = [
                 ...grepHits.map((g) => ({ node_id: g.node_id, score: g.score || 1, snippet: grepHitMap.get(g.node_id)?.snippet || '' })),
                 ...memHits.map((m) => ({ node_id: m.node_id, score: 1.5, snippet: '' })),
@@ -717,6 +722,39 @@ export function createBrowserTreeAgent(pack) {
                 String(apiCfg.rerankKey || '').trim()
             );
             let tryChunked = fastEngine === 'chunked-rerank';
+            if (fastEngine === 'hybrid') {
+                try {
+                    const hybRes = await runHybridRerankDecisionSearch(primaryQuery, visibleArcs, {
+                        rerankBase: apiCfg.rerankBase,
+                        rerankKey: apiCfg.rerankKey,
+                        rerankModel: apiCfg.rerankModel,
+                        decisionKeys: apiCfg.decisionKeys || apiCfg.decisionKey,
+                        decisionBase: apiCfg.decisionBase,
+                        decisionModel: apiCfg.decisionModel,
+                        aliases: corpusConfig.aliases || [],
+                        grepHits: fastGrep,
+                        bm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
+                        contextHint: lowCostCtxHint,
+                        limit: 22,
+                        signal,
+                    });
+                    if (hybRes.candidates.length) {
+                        rankedFused = hybRes.candidates.map((c) => ({
+                            node_id: c.node_id,
+                            rrfScore: c._score || 0,
+                            rerankScore: c._score ?? null,
+                            sources: c._rrf?.sources || ['rerank', 'decision'],
+                            multidim: c._multidim || c._rrf?.multidim || null,
+                        }));
+                        rerankStatus = `ok:${hybRes.rerankStatus}`;
+                    }
+                } catch (e) {
+                    if (signal?.aborted) throw e;
+                    rerankStatus = `fallback:${String(e?.message || 'hybrid_err').slice(0, 60)}`;
+                    if (hasChunked) tryChunked = true;
+                }
+            }
             if (fastEngine === 'decision') {
                 try {
                     const decRes = await runDecisionPoolSearch(primaryQuery, visibleArcs, {
@@ -907,6 +945,8 @@ export function createBrowserTreeAgent(pack) {
         const candBlock = candidates
             .map((c, idx) => {
                 const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
+                const mdTag = formatMultidimTag(c._rrf?.multidim);
+                if (mdTag) tags.unshift(mdTag);
                 if (c._grep?.cameo) tags.push('客串');
                 const tagStr = tags.length ? `[${tags.join('+')}]` : '';
                 const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
@@ -1115,7 +1155,7 @@ export function createBrowserTreeAgent(pack) {
             String(apiCfg.rerankBase || '').trim() &&
             String(apiCfg.rerankKey || '').trim()
         );
-        if (fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
+        if (fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
             const fastGrepHits = [];
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
@@ -1129,6 +1169,33 @@ export function createBrowserTreeAgent(pack) {
             }
             const fastBm25Hits = bm25fIdx.searchGroups(signals.bm25Groups || [], { allowedIds: new Set(obiById.keys()), limit: 80 });
             let tryChunked = fastEngine === 'chunked-rerank';
+            if (fastEngine === 'hybrid') {
+                try {
+                    const hybRes = await runHybridRerankDecisionSearch(q, visibleArcs, {
+                        rerankBase: apiCfg.rerankBase,
+                        rerankKey: apiCfg.rerankKey,
+                        rerankModel: apiCfg.rerankModel,
+                        decisionKeys: apiCfg.decisionKeys || apiCfg.decisionKey,
+                        decisionBase: apiCfg.decisionBase,
+                        decisionModel: apiCfg.decisionModel,
+                        aliases: corpusConfig.aliases || [],
+                        grepHits: fastGrepHits,
+                        bm25Hits: fastBm25Hits,
+                        retrievalLimits: apiCfg.retrievalLimits,
+                        limit: cap,
+                        signal,
+                    });
+                    if (hybRes.candidates.length) {
+                        return {
+                            ...hybRes,
+                            candidates: hybRes.candidates.map((c) => ({ ...obiById.get(c.node_id), ...c, _grep: fastGrepMap.get(c.node_id) || c._grep || null })),
+                        };
+                    }
+                } catch (err) {
+                    console.warn(`[browser-agent:${corpusId}] hybrid search failed, falling back:`, err?.message || err);
+                    if (hasChunkedRerank) tryChunked = true;
+                }
+            }
             if (fastEngine === 'decision') {
                 try {
                     const decRes = await runDecisionPoolSearch(q, visibleArcs, {
@@ -1611,6 +1678,8 @@ export function createBrowserTreeAgent(pack) {
                     ? `[交火检索 ${cf.took_ms}ms | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
                       cf.candidates.map((c, idx) => {
                           const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (srcMap[s] || s)));
+                          const mdTag = formatMultidimTag(c._multidim || c._rrf?.multidim);
+                          if (mdTag) tags.unshift(mdTag);
                           if (c._grep?.cameo) tags.push('客串');
                           const head = `${idx + 1}. [node_id=${c.node_id} | arc_id=${c.arc_id} | order=${c.order ?? '?'}][${tags.join('+')}] ${c.text}`;
                           const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
