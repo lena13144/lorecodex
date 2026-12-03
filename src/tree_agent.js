@@ -1433,7 +1433,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
   }
 
-  async function searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval }) {
+  async function searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval, prompts }) {
     const query = String(payload.query || '').trim();
     const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
     const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
@@ -1711,33 +1711,17 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       })
       .filter(Boolean)
       .join('\n');
-    const glossaryList = Array.isArray(corpusConfig.glossary) ? corpusConfig.glossary : [];
-    const queryLow = queryContext.toLowerCase();
-    const filteredGlossary = glossaryList.length <= 8
-      ? glossaryList
-      : glossaryList.filter((entry) => {
-          const head = String(entry || '').replace(/^[\s\-•*·]+/, '').split(/[:：]/)[0].trim().toLowerCase();
-          return head && (queryLow.includes(head) || signals.canonicalEntities.some((e) => head.includes(e.toLowerCase())));
-        }).slice(0, 8);
-    const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
-    const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).slice(0, 260)}\n` : '';
     const librarianHints = formatLibrarianHints(matchedNotes);
     const normRecall = normalizeSessionRecall(sessionRecall);
-    const repLimit = Math.min(maxScenes, 3);
-    const customPromptText = String(effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
-    const customBlock = customPromptText
-      ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
-      : '';
-    const sysPrompt =
-      `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
-      `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
-      `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
-      `规则：\n` +
-      `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
-      `2) 优先采信多路交叉命中（如[决策/精排+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
-      `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
-      (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
-      customBlock;
+    const sysPrompt = prompts.buildLowCostSystemPrompt({
+      corpusConfig,
+      queryContext,
+      canonicalEntities: signals.canonicalEntities || [],
+      maxScenes,
+      pov,
+      fastEngine,
+      customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
+    });
     const userPrompt =
       (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
       (librarianHints ? `${librarianHints}\n\n` : '') +
@@ -1924,22 +1908,24 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       throw new Error('chatBase or chatKey not configured');
     }
 
-    const { retrieval } = await loadSharedEngine();
+    const { retrieval, prompts } = await loadSharedEngine();
     const visibleArcs = getVisibleArcs(maxOrder);
     const retrievalMode = String(payload.retrievalMode || effectiveCfg?.retrievalMode || 'agent').trim().toLowerCase();
     if (retrievalMode === 'low-cost') {
-      return searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval });
+      return searchLowCost(payload, effectiveCfg, { t0, maxOrder, maxScenes, pov, visibleArcs, retrieval, prompts });
     }
     const hasFallback = typeof fallbackSearchFn === 'function';
     const hasSeriesTool = seriesList.length >= 2;
-    const tools = buildTools({
-      corpusConfig,
-      stats,
+    const activeFastEngine = typeof retrieval.resolveFastEngine === 'function' ? retrieval.resolveFastEngine(effectiveCfg) : 'legacy';
+    const tools = prompts.buildAgentTools({
+      corpusName: corpusConfig.name,
       categories,
       seriesList,
       toneTags,
       hasSeriesTool,
       hasFallback,
+      fastEngine: activeFastEngine,
+      retrievalLimits: effectiveCfg.retrievalLimits,
     });
 
     const queryContext = [query, onDemand, pov, ...recentChat.slice(-6).map((m) => String(m?.text || ''))]
@@ -1958,11 +1944,10 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     });
     const librarianHints = formatLibrarianHints(matchedNotes);
 
-    const sysPrompt = buildSystemPrompt({
+    const sysPrompt = prompts.buildAgentSystemPrompt({
       corpusConfig,
       stats,
       categories,
-      seriesList,
       toneTags,
       onDemand: Boolean(onDemand),
       maxScenes,
@@ -1972,6 +1957,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       hasFallback,
       visibleArcsCount: visibleArcs.length,
       queryContext,
+      fastEngine: activeFastEngine,
+      retrievalLimits: effectiveCfg.retrievalLimits,
       customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
     });
 

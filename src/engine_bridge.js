@@ -9,6 +9,7 @@ const CORE_MODULES = [
   ['llmStream', 'llm_stream.js'],
   ['librarianMemory', 'librarian_memory.js'],
   ['retrieval', 'retrieval.js'],
+  ['prompts', 'prompts.js'],
 ];
 
 function resolveCoreModulePath(fileName) {

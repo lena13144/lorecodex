@@ -2,6 +2,7 @@ import { stripMarkup, formatCharCount, normalizeOrder, isOrderAllowed, extractJs
 import { postChatCompletion } from './llm_stream.js';
 import { normalizeLibrarianMemoryInBrowser, matchLibrarianNotesInBrowser, formatLibrarianHintsInBrowser, deriveLibrarianNoteInBrowser, recordLibrarianNoteInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
 import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, rrfFuseLists, requestSceneRerank, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
+import { buildAgentTools, buildAgentSystemPrompt, buildLowCostSystemPrompt } from './prompts.js';
 import { idbGetLibrarianMemory, persistLibrarianMemory } from './storage.js';
 
 // In-Browser Tree Agent & Grep Runtime
@@ -920,33 +921,17 @@ export function createBrowserTreeAgent(pack) {
             })
             .filter(Boolean)
             .join('\n');
-        const glossaryList = Array.isArray(corpusConfig.glossary) ? corpusConfig.glossary : [];
-        const queryLow = queryContext.toLowerCase();
-        const filteredGlossary = glossaryList.length <= 8
-            ? glossaryList
-            : glossaryList.filter((entry) => {
-                const head = String(entry || '').replace(/^[\s\-•*·]+/, '').split(/[:：]/)[0].trim().toLowerCase();
-                return head && (queryLow.includes(head) || signals.canonicalEntities.some((e) => head.includes(e.toLowerCase())));
-            }).slice(0, 8);
-        const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
-        const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).slice(0, 260)}\n` : '';
         const librarianHints = formatLibrarianHintsInBrowser(matchedNotes);
         const normRecall = normalizeSessionRecall(sessionRecall);
-        const repLimit = Math.min(maxScenes, 3);
-        const customPromptText = String(apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
-        const customBlock = customPromptText
-            ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
-            : '';
-        const sysPrompt =
-            `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
-            `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
-            `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
-            `规则：\n` +
-            `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
-            `2) 优先采信多路交叉命中（如[向量+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
-            `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
-            (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
-            customBlock;
+        const sysPrompt = buildLowCostSystemPrompt({
+            corpusConfig,
+            queryContext,
+            canonicalEntities: signals.canonicalEntities || [],
+            maxScenes,
+            pov,
+            fastEngine,
+            customRetrievalPrompt: apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
+        });
         const userPrompt =
             (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
             (librarianHints ? `${librarianHints}\n\n` : '') +
@@ -1316,144 +1301,44 @@ export function createBrowserTreeAgent(pack) {
         const visibleSeriesList = buildSeriesListFromVisible(visibleArcs, maxOrder);
 
         const hasSeriesTool = visibleSeriesList.length >= 2;
-        const tools = [];
-        if (hasSeriesTool) {
-            tools.push({
-                type: 'function',
-                function: {
-                    name: 'list_series',
-                    description: `列出《${corpusConfig.name}》Level-0 分卷总览`,
-                    parameters: { type: 'object', properties: { keyword: { type: 'string' } }, required: [] },
-                },
-            });
-        }
-        tools.push(
-            {
-                type: 'function',
-                function: {
-                    name: 'list_story_arcs',
-                    description: `列出《${corpusConfig.name}》篇章目录（支持 series, category, character, keyword, tone 过滤）`,
-                    parameters: {
-                        type: 'object',
-                        properties: {
-                            series: { type: 'string' },
-                            category: { type: 'string' },
-                            character: { type: 'string' },
-                            keyword: { type: 'string' },
-                            tone: { type: 'string' },
-                        },
-                        required: [],
-                    },
-                },
-            },
-            {
-                type: 'function',
-                function: {
-                    name: 'get_arc_scenes',
-                    description: '展开 1~5 个篇章下的分幕摘要目录',
-                    parameters: {
-                        type: 'object',
-                        properties: { arc_ids: { type: 'array', items: { type: 'string' } } },
-                        required: ['arc_ids'],
-                    },
-                },
-            },
-            {
-                type: 'function',
-                function: {
-                    name: 'read_scene',
-                    description: '批量读取 1~10 个场景节点的完整无损原文（可选 focus_query 仅提取命中行上下文窗口）',
-                    parameters: {
-                        type: 'object',
-                        properties: {
-                            scene_node_ids: { type: 'array', items: { type: 'string' } },
-                            focus_query: { type: 'string', description: '可选：只提取包含该关键词（自动展开别名）的上下文窗口，节省 token' },
-                        },
-                        required: ['scene_node_ids'],
-                    },
-                },
-            },
-            {
-                type: 'function',
-                function: {
-                    name: 'grep_scenes',
-                    description: '全库正文毫秒级精确扫描（自动展开人物别名与客串发现）',
-                    parameters: {
-                        type: 'object',
-                        properties: {
-                            query: { type: 'string' },
-                            category: { type: 'string' },
-                            tone: { type: 'string' },
-                            sort_by: { type: 'string', enum: ['relevance', 'diversity', 'rarity'], description: 'relevance(默认) | diversity(按order分段均衡采样防高频刷屏) | rarity(低频稀有线索优先)' },
-                            offset: { type: 'integer', description: '分页偏移量，默认 0' },
-                        },
-                        required: ['query'],
-                    },
-                },
-            },
-            {
-                type: 'function',
-                function: {
-                    name: 'crossfire_search',
-                    description: '【首选全库高速定位雷达】一步完成跨卷全库目录语义定位与正文精排（支持 Gemini Decision 三池决策 / 小分块高并发 Rerank / 混合交火），直接返回最相关的 Top 18~24 幕 node_id 与摘要。凡涉及人物性格/过往、跨章剧情、事件来龙去脉，Turn 1 应优先调用本工具（传入提炼后的干净查询意图），可并行 1 次 grep_scenes 补扫精确专有名词或冷门台词，避免多轮翻目录。',
-                    parameters: {
-                        type: 'object',
-                        properties: {
-                            query: { type: 'string', description: '提炼后的干净查询意图（消解代词、带上角色名或核心事件）' },
-                            limit: { type: 'integer', description: '返回候选条数（3~24，默认 18）' },
-                        },
-                        required: ['query'],
-                    },
-                },
-            },
-            {
-                type: 'function',
-                function: {
-                    name: 'get_character_timeline',
-                    description: '【人物全量时间线 · 100% 覆盖无遗漏】按时间线一次性列出指定角色（自动展开全部别名）在整本书中出场过的全部篇章与每一幕摘要。凡涉及“总结某人一整本书做过什么 / 从头到尾的完整过往 / 人物弧光”，Turn 1 应直接调用本工具拿全量编年史，再挑最关键的 4~10 幕批量 read_scene 精读原文。',
-                    parameters: {
-                        type: 'object',
-                        properties: {
-                            character: { type: 'string', description: '角色名或别名（如 可露凯、AR15、黑眼、星渊）' },
-                            category: { type: 'string', description: '可选：限定分类/分部（留空则全书 100% 覆盖）' },
-                        },
-                        required: ['character'],
-                    },
-                },
-            }
-        );
+        const activeFastEngine = resolveFastEngine(apiCfg);
+        const visibleCats = [...new Set(visibleArcs.map((x) => x.arc.category).filter(Boolean))];
+        const visibleTones = [...new Set(visibleArcs.flatMap((x) => x.arc.tone_tags || []).filter(Boolean))];
+        const tools = buildAgentTools({
+            corpusName: corpusConfig.name,
+            categories: visibleCats,
+            seriesList: visibleSeriesList,
+            toneTags: visibleTones,
+            hasSeriesTool,
+            hasFallback: false,
+            fastEngine: activeFastEngine,
+            retrievalLimits: apiCfg.retrievalLimits,
+        });
 
-        const glossaryList = corpusConfig.glossary || [];
         const queryCtx = [
             payload.query,
             payload.onDemand,
             ...(Array.isArray(payload.recentChat) ? payload.recentChat.map((m) => m?.text) : []),
             ...(Array.isArray(payload.messages) ? payload.messages.map((m) => m?.content) : []),
-        ].filter(Boolean).join('\n').toLowerCase();
-        const filteredGlossary = glossaryList.length <= 15
-            ? glossaryList
-            : glossaryList.filter((entry) => {
-                const term = String(entry || '').split(/[:：]/)[0].trim().toLowerCase();
-                return term && queryCtx.includes(term);
-            }).slice(0, 15);
-        const glossaryBlock = filteredGlossary.length
-            ? `\n【核心世界观与设定术语】\n` + filteredGlossary.join('\n')
-            : '';
+        ].filter(Boolean).join('\n');
 
-        const customPromptText = String(apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '').trim();
-        const customBlock = customPromptText
-            ? `\n\n【用户自定义检索指令（在不破坏上述工具核实与严格 JSON 输出协议的前提下优先遵循）】\n${customPromptText}`
-            : '';
-
-        const sysPrompt = `你是《${corpusConfig.name}》树形记忆检索 Agent（${stats.arcs} 卷 / ${stats.scenes} 幕 / ${formatCharCount(stats.total_chars)}）。${maxOrder ? `防剧透锁定：order <= ${maxOrder}，严禁泄露后续内容。` : ''}
-${corpusConfig.world_premise || ''}${glossaryBlock}
-【规则】
-1. 跳过判定：纯无关闲聊或未收录原创设定直接输出 {"skip":true,"reason":"..."}；涉及过往经历、设定或台词细节时主动检索。
-2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 read_scene 核实所列节点；否则：总结某人物全书/跨代完整过往或性格弧光时，Turn 1 优先调用 get_character_timeline 拿 100% 覆盖全量编年史；查询具体事件、因果或细节时，Turn 1 优先调用 crossfire_search（单主题只调 1 次；仅当存在独立第二子主题或首轮明显未命中时最多补 1 次，上限 2 次；传入提炼后的干净查询意图，一步直达全库 Top 18~24 候选幕；若有精确冷门词/台词可并行 1 次 grep_scenes），Turn 2 直接批量 read_scene（1~10 个纯编号）精读核实，其余细节补漏优先用本地零成本的 grep_scenes / get_arc_scenes / get_character_timeline。selected_nodes 须经 read_scene 核实，严禁编造。
-3. 选幕：紧扣当前对话直接焦点，严禁发散联想外围大设定或无关背景词（够答即停、勿画蛇添足）；定点查证 1~3 幕；宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 selected_arcs。
-4. 原作未载：对话往事可能来自同人、角色卡或本局经历。grep_scenes 未命中先翻相关人物目录（list_story_arcs + get_arc_scenes）一轮；仍找不到即停搜，最多再 read_scene 一次补原作背景后输出（无背景则 skip）。guide 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
-5. 停止调工具后仅输出单个严格 JSON：
-{"skip":false,"selected_nodes":["经read_scene核实的node_id"],"selected_arcs":["可选宏观arc_id"],"timeline_note":"时间线阶段","guide":"结构化导读并标注[node_id]","memory_note":{"topic":"可选：8~24字主题","triggers":["3~6个角色+场景线索词"],"summary":"1句话路标"}}${customBlock}`;
+        const sysPrompt = buildAgentSystemPrompt({
+            corpusConfig,
+            stats,
+            categories: visibleCats,
+            toneTags: visibleTones,
+            onDemand: Boolean(payload.onDemand),
+            maxScenes,
+            maxChars: payload.maxChars || null,
+            maxOrder,
+            hasSeriesTool,
+            hasFallback: false,
+            visibleArcsCount: visibleArcs.length,
+            queryContext: queryCtx,
+            fastEngine: activeFastEngine,
+            retrievalLimits: apiCfg.retrievalLimits,
+            customRetrievalPrompt: apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
+        });
 
         if (typeof indexedDB !== 'undefined') {
             librarianNotes = await idbGetLibrarianMemory(corpusId);

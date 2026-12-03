@@ -3298,6 +3298,16 @@ async function testMcpAndBrowserEngine() {
           limit: 6,
         });
         assert.strictEqual(unlimOut.candidates.length, 6, 'maxPerArc=0 must allow all 6 scenes from the same arc without capping');
+
+        // 5p) Unified prompts.js: dynamic fastEngine routing, dynamic retrievalLimits, zero corpus-specific examples
+        const legacyTools = shared.prompts.buildAgentTools({ corpusName: '测试书库', fastEngine: 'legacy', retrievalLimits: { maxReadScenes: 0, maxExpandArcs: 0 } });
+        const legacyToolsJson = JSON.stringify(legacyTools);
+        assert(!legacyToolsJson.includes('可露凯') && !legacyToolsJson.includes('AR15'), 'generic tool schema must not hardcode corpus character names');
+        assert(legacyToolsJson.includes('不限数量'), 'retrievalLimits=0 must be reflected in tool descriptions');
+        const legacyPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, stats: { arcs: 10, scenes: 20, total_chars: 10000 }, fastEngine: 'legacy' });
+        const decPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, stats: { arcs: 10, scenes: 20, total_chars: 10000 }, fastEngine: 'decision' });
+        assert(legacyPrompt.includes('以翻树'), 'legacy mode prompt must prioritize tree navigation over crossfire_search');
+        assert(decPrompt.includes('crossfire_search') && decPrompt.includes('get_arc_scenes'), 'decision mode prompt must combine crossfire_search with get_arc_scenes');
       } finally {
         globalThis.fetch = origFetch;
       }

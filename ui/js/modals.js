@@ -558,16 +558,20 @@ export async function openSettingsModal() {
               <textarea id="cfgCustomRetrievalPrompt" rows="3" placeholder="留空即使用内置默认。附加在检索系统提示词末尾（不会破坏底层工具与 JSON 输出协议），例如：导读控制在 150 字以内；优先关注角色间的台词原话与情感细节；纯日常对话不要轻易跳过。">${esc(cfg.customRetrievalPrompt || '')}</textarea>
               <details style="margin-top:6px;">
                 <summary style="cursor:pointer;font-size:11px;color:var(--ink-2);">查看内置默认检索提示词（只读参考）</summary>
-                <pre style="margin:6px 0 0;padding:8px;max-height:220px;overflow:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;background:var(--bg-2,rgba(128,128,128,.08));border:1px solid var(--rule);border-radius:6px;color:var(--ink-2);">${esc(`【多轮深挖 Agent 默认规则】
-1. 跳过判定：纯无关闲聊或未收录原创设定直接输出 {"skip":true,"reason":"..."}；涉及过往经历、设定或台词细节时主动检索。
-2. 寻路：若【图书馆管理员笔记】与当前问题相关，首轮直接 read_scene 核实；总结人物完整过往优先调用 get_character_timeline；查询具体事件/细节优先调用 crossfire_search（单主题 1 次，上限 2 次；冷门词可并行 grep_scenes），Turn 2 批量 read_scene（1~10 个）精读核实。selected_nodes 须经 read_scene 核实，严禁编造。
-3. 选幕：紧扣当前对话直接焦点，严禁发散联想外围大设定或无关背景词；定点查证 1~3 幕，宏观/群像/势力过往 4~10 幕并跨阶段覆盖，宏观脉络可填 selected_arcs。
-4. 原作未载：未命中先翻相关人物目录一轮；仍找不到即停搜，guide 只写“此事原作未载”及原作能对上的部分，不否定或纠正用户。
-5. 停止调工具后仅输出单个严格 JSON（含 skip / selected_nodes / selected_arcs / timeline_note / guide / memory_note）。
+                <pre style="margin:6px 0 0;padding:8px;max-height:220px;overflow:auto;font-size:11px;line-height:1.45;white-space:pre-wrap;background:var(--bg-2,rgba(128,128,128,.08));border:1px solid var(--rule);border-radius:6px;color:var(--ink-2);">${esc(`【多轮深挖 Agent 默认规则（按运行态动态生成）】
+1. 跳过与隐式承接：纯日常闲聊或未收录原创设定直接 skip；若本轮输入极短（如“继续”）但近期对话正涉及原作剧情或伏笔，自动以近期对话焦点检索。
+2. 寻路策略（按意图选工具，可并发）：
+   - 司书手账命中且相关：首轮直接 read_scene 核实；
+   - 人物全书/跨卷弧光：优先 get_character_timeline 拿全量出场脉络；
+   - 指定卷/章全貌，或命中某卷后补全同卷前后因果：用 list_series / list_story_arcs → get_arc_scenes 展开整卷；
+   - 跨卷事件 / 模糊情景 / 原句台词：启用 Decision/Rerank 时优先 crossfire_search + grep_scenes 并行；纯本地模式以翻树 + grep_scenes 为主；
+   - 精读铁律：selected_nodes 必须经 read_scene 读过原文，严禁编造。
+3. 选幕与原作未载：紧扣焦点够答即停；找不到即停搜，guide 如实标注“此事原作未载”，不编造不纠正用户。
+4. 停止调工具后仅输出单个严格 JSON。
 
-【低成本单轮 (low-cost) 默认规则】
-1) 纯日常闲聊或原作未载的同人/原创设定设 skip=true。
-2) 优先采信多路交叉命中或附带精确「正文线索」的幕；scene_node_ids 精选 1~3 幕注入完整原文；跨章节问题把其他阶段放入 outline_node_ids（最多 8 条）。
+【单轮终审 (low-cost) 默认规则】
+1) 仅纯日常闲聊或原作未载设定设 skip=true；短输入（如“继续”）结合近期对话焦点判断。
+2) 优先采信多路交叉命中或附带「正文线索」的幕；scene_node_ids 按你设定的最大幕数精选注入完整原文，跨章节其余阶段放 outline_node_ids。
 3) 所有 node_id 必须来自候选列表，严禁编造。
 
 （你上方填写的自定义指令将附加在末尾，并在不破坏上述工具核实与 JSON 协议的前提下优先遵循）`)}</pre>
