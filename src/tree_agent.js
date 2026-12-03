@@ -904,20 +904,43 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       let totalChars = 0;
       let blockedCount = 0;
 
+      const seenReadIds = new Set();
       for (const sid of sids) {
-        const item = Object.prototype.hasOwnProperty.call(textsData, sid) ? textsData[sid] : null;
-        if (!item) continue;
-        const hasMeta = sceneMetaMap.has(sid);
-        const sm = hasMeta ? sceneMetaMap.get(sid) : {};
+        let realId = sid;
+        let item = Object.prototype.hasOwnProperty.call(textsData, realId) ? textsData[realId] : null;
+        if (!item) {
+          const arc = arcMap.get(sid);
+          if (arc && Array.isArray(arc.scenes)) {
+            const allowedScenes = arc.scenes.filter((s) => {
+              const sm = sceneMetaMap.get(String(s.node_id));
+              return sm && isOrderAllowed(sm.effective_order, maxOrder);
+            });
+            if (allowedScenes.length === 1) {
+              realId = String(allowedScenes[0].node_id);
+              item = Object.prototype.hasOwnProperty.call(textsData, realId) ? textsData[realId] : null;
+            } else if (allowedScenes.length > 1) {
+              out.push({
+                arc_id: arc.arc_id,
+                error: '传入的是篇章 arc_id 而非幕 node_id，请改用下方 available_node_ids 中的 node_id 调用 read_scene',
+                available_node_ids: allowedScenes.slice(0, 12).map((s) => ({ node_id: s.node_id, title: s.title })),
+              });
+              continue;
+            }
+          }
+        }
+        if (!item || seenReadIds.has(realId)) continue;
+        const hasMeta = sceneMetaMap.has(realId);
+        const sm = hasMeta ? sceneMetaMap.get(realId) : {};
         const scOrder = sm.effective_order ?? null;
         if ((maxOrder !== null && !hasMeta) || !isOrderAllowed(scOrder, maxOrder)) {
           blockedCount += 1;
-          out.push({ node_id: sid, error: 'blocked by spoiler gate' });
+          out.push({ node_id: realId, error: 'blocked by spoiler gate' });
           continue;
         }
+        seenReadIds.add(realId);
         const cleanText = stripMarkup(item.text);
         const rec = {
-          node_id: sid,
+          node_id: realId,
           arc_id: item.arc_id,
           arc_title: item.arc_title || sm.arc_title || '',
           series: sm.arc_series || '',
@@ -930,8 +953,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           characters: sm.arc_characters || [],
           text: cleanText,
         };
-        state.readScenes.set(sid, rec);
-        state.traversal.readScenes.add(sid);
+        state.readScenes.set(realId, rec);
+        state.traversal.readScenes.add(realId);
 
         let displayText = cleanText;
         if (focusTerms.length) {
@@ -964,7 +987,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
 
         totalChars += displayText.length;
         const outItem = {
-          node_id: sid,
+          node_id: realId,
           arc: rec.arc_title,
           group: item.group,
           title: rec.title,

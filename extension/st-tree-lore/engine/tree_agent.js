@@ -1551,8 +1551,9 @@ export function createBrowserTreeAgent(pack) {
             if (fnName === 'read_scene') {
                 const rawRead = apiCfg.retrievalLimits?.maxReadScenes;
                 const readCap = rawRead === 0 || rawRead === '0' ? Infinity : (Number(rawRead) > 0 ? Math.floor(Number(rawRead)) : 10);
-                const allIds = (Array.isArray(args?.scene_node_ids) ? args.scene_node_ids : [])
-                    .map((rawId) => String(rawId || '').replace(/^node:/i, '').split('|')[0].trim())
+                const rawSids = args?.scene_node_ids ?? args?.node_ids ?? args?.scene_ids ?? args?.node_id ?? args?.scene_id ?? args?.id ?? [];
+                const allIds = (Array.isArray(rawSids) ? rawSids : [rawSids])
+                    .map((rawId) => String(rawId || '').replace(/^(?:node_id=|node:)/i, '').split('|')[0].trim())
                     .filter(Boolean);
                 const ids = Number.isFinite(readCap) ? allIds.slice(0, readCap) : allIds;
                 const focusQuery = String(args?.focus_query || '').trim();
@@ -1591,14 +1592,34 @@ export function createBrowserTreeAgent(pack) {
                 const out = [];
                 const nodeIds = [];
                 const arcIds = [];
+                const seenReadIds = new Set();
                 for (const sid of ids) {
-                    const sm = sceneMetaMap.get(sid);
-                    const raw = textsData[sid];
+                    let realId = sid;
+                    let sm = sceneMetaMap.get(realId);
+                    let raw = textsData[realId];
+                    // Fallback when a weak model passes arc_id instead of scene node_id
+                    if (!sm || !raw) {
+                        const foundArc = visibleArcs.find((x) => String(x.arc.arc_id) === String(sid));
+                        if (foundArc && foundArc.scenes.length === 1) {
+                            realId = String(foundArc.scenes[0].node_id);
+                            sm = sceneMetaMap.get(realId);
+                            raw = textsData[realId];
+                        } else if (foundArc && foundArc.scenes.length > 1) {
+                            out.push({
+                                arc_id: foundArc.arc.arc_id,
+                                error: '传入的是篇章 arc_id 而非幕 node_id，请改用下方 available_node_ids 中的 node_id 调用 read_scene',
+                                available_node_ids: foundArc.scenes.slice(0, 12).map((s) => ({ node_id: s.node_id, title: s.title })),
+                            });
+                            continue;
+                        }
+                    }
                     if (!sm || !raw || !isOrderAllowed(sm.effective_order, maxOrder)) continue;
+                    if (seenReadIds.has(realId)) continue;
+                    seenReadIds.add(realId);
                     const cleanText = stripMarkup(raw.text);
                     const { text: bodyText, focused } = extractFocus(cleanText);
                     const rec = {
-                        node_id: sid,
+                        node_id: realId,
                         arc_id: sm.arc_id,
                         arc_title: sm.arc_title,
                         category: sm.arc_category,
@@ -1608,9 +1629,9 @@ export function createBrowserTreeAgent(pack) {
                         ...(focused ? { focused: true } : {}),
                         text: bodyText,
                     };
-                    readScenesMap.set(sid, rec);
-                    readNodesSet.add(sid);
-                    nodeIds.push(sid);
+                    readScenesMap.set(realId, rec);
+                    readNodesSet.add(realId);
+                    nodeIds.push(realId);
                     if (sm.arc_id && !arcIds.includes(sm.arc_id)) arcIds.push(sm.arc_id);
                     out.push(rec);
                 }
@@ -1868,10 +1889,27 @@ export function createBrowserTreeAgent(pack) {
                 : null;
             return { ...sc, present };
         };
+        const hydrateScene = (id) => {
+            const sm = sceneMetaMap.get(id);
+            const raw = textsData[id];
+            if (!sm || !raw || !isOrderAllowed(sm.effective_order, maxOrder)) return null;
+            const cleanText = stripMarkup(raw.text);
+            return {
+                node_id: id,
+                arc_id: sm.arc_id,
+                arc_title: sm.arc_title,
+                category: sm.arc_category,
+                title: sm.title || sm.group_title,
+                order: sm.effective_order,
+                chars: cleanText.length,
+                text: cleanText,
+            };
+        };
         for (const id of wantedIds) {
-            if (pickedIds.has(id)) continue;
-            if (readScenesMap.has(id) && finalScenes.length < maxScenes) {
-                finalScenes.push(withPresent(readScenesMap.get(id)));
+            if (pickedIds.has(id) || finalScenes.length >= maxScenes) continue;
+            const sc = readScenesMap.get(id) || hydrateScene(id);
+            if (sc) {
+                finalScenes.push(withPresent(sc));
                 pickedIds.add(id);
             }
         }
@@ -1896,7 +1934,7 @@ export function createBrowserTreeAgent(pack) {
         const guideRefs = guide.match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
         for (const raw of guideRefs) {
             const id = raw.slice(1, -1).trim();
-            if (id && !pickedIds.has(id) && nodeMap.has(id)) interpretedIds.add(id);
+            if (id && !pickedIds.has(id) && sceneMetaMap.has(id)) interpretedIds.add(id);
         }
         const wantedArcIds = [...new Set(
             (Array.isArray(parsed?.selected_arcs) ? parsed.selected_arcs : [])
@@ -1912,8 +1950,8 @@ export function createBrowserTreeAgent(pack) {
         };
         for (const aid of wantedArcIds) addOutlineArc(aid);
         for (const nid of interpretedIds) {
-            const rec = nodeMap.get(nid);
-            if (rec?.arc?.arc_id) addOutlineArc(rec.arc.arc_id);
+            const sm = sceneMetaMap.get(nid);
+            if (sm?.arc_id) addOutlineArc(sm.arc_id);
         }
         const finalOutlines = [];
         for (const aid of outlineArcIdOrder) {
