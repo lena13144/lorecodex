@@ -616,6 +616,10 @@ export async function openSettingsModal() {
                 <label class="fld">Rerank 单文档字符上限（默认 2000 · 0=不截断）</label>
                 <input id="cfgLimRerankDocChars" type="number" min="0" step="500" value="${esc(cfg.retrievalLimits?.rerankDocMaxChars ?? '')}" placeholder="留空默认 2000（适配小窗口如 BGE-M3；长窗口可调高或填 0）" />
               </div>
+              <label style="display:flex;align-items:flex-start;gap:6px;font-size:12px;margin-top:6px;cursor:pointer;line-height:1.45;">
+                <input id="cfgLimLowCostFullText" type="checkbox" ${cfg.retrievalLimits?.lowCostFullText ? 'checked' : ''} style="margin-top:2px;" />
+                <span><strong>单轮模式（low-cost）直喂候选幕完整原文</strong>（约 5 万～12 万字 · 适合按次计费、严限 RPM 或不支持工具调用的 128K+ 大上下文渠道；单枪即可读到摘要未载的原句与暗语）</span>
+              </label>
             </details>
           </div>
         </details>
@@ -730,6 +734,7 @@ export async function openSettingsModal() {
               const n = Number(raw);
               if (Number.isFinite(n) && n >= 0) out[k] = Math.floor(n);
             }
+            if ($('#cfgLimLowCostFullText')?.checked) out.lowCostFullText = true;
             return out;
           })(),
         };

@@ -276,6 +276,7 @@ function applyCfgPatch(target, patch) {
         if (Number.isFinite(n) && n >= 0) clean[k] = Math.floor(n);
       }
     }
+    if (patch.retrievalLimits.lowCostFullText) clean.lowCostFullText = true;
     target.retrievalLimits = clean;
   }
   if (typeof patch.decisionKeys === 'string') {

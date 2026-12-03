@@ -271,6 +271,7 @@ export function buildLowCostSystemPrompt({
     maxScenes = 5,
     pov = '',
     fastEngine = 'legacy',
+    fullText = false,
     customRetrievalPrompt = '',
 } = {}) {
     const name = corpusConfig.name || 'LoreCodex';
@@ -294,10 +295,15 @@ export function buildLowCostSystemPrompt({
         ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
         : '';
 
+    const materialLabel = fullText ? '跨卷候选幕的完整无损原文' : '跨卷候选书腰（部分附带正文命中线索）';
+    const guideRule = fullText
+        ? '完整脉络导读（请直接依据原文细节与原句作答并标注 [node_id]，skip时为空）'
+        : '完整脉络导读（跨章节大题可覆盖全阶段，skip时为空）';
+
     return (
-        `你是《${name}》的单轮典籍终审员。下面已由「${prefilterDesc}」初筛出跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
-        `请通览全部候选书腰与正文线索，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
-        `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可覆盖全阶段，skip时为空）"}\n` +
+        `你是《${name}》的单轮典籍终审员。下面已由「${prefilterDesc}」初筛出${materialLabel}。${premiseBlock}${glossaryBlock}` +
+        `请通览全部候选内容，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
+        `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"${guideRule}"}\n` +
         `规则：\n` +
         `1) 仅当对话属于纯日常闲聊或原作未载的同人/原创设定时，设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
         `2) 优先采信多路交叉命中（如[决策+正文]、[精排+正文]、[词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最多 ${Math.max(1, Number(maxScenes) || 5)} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（只注入精炼脉络大纲不塞原文）。\n` +

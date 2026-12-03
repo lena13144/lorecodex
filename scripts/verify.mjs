@@ -3308,6 +3308,8 @@ async function testMcpAndBrowserEngine() {
         const decPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, stats: { arcs: 10, scenes: 20, total_chars: 10000 }, fastEngine: 'decision' });
         assert(legacyPrompt.includes('以翻树'), 'legacy mode prompt must prioritize tree navigation over crossfire_search');
         assert(decPrompt.includes('crossfire_search') && decPrompt.includes('get_arc_scenes'), 'decision mode prompt must combine crossfire_search with get_arc_scenes');
+        const lcFullPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fullText: true, maxScenes: 6 });
+        assert(lcFullPrompt.includes('完整无损原文') && lcFullPrompt.includes('最多 6 幕'), 'low-cost fullText prompt must reflect full-text mode and user maxScenes');
       } finally {
         globalThis.fetch = origFetch;
       }

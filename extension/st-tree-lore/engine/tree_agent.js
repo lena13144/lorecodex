@@ -902,6 +902,7 @@ export function createBrowserTreeAgent(pack) {
         if (typeof onProgress === 'function') {
             onProgress({ turn: 1, kind: 'content', toolNames: [] });
         }
+        const feedFullText = Boolean(apiCfg?.retrievalLimits?.lowCostFullText);
         const sourceLabelMap = { bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
         const candBlock = candidates
             .map((c, idx) => {
@@ -909,10 +910,15 @@ export function createBrowserTreeAgent(pack) {
                 if (c._grep?.cameo) tags.push('客串');
                 const tagStr = tags.length ? `[${tags.join('+')}]` : '';
                 const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
+                if (feedFullText) {
+                    const rawEntry = textsData[c.node_id];
+                    const body = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
+                    return body ? `${head}\n${body}` : head;
+                }
                 const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
                 return head + snip;
             })
-            .join('\n');
+            .join(feedFullText ? '\n\n' : '\n');
         const recentBlock = recentChat
             .slice(-5)
             .map((m) => {
@@ -930,6 +936,7 @@ export function createBrowserTreeAgent(pack) {
             maxScenes,
             pov,
             fastEngine,
+            fullText: feedFullText,
             customRetrievalPrompt: apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
         });
         const userPrompt =
@@ -937,7 +944,7 @@ export function createBrowserTreeAgent(pack) {
             (librarianHints ? `${librarianHints}\n\n` : '') +
             (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
             `【本轮用户输入】\n${query || onDemand}\n\n` +
-            `【候选目录书腰（仅可从中挑选 node_id）】\n${candBlock}`;
+            `【${feedFullText ? '候选完整原文' : '候选目录书腰'}（仅可从中挑选 node_id）】\n${candBlock}`;
 
         const res = await callChat({
             base: apiCfg.chatBase,

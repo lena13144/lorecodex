@@ -1714,17 +1714,23 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       };
     }
 
-    const sourceLabelMap = { vector: '向量', bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排' };
+    const feedFullText = Boolean(effectiveCfg?.retrievalLimits?.lowCostFullText);
+    const sourceLabelMap = { bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
     const candBlock = candidates
       .map((c, idx) => {
         const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
         if (c._grep?.cameo) tags.push('客串');
         const tagStr = tags.length ? `[${tags.join('+')}]` : '';
         const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
+        if (feedFullText) {
+          const rawEntry = Object.prototype.hasOwnProperty.call(textsData, c.node_id) ? textsData[c.node_id] : null;
+          const body = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
+          return body ? `${head}\n${body}` : head;
+        }
         const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
         return head + snip;
       })
-      .join('\n');
+      .join(feedFullText ? '\n\n' : '\n');
     const recentBlock = recentChat
       .slice(-5)
       .map((m) => {
@@ -1742,6 +1748,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       maxScenes,
       pov,
       fastEngine,
+      fullText: feedFullText,
       customRetrievalPrompt: effectiveCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
     });
     const userPrompt =
@@ -1749,7 +1756,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       (librarianHints ? `${librarianHints}\n\n` : '') +
       (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
       `【本轮用户输入】\n${query || onDemand}\n\n` +
-      `【候选目录书腰（仅可从中挑选 node_id）】\n${candBlock}`;
+      `【${feedFullText ? '候选完整原文' : '候选目录书腰'}（仅可从中挑选 node_id）】\n${candBlock}`;
 
     const tReq = Date.now();
     const res = await callChat({
