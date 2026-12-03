@@ -1110,7 +1110,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const guideMatches = String(guide || '').match(/\[(\d{3,6}|[a-zA-Z0-9_-]{2,24})\]/g) || [];
     for (const raw of guideMatches) {
       const id = raw.slice(1, -1).trim();
-      if (id && !selectedSet.has(id) && nodeMap.has(id)) interpretedSet.add(id);
+      if (id && !selectedSet.has(id) && sceneMetaMap.has(id)) interpretedSet.add(id);
     }
 
     const arcIdOrder = [];
@@ -1124,7 +1124,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     };
     for (const x of wantedArcIds || []) addArc(x);
     for (const nid of interpretedSet) {
-      const rec = nodeMap.get(nid);
+      const rec = sceneMetaMap.get(nid);
       if (rec?.arc_id) addArc(rec.arc_id);
     }
     if (!arcIdOrder.length) return [];
