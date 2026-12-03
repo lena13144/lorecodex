@@ -251,12 +251,24 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
   );
 
   function resolveMaxOrder(rawMaxOrder) {
+    const cfgHardCap = normalizeOrder(corpusConfig.spoiler_gate?.hard_cap);
+    const envHardCap = normalizeOrder(process.env.LORECODEX_MAX_ORDER_CAP);
+    let hardCap = cfgHardCap;
+    if (envHardCap !== null) {
+      hardCap = hardCap === null ? envHardCap : Math.min(hardCap, envHardCap);
+    }
+    let requested = null;
     if (rawMaxOrder === undefined || rawMaxOrder === null || rawMaxOrder === '') {
-      return corpusConfig.spoiler_gate?.enabled
+      requested = corpusConfig.spoiler_gate?.enabled
         ? normalizeOrder(corpusConfig.spoiler_gate.default_max_order)
         : null;
+    } else {
+      requested = normalizeOrder(rawMaxOrder);
     }
-    return normalizeOrder(rawMaxOrder);
+    if (hardCap !== null) {
+      return requested !== null ? Math.min(requested, hardCap) : hardCap;
+    }
+    return requested;
   }
 
   function getVisibleArcs(maxOrder) {
@@ -348,24 +360,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return cachedBm25fIdx;
   }
 
-  let cachedTocVectors = undefined;
-  function getTocVectors() {
-    if (cachedTocVectors !== undefined) return cachedTocVectors;
-    const vecPath = path.join(corpusDir, 'toc_vectors.json');
-    if (!fs.existsSync(vecPath)) {
-      cachedTocVectors = null;
-      return null;
-    }
-    try {
-      const parsed = JSON.parse(fs.readFileSync(vecPath, 'utf8'));
-      cachedTocVectors = parsed && Array.isArray(parsed.items) && parsed.items.length ? parsed : null;
-    } catch (err) {
-      console.warn(`[tree-agent:${corpusId}] failed to parse toc_vectors.json: ${err.message}`);
-      cachedTocVectors = null;
-    }
-    return cachedTocVectors;
-  }
-
   function buildVisibleObiPool(visibleArcs, retrieval) {
     const obiPool = [];
     const obiById = new Map();
@@ -395,52 +389,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       if (arcIds.length) visibleArcScenes.set(arc.arc_id, arcIds);
     }
     return { obiPool, obiById, visibleArcScenes };
-  }
-
-  async function runVectorCrossFire(probesInput, fallbackText, effectiveCfg, obiById, retrieval, { limit = 60 } = {}) {
-    let vectorHits = [];
-    let vectorStatus = 'skipped';
-    let vectorWeight = 0;
-    let vectorMeta = null;
-    const vecIdx = getTocVectors();
-    if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
-      const embedModel = String(effectiveCfg.embedModel || vecIdx.model || '').trim();
-      const hasEmbedEndpoint = Boolean(String(effectiveCfg.embedBase || effectiveCfg.chatBase || '').trim());
-      const hasAnyKey = Boolean(String(effectiveCfg.embedKey || effectiveCfg.chatKey || '').trim());
-      if (embedModel && hasEmbedEndpoint && hasAnyKey && vecIdx.model === embedModel) {
-        try {
-          const probes = probesInput.length
-            ? probesInput
-            : [{ name: 'focus', text: String(fallbackText || '').slice(0, 320), weight: 1.0 }];
-          const qVecs = await retrieval.requestTocEmbeddings(probes.map((p) => p.text), {
-            embedBase: effectiveCfg.embedBase || '',
-            chatBase: effectiveCfg.chatBase || '',
-            embedKey: effectiveCfg.embedKey || '',
-            chatKey: effectiveCfg.chatKey || '',
-            embedModel,
-          });
-          const validPairs = Array.isArray(qVecs)
-            ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
-            : [];
-          if (validPairs.length) {
-            const cf = retrieval.scoreVectorCrossFire(
-              validPairs.map((x) => x.probe),
-              validPairs.map((x) => x.vec),
-              vecIdx.items,
-              obiById,
-              { limit }
-            );
-            vectorHits = cf.hits;
-            vectorWeight = cf.vectorWeight;
-            vectorMeta = { probes: validPairs.length, confidence: cf.confidence, weight: cf.vectorWeight, z: cf.zScore };
-            vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
-          }
-        } catch (e) {
-          vectorStatus = `fallback:${String(e?.message || 'embed_err').slice(0, 40)}`;
-        }
-      }
-    }
-    return { vectorHits, vectorStatus, vectorWeight, vectorMeta };
   }
 
   function runGrepCrossFire(signals, obiById, maxOrder, { defaultLimit = 12, cameoBoost = false } = {}) {
@@ -481,8 +429,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const rerankModel = String(effectiveCfg?.rerankModel || '').trim();
     const hasRerankCfg = Boolean(
       rerankModel
-      && String(effectiveCfg?.rerankBase || effectiveCfg?.embedBase || effectiveCfg?.chatBase || '').trim()
-      && String(effectiveCfg?.rerankKey || effectiveCfg?.embedKey || effectiveCfg?.chatKey || '').trim()
+      && String(effectiveCfg?.rerankBase || effectiveCfg?.chatBase || '').trim()
+      && String(effectiveCfg?.rerankKey || effectiveCfg?.chatKey || '').trim()
     );
     return { rerankModel, hasRerankCfg };
   }
@@ -503,8 +451,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankBase: effectiveCfg.rerankBase || '',
           rerankKey: effectiveCfg.rerankKey || '',
           rerankModel,
-          embedBase: effectiveCfg.embedBase || '',
-          embedKey: effectiveCfg.embedKey || '',
           chatBase: effectiveCfg.chatBase || '',
           chatKey: effectiveCfg.chatKey || '',
         });
@@ -537,7 +483,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const t0 = Date.now();
     const q = String(rawQuery || '').trim();
     const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
-    if (!q) return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+    if (!q) return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
 
     const { obiById } = buildVisibleObiPool(visibleArcs, retrieval);
     const bm25fIdx = getBm25fIndex(retrieval);
@@ -549,8 +495,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     const hasChunkedRerank = Boolean(
       typeof retrieval.runChunkedRerankSearch === 'function' &&
       String(effectiveCfg.rerankModel || '').trim() &&
-      (String(effectiveCfg.rerankBase || '').trim() || String(effectiveCfg.embedBase || '').trim()) &&
-      (String(effectiveCfg.rerankKey || '').trim() || String(effectiveCfg.embedKey || '').trim())
+      String(effectiveCfg.rerankBase || '').trim() &&
+      String(effectiveCfg.rerankKey || '').trim()
     );
     let tryChunkedRerank = fastEngine === 'chunked-rerank';
     if (fastEngine === 'decision' && typeof retrieval.runDecisionPoolSearch === 'function') {
@@ -580,8 +526,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankBase: effectiveCfg.rerankBase,
           rerankKey: effectiveCfg.rerankKey,
           rerankModel: effectiveCfg.rerankModel,
-          embedBase: effectiveCfg.embedBase,
-          embedKey: effectiveCfg.embedKey,
           aliases: corpusConfig.aliases || [],
           grepHits,
           limit: cap,
@@ -597,28 +541,16 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       }
     }
 
-    const { vectorHits, vectorStatus, vectorWeight, vectorMeta } = await runVectorCrossFire(
-      signals.vectorProbes,
-      q,
-      effectiveCfg,
-      obiById,
-      retrieval,
-      { limit: 60 }
-    );
-    const vectorConf = vectorMeta?.confidence || 0;
-
     const bm25Hits = signals.bm25Groups.length
       ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
       : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
 
     const { hasRerankCfg } = getRerankConfig(effectiveCfg);
     const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0;
-    const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && vectorConf >= 0.45 ? 0.65 : 1.0);
-    const effVectorWeight = vectorHits.length ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3))) : 0;
+    const bm25Weight = hasLexicalAnchor ? 1.2 : 1.0;
 
     const fused = retrieval.rrfFuseLists(
       [
-        { source: 'vector', items: vectorHits, weight: effVectorWeight },
         { source: 'bm25', items: bm25Hits, weight: bm25Weight },
         { source: 'grep', items: grepHits, weight: 1.2 },
       ],
@@ -640,7 +572,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return {
       took_ms: Date.now() - t0,
       candidates,
-      vectorStatus,
       rerankStatus,
       bm25Hits: bm25Hits.length,
       grepHits: grepHits.length,
@@ -1111,9 +1042,9 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       const nodeIds = cf.candidates.map((c) => c.node_id);
       const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];
       arcIds.forEach((id) => state.traversal.listedArcs.add(id));
-      const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
+      const srcMap = { bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
       const text = cf.candidates.length
-        ? `[交火检索 ${cf.took_ms}ms | 向量:${cf.vectorStatus} | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
+        ? `[交火检索 ${cf.took_ms}ms | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
           cf.candidates.map((c, idx) => {
             const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (srcMap[s] || s)));
             if (c._grep?.cameo) tags.push('客串');
@@ -1518,22 +1449,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       expandAliases: grepEngine.expandAliases,
     });
 
-    // Route 1: Multi-Probe Vector Cross-Fire
-    const { vectorHits, vectorStatus, vectorWeight, vectorMeta } = await runVectorCrossFire(
-      signals.vectorProbes,
-      primaryQuery,
-      effectiveCfg,
-      obiById,
-      retrieval,
-      { limit: 80 }
-    );
-
-    // Route 2: Domain-Trie BM25F
+    // Route 1: Domain-Trie BM25F
     const bm25Hits = signals.bm25Groups.length
       ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 60 })
       : bm25fIdx.search(primaryQuery, { allowedIds: obiById, limit: 60 });
 
-    // Route 3: High-SNR Full-Text Grep Cross-Fire
+    // Route 2: High-SNR Full-Text Grep Cross-Fire
     const { grepHits, grepHitMap, ranGrepQueries } = runGrepCrossFire(signals, obiById, maxOrder, {
       defaultLimit: 14,
       cameoBoost: true,
@@ -1564,16 +1485,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     }
 
     const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0 || signals.recentEntities.length > 0;
-    const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && (vectorMeta?.confidence || 0) >= 0.45 ? 0.65 : 1.0);
-    const effVectorWeight = vectorHits.length
-      ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3)))
-      : 0;
+    const bm25Weight = hasLexicalAnchor ? 1.2 : 1.0;
 
     const { hasRerankCfg } = getRerankConfig(effectiveCfg);
     const distinctSeriesCount = new Set(obiPool.map((x) => x.series).filter(Boolean)).size;
     const fused = retrieval.rrfFuseLists(
       [
-        { source: 'vector', items: vectorHits, weight: effVectorWeight },
         { source: 'bm25', items: bm25Hits, weight: bm25Weight },
         { source: 'grep', items: grepHits, weight: 1.2 },
         { source: 'memory', items: memHits, weight: 1.1 },
@@ -1638,8 +1555,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
           rerankBase: effectiveCfg.rerankBase,
           rerankKey: effectiveCfg.rerankKey,
           rerankModel: effectiveCfg.rerankModel,
-          embedBase: effectiveCfg.embedBase,
-          embedKey: effectiveCfg.embedKey,
           aliases: corpusConfig.aliases || [],
           grepHits: fastGrep,
           limit: 22,
@@ -1698,12 +1613,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     }
 
     const prefilterPreview =
-      `候选书腰 ${candidates.length} 条（向量 ${vectorStatus} / BM25F ${bm25Hits.length} / 正文grep ${grepHits.length} / Rerank ${rerankStatus} / 手账 ${memHits.length}${neighborsAdded ? ` / 邻幕 +${neighborsAdded}` : ''}）:\n` +
+      `候选书腰 ${candidates.length} 条（BM25F ${bm25Hits.length} / 正文grep ${grepHits.length} / Rerank ${rerankStatus} / 手账 ${memHits.length}${neighborsAdded ? ` / 邻幕 +${neighborsAdded}` : ''}）:\n` +
       candidates.slice(0, 8).map((c) => `- [${c.node_id}] ${c.arc_title} · ${c.title}`).join('\n');
     trace.push({
       turn: 0,
       tool: 'low_cost_prefilter',
-      args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded, grepQueries: ranGrepQueries },
+      args: { rerankStatus, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded, grepQueries: ranGrepQueries },
       result_preview: prefilterPreview,
     });
     steps.push({
@@ -1714,8 +1629,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       reasoning: '',
       calls: [{
         name: 'low_cost_prefilter',
-        args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded },
-        summary: `交火预筛：向量(${vectorStatus}) + BM25F(${bm25Hits.length}) + 正文(${grepHits.length})${rerankStatus !== 'off' ? ` + Rerank(${rerankStatus})` : ''} → ${candidates.length}条书腰`,
+        args: { rerankStatus, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded },
+        summary: `交火预筛：BM25F(${bm25Hits.length}) + 正文(${grepHits.length})${rerankStatus !== 'off' ? ` + Rerank(${rerankStatus})` : ''} → ${candidates.length}条书腰`,
         result_preview: prefilterPreview,
         meta: {},
       }],
@@ -1798,12 +1713,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
       : '';
     const sysPrompt =
-      `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「多探针向量交火 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
+      `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
       `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
       `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
       `规则：\n` +
       `1) 若当前消息只是纯日常闲聊或原作未载的同人/原创设定，务必设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
-      `2) 优先采信多路交叉命中（如[向量+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
+      `2) 优先采信多路交叉命中（如[决策/精排+词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最具代表性的 1~${repLimit} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（最多 8 条，只注入精炼脉络大纲不塞原文）。\n` +
       `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
       (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +
       customBlock;

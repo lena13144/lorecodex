@@ -70,9 +70,6 @@ const defaultCfg = {
   chatBase: 'https://api.openai.com/v1',
   chatKey: '',
   chatModel: 'deepseek-chat',
-  embedBase: '',
-  embedKey: '',
-  embedModel: '',
   rerankBase: '',
   rerankKey: '',
   rerankModel: '',
@@ -106,9 +103,6 @@ if (process.env.RETRIEVAL_MODE) runtimeCfg.retrievalMode = normalizeRetrievalMod
 if (process.env.CHAT_BASE) runtimeCfg.chatBase = process.env.CHAT_BASE;
 if (process.env.CHAT_KEY) runtimeCfg.chatKey = process.env.CHAT_KEY;
 if (process.env.CHAT_MODEL) runtimeCfg.chatModel = process.env.CHAT_MODEL;
-if (process.env.EMBED_BASE) runtimeCfg.embedBase = cleanApiBaseUrl(process.env.EMBED_BASE);
-if (process.env.EMBED_KEY) runtimeCfg.embedKey = process.env.EMBED_KEY.trim();
-if (process.env.EMBED_MODEL) runtimeCfg.embedModel = process.env.EMBED_MODEL.trim();
 if (process.env.RERANK_BASE) runtimeCfg.rerankBase = cleanApiBaseUrl(process.env.RERANK_BASE);
 if (process.env.RERANK_KEY) runtimeCfg.rerankKey = process.env.RERANK_KEY.trim();
 if (process.env.RERANK_MODEL) runtimeCfg.rerankModel = process.env.RERANK_MODEL.trim();
@@ -195,6 +189,36 @@ function isLocalOrAllowedOrigin(origin) {
   }
 }
 
+function isAllowedHostHeader(req) {
+  const rawHost = String(req?.headers?.host || '').trim();
+  if (!rawHost) return false;
+  const extraHosts = String(process.env.ALLOWED_HOSTS || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter(Boolean);
+  if (extraHosts.includes('*') || extraHosts.includes(rawHost.toLowerCase())) return true;
+  let hostname = '';
+  try {
+    hostname = new URL(`http://${rawHost}`).hostname.toLowerCase();
+  } catch (_) {
+    return false;
+  }
+  if (!hostname) return false;
+  if (extraHosts.includes(hostname)) return true;
+  if (isPrivateOrLocalHostname(hostname)) return true;
+  const extraOrigins = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (extraOrigins.includes('*')) return true;
+  for (const eo of extraOrigins) {
+    try {
+      if (new URL(eo).hostname.toLowerCase() === hostname) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
 function getCorsHeaders(req) {
   const origin = req?.headers?.origin;
   if (origin && isLocalOrAllowedOrigin(origin, req)) {
@@ -208,7 +232,6 @@ function getCorsHeaders(req) {
 
 const ENDPOINT_KEY_PAIRS = [
   { baseField: 'chatBase', keyField: 'chatKey', allowClearBase: false },
-  { baseField: 'embedBase', keyField: 'embedKey', allowClearBase: true },
   { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
 ];
 
@@ -239,7 +262,7 @@ function applyCfgPatch(target, patch) {
       if (v && !/^\*+$/.test(v)) target[k] = v;
     }
   }
-  for (const k of ['embedModel', 'rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
+  for (const k of ['rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }
@@ -272,6 +295,9 @@ function saveCfg(patch) {
   delete runtimeCfg.disableThinking;
   delete runtimeCfg.max_tokens;
   delete runtimeCfg.reasoning_effort;
+  delete runtimeCfg.embedBase;
+  delete runtimeCfg.embedKey;
+  delete runtimeCfg.embedModel;
   try {
     writeJsonAtomic(CFG_FILE, runtimeCfg);
   } catch (err) {
@@ -287,8 +313,10 @@ function mergeCfg(patch) {
 
 function safeCfg() {
   const out = { ...runtimeCfg };
+  delete out.embedBase;
+  delete out.embedKey;
+  delete out.embedModel;
   if (out.chatKey) out.chatKey = '***';
-  if (out.embedKey) out.embedKey = '***';
   if (out.rerankKey) out.rerankKey = '***';
   if (out.decisionKeys) out.decisionKeys = '***';
   return out;
@@ -601,6 +629,10 @@ const server = http.createServer(async (req, res) => {
       return res.end();
     }
 
+    if (!isAllowedHostHeader(req)) {
+      return send({ error: 'forbidden host' }, 403);
+    }
+
     const parsedUrl = new URL(req.url, 'http://localhost');
     const pathname = parsedUrl.pathname;
 
@@ -749,6 +781,57 @@ const server = http.createServer(async (req, res) => {
         return send({ error: '文件解码为空' }, 400);
       }
 
+      // Direct hydration path for index-only `.loreindex.json` paired with a local source novel.
+      const fnameLower = String(payload.filename || '').toLowerCase();
+      if (fnameLower.endsWith('.loreindex.json') || payload.sourceContentBase64) {
+        const srcB64 = String(payload.sourceContentBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
+        if (!srcB64) {
+          return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
+        }
+        const srcBuf = Buffer.from(srcB64, 'base64');
+        const srcName = String(payload.sourceFilename || 'novel.txt');
+        const { pathToFileURL } = require('url');
+        const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+        const indexJson = JSON.parse(fileBuffer.toString('utf8'));
+        const rawText = srcName.toLowerCase().endsWith('.epub')
+          ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
+          : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
+        const hydrated = importerMod.hydrateLoreIndexWithNovel({
+          indexPack: indexJson,
+          rawText,
+          corpusId,
+          name: String(payload.name || '').trim() || corpusId,
+          cleanAds: payload.cleanAds !== false,
+          stripBlocks: String(payload.stripBlocks || ''),
+        });
+        const outDir = path.join(CORPORA_DIR, corpusId);
+        fs.mkdirSync(outDir, { recursive: true });
+        fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
+        fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
+        corpusManager.reload();
+        const hr = hydrated.hydrationReport;
+        const job = {
+          id: `job_hydrate_${Date.now()}`,
+          status: 'done',
+          kind: 'loreindex',
+          corpusId,
+          filename: payload.filename || `${corpusId}.loreindex.json`,
+          startedAt: new Date().toISOString(),
+          finishedAt: new Date().toISOString(),
+          hydrationReport: hr,
+          logs: [
+            `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
+            ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
+          ],
+          error: '',
+        };
+        importJobs.unshift(job);
+        importJobMap.set(job.id, job);
+        return send({ ok: true, job }, 200);
+      }
+
       const job = startImportJob({
         kind,
         corpusId,
@@ -871,18 +954,37 @@ const server = http.createServer(async (req, res) => {
         if (Array.isArray(loadedGraph)) graphData = loadedGraph;
       } catch (_) {}
     }
-    const pack = {
-      format: 'lorecodex-pack-v2',
-      id: cid,
-      config: meta?.config || {},
-      indexData: JSON.parse(fs.readFileSync(idxFile, 'utf8')),
-      textsData: JSON.parse(fs.readFileSync(txtFile, 'utf8')),
-      graphData,
-      exportedAt: new Date().toISOString(),
-    };
+    const indexData = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+    const textsData = JSON.parse(fs.readFileSync(txtFile, 'utf8'));
+    const isIndexOnly = parsedUrl.searchParams.get('mode') === 'index';
+    let pack;
+    let downloadName;
+    if (isIndexOnly) {
+      const { pathToFileURL } = require('url');
+      const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+      pack = importerMod.buildLoreIndexPack({
+        id: cid,
+        config: meta?.config || {},
+        indexData,
+        textsData,
+        graphData,
+      });
+      downloadName = `${cid}.loreindex.json`;
+    } else {
+      pack = {
+        format: 'lorecodex-pack-v2',
+        id: cid,
+        config: meta?.config || {},
+        indexData,
+        textsData,
+        graphData,
+        exportedAt: new Date().toISOString(),
+      };
+      downloadName = `${cid}.lorepack.json`;
+    }
     res.writeHead(200, {
       'Content-Type': 'application/json; charset=utf-8',
-      'Content-Disposition': `attachment; filename="${cid}.lorepack.json"`,
+      'Content-Disposition': `attachment; filename="${downloadName}"`,
       ...getCorsHeaders(req),
     });
     return res.end(JSON.stringify(pack));
@@ -1028,6 +1130,45 @@ const server = http.createServer(async (req, res) => {
       return send({ ok: true, config: safeCfg() });
     } catch (e) {
       return send({ error: e.message }, e.statusCode || 400);
+    }
+  }
+
+  if (req.method === 'POST' && pathname === '/purge-vectors') {
+    if (!isLocalOrAllowedOrigin(req.headers.origin, req)) {
+      return send({ error: 'origin not allowed' }, 403);
+    }
+    try {
+      let removedFiles = 0;
+      let freedBytes = 0;
+      if (fs.existsSync(CORPORA_DIR)) {
+        for (const ent of fs.readdirSync(CORPORA_DIR, { withFileTypes: true })) {
+          if (!ent.isDirectory()) continue;
+          const dir = path.join(CORPORA_DIR, ent.name);
+          for (const f of fs.readdirSync(dir)) {
+            if (f === 'toc_vectors.json' || /^toc_vectors\..+\.json$/i.test(f) || /\.vectors\.json$/i.test(f)) {
+              const full = path.join(dir, f);
+              try {
+                const st = fs.statSync(full);
+                fs.unlinkSync(full);
+                removedFiles += 1;
+                freedBytes += st.size || 0;
+              } catch (_) {}
+            }
+          }
+        }
+      }
+      const hadLegacyCfg = Boolean(runtimeCfg.embedBase || runtimeCfg.embedKey || runtimeCfg.embedModel);
+      delete runtimeCfg.embedBase;
+      delete runtimeCfg.embedKey;
+      delete runtimeCfg.embedModel;
+      if (hadLegacyCfg && fs.existsSync(CFG_FILE)) {
+        try {
+          writeJsonAtomic(CFG_FILE, runtimeCfg);
+        } catch (_) {}
+      }
+      return send({ ok: true, removedFiles, freedBytes, clearedConfig: hadLegacyCfg });
+    } catch (e) {
+      return send({ error: e.message }, 500);
     }
   }
 

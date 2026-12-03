@@ -65,9 +65,6 @@ const defaultSettings = {
     chatBase: '',
     chatKey: '',
     chatModel: '',
-    embedBase: '',
-    embedKey: '',
-    embedModel: '',
     rerankBase: '',
     rerankKey: '',
     rerankModel: '',
@@ -115,8 +112,6 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
         cfg.chatModel || '',
-        cfg.embedModel || '',
-        cfg.embedBase || '',
         cfg.rerankModel || '',
         cfg.rerankBase || '',
         cfg.fastEngine || 'auto',
@@ -353,9 +348,6 @@ function buildApiConfig(cfg) {
     if (cfg.chatBase) out.chatBase = cfg.chatBase.trim();
     if (cfg.chatKey) out.chatKey = cfg.chatKey.trim();
     if (cfg.chatModel) out.chatModel = cfg.chatModel.trim();
-    if (cfg.embedBase) out.embedBase = cfg.embedBase.trim();
-    if (cfg.embedKey) out.embedKey = cfg.embedKey.trim();
-    if (cfg.embedModel) out.embedModel = cfg.embedModel.trim();
     if (cfg.rerankBase) out.rerankBase = cfg.rerankBase.trim();
     if (cfg.rerankKey) out.rerankKey = cfg.rerankKey.trim();
     if (cfg.rerankModel) out.rerankModel = cfg.rerankModel.trim();
@@ -450,9 +442,6 @@ function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}
             chatBase: cfg.chatBase || '',
             chatKey: cfg.chatKey || '',
             chatModel: cfg.chatModel || 'deepseek-chat',
-            embedBase: cfg.embedBase || '',
-            embedKey: cfg.embedKey || '',
-            embedModel: cfg.embedModel || '',
             rerankBase: cfg.rerankBase || '',
             rerankKey: cfg.rerankKey || '',
             rerankModel: cfg.rerankModel || '',
@@ -1039,9 +1028,6 @@ jQuery(async () => {
             localMode: Boolean(cfg.localMode),
             storageMode: normalizeStorageMode(cfg.storageMode),
             retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
-            embedBase: cfg.embedBase || '',
-            embedKey: cfg.embedKey ? '***' : '',
-            embedModel: cfg.embedModel || '',
             rerankBase: cfg.rerankBase || '',
             rerankKey: cfg.rerankKey ? '***' : '',
             rerankModel: cfg.rerankModel || '',
@@ -1370,13 +1356,6 @@ jQuery(async () => {
                     cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                     cfg.llmStream = localCfg.llmStream !== false;
                     if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                    if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
-                    if (localCfg.embedKey !== undefined) {
-                        const ek = String(localCfg.embedKey || '').trim();
-                        if (!ek) cfg.embedKey = '';
-                        else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
-                    }
-                    if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
                     if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
                     if (localCfg.rerankKey !== undefined) {
                         const rk = String(localCfg.rerankKey || '').trim();
@@ -1406,9 +1385,6 @@ jQuery(async () => {
                     if (!cfg.retrievalMode && (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent')) {
                         cfg.retrievalMode = localCfg.retrievalMode;
                     }
-                    if (!cfg.embedBase && localCfg.embedBase) cfg.embedBase = String(localCfg.embedBase).trim();
-                    if (!cfg.embedKey && localCfg.embedKey && !/^\*+$/.test(localCfg.embedKey)) cfg.embedKey = String(localCfg.embedKey).trim();
-                    if (!cfg.embedModel && localCfg.embedModel) cfg.embedModel = String(localCfg.embedModel).trim();
                     if (!cfg.rerankBase && localCfg.rerankBase) cfg.rerankBase = String(localCfg.rerankBase).trim();
                     if (!cfg.rerankKey && localCfg.rerankKey && !/^\*+$/.test(localCfg.rerankKey)) cfg.rerankKey = String(localCfg.rerankKey).trim();
                     if (!cfg.rerankModel && localCfg.rerankModel) cfg.rerankModel = String(localCfg.rerankModel).trim();
@@ -1713,13 +1689,6 @@ jQuery(async () => {
                 cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
                 cfg.llmStream = localCfg.llmStream !== false;
                 if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                if (localCfg.embedBase !== undefined) cfg.embedBase = String(localCfg.embedBase || '').trim();
-                if (localCfg.embedKey !== undefined) {
-                    const ek = String(localCfg.embedKey || '').trim();
-                    if (!ek) cfg.embedKey = '';
-                    else if (!/^\*+$/.test(ek)) cfg.embedKey = ek;
-                }
-                if (localCfg.embedModel !== undefined) cfg.embedModel = String(localCfg.embedModel || '').trim();
                 if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
                 if (localCfg.rerankKey !== undefined) {
                     const rk = String(localCfg.rerankKey || '').trim();
@@ -1763,13 +1732,6 @@ jQuery(async () => {
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
             if (p.retrievalMode !== undefined) cfg.retrievalMode = p.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
-            if (p.embedBase !== undefined) cfg.embedBase = String(p.embedBase || '').trim();
-            if (p.embedKey !== undefined) {
-                const k = String(p.embedKey || '').trim();
-                if (!k) cfg.embedKey = '';
-                else if (!/^\*+$/.test(k)) cfg.embedKey = k;
-            }
-            if (p.embedModel !== undefined) cfg.embedModel = String(p.embedModel || '').trim();
             if (p.rerankBase !== undefined) cfg.rerankBase = String(p.rerankBase || '').trim();
             if (p.rerankKey !== undefined) {
                 const k = String(p.rerankKey || '').trim();

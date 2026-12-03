@@ -18,6 +18,7 @@ import {
   openCorpusModal,
   openLibraryModal,
   openImportModal,
+  openWorkshopModal,
   openCommandPalette,
   openStSettingsModal,
 } from './modals.js';
@@ -360,6 +361,7 @@ function wireEvents() {
       $('#mobileMenuPopover')?.classList.remove('open');
       const act = b.dataset.mobileAction;
       if (act === 'import') openImportModal();
+      else if (act === 'workshop') openWorkshopModal();
       else if (act === 'settings') openSettingsModal();
     });
   });
@@ -469,6 +471,7 @@ function wireEvents() {
   $('#stSettingsBtn')?.addEventListener('click', openStSettingsModal);
   $('#corpusCfgBtn').addEventListener('click', () => openCorpusModal('basic'));
   $('#libraryBtn')?.addEventListener('click', openLibraryModal);
+  $('#workshopBtn')?.addEventListener('click', openWorkshopModal);
   $('#llmBuildQuickBtn')?.addEventListener('click', () => openCorpusModal('upgrade'));
   $('#importBtn').addEventListener('click', openImportModal);
   $('#cmdPaletteBtn').addEventListener('click', openCommandPalette);

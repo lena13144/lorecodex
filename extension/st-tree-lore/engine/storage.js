@@ -1,6 +1,5 @@
 import { normalizeCorpusConfig, fnv1aHex } from './core_utils.js';
 import { normalizeLibrarianMemoryInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
-import { buildSceneObiText, quantizeUnitVectorToBase64, requestTocEmbeddings } from './retrieval.js';
 
 const IDB_NAME = 'lorecodex_browser_store_v2';
 const IDB_VERSION = 4;
@@ -107,29 +106,6 @@ function mergeLibrarianMemoryPayload(remoteRaw, localNotes, { extraTombstones = 
     return {
         notes: normalizeLibrarianMemoryInBrowser(liveNotes),
         tombstones: Array.from(tombMap.values()),
-    };
-}
-
-function mergeTocVectorsUnion(remoteIdx, localIdx) {
-    if (
-        !remoteIdx ||
-        typeof remoteIdx !== 'object' ||
-        !Array.isArray(remoteIdx.items) ||
-        remoteIdx.model !== localIdx.model ||
-        (Number(remoteIdx.dims) || 0) !== (Number(localIdx.dims) || 0)
-    ) {
-        return localIdx;
-    }
-    const byNode = new Map();
-    for (const it of remoteIdx.items) {
-        if (it?.node_id && it?.q8) byNode.set(it.node_id, it);
-    }
-    for (const it of Array.isArray(localIdx.items) ? localIdx.items : []) {
-        if (it?.node_id && it?.q8) byNode.set(it.node_id, it);
-    }
-    return {
-        ...localIdx,
-        items: Array.from(byNode.values()),
     };
 }
 
@@ -694,6 +670,13 @@ async function stFilesGetCorpus(id) {
     ]);
     if (!meta) return null;
     const hasTextsObj = Boolean(texts && typeof texts === 'object');
+    if (!hasTextsObj && info.textsPath) {
+        const err = new Error(`书库「${cid}」正文文件丢失（${textsPath} 返回 404），已阻止加载以免覆盖原正文`);
+        err.code = 'ST_FILES_TEXTS_MISSING';
+        err.corpusId = cid;
+        err.textsPath = textsPath;
+        throw err;
+    }
     const textsData = hasTextsObj ? (texts.textsData || {}) : {};
     if (hasTextsObj && (!metaHit || !textsHit)) {
         await stHotCachePut(cid, {
@@ -728,21 +711,28 @@ async function stFilesSaveCorpus(pack) {
     let nextGraphData = Array.isArray(pack.graphData) ? pack.graphData : [];
     const textsData = pack.textsData || {};
     const textsFp = computeTextsFingerprint(textsData);
-    const metaFileName = `${ST_FILES_PREFIX}meta__${cid}.json`;
-    const textsFileName = `${ST_FILES_PREFIX}texts__${cid}.json`;
+    const defaultMetaFileName = `${ST_FILES_PREFIX}meta__${cid}.json`;
 
     return withStManifestLock(async () => {
         // Phase 1: pre-check remote revision & texts reuse before uploading large payloads.
         const preManifest = await stReadManifest();
-        const preInfo = preManifest.corpora[cid] && !preManifest.corpora[cid].deleted
-            ? preManifest.corpora[cid]
-            : {};
-        const remoteRev = Number(preInfo.rev) || 0;
+        const rawPreInfo = preManifest.corpora[cid] || null;
         const hasBaseRev = typeof pack?._baseRev === 'number' && Number.isFinite(pack._baseRev);
+        if (rawPreInfo?.deleted && hasBaseRev && !pack._forceOverwrite) {
+            const err = new Error(`书库「${cid}」已被其他设备删除（r${Number(rawPreInfo.rev) || 0}），已中止保存以免覆盖墓碑复活`);
+            err.code = 'ST_FILES_CONFLICT';
+            err.corpusId = cid;
+            err.baseRev = pack._baseRev;
+            err.remoteRev = Number(rawPreInfo.rev) || 0;
+            err.deletedRemote = true;
+            throw err;
+        }
+        const preInfo = rawPreInfo && !rawPreInfo.deleted ? rawPreInfo : {};
+        const remoteRev = Number(preInfo.rev) || 0;
         let remoteMetaCache = null;
 
         if (hasBaseRev && remoteRev > pack._baseRev && !pack._forceOverwrite) {
-            const remoteMetaPath = sanitizeStFilePath(preInfo.metaPath, metaFileName);
+            const remoteMetaPath = sanitizeStFilePath(preInfo.metaPath, defaultMetaFileName);
             const remoteMeta = await stReadJsonFile(remoteMetaPath).catch(() => null);
             remoteMetaCache = remoteMeta;
             if (remoteMeta && typeof remoteMeta === 'object') {
@@ -795,7 +785,10 @@ async function stFilesSaveCorpus(pack) {
             }
         }
 
-        const nextRev = remoteRev + 1;
+        const nextRev = Math.max(remoteRev, Number(rawPreInfo?.rev) || 0) + 1;
+        const uploadTag = `r${nextRev}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const metaFileName = `${ST_FILES_PREFIX}meta__${cid}__${uploadTag}.json`;
+        const textsFileName = `${ST_FILES_PREFIX}texts__${cid}__${uploadTag}.json`;
         const metaRecord = {
             id: cid,
             rev: nextRev,
@@ -817,12 +810,13 @@ async function stFilesSaveCorpus(pack) {
         let uploadedTextsPath = null;
         let uploadedMetaPath = null;
         let rollingBackupPath = null;
+        let rollingTextsBackupPath = null;
         try {
-            // Rolling pre-overwrite backup (keep last 3): snapshot remote meta before overwriting changed directory.
+            // Rolling pre-overwrite backup (keep last 3): snapshot remote meta & texts before overwriting changed payloads.
             const nextIdxHash = computeJsonHash({ indexData: nextIndexData, graphData: nextGraphData });
             const indexMayChange = !pack?._baseIndexHash || nextIdxHash !== String(pack._baseIndexHash);
             if (preInfo.metaPath && indexMayChange) {
-                const prevMeta = remoteMetaCache || await stReadJsonFile(sanitizeStFilePath(preInfo.metaPath, metaFileName)).catch(() => null);
+                const prevMeta = remoteMetaCache || await stReadJsonFile(sanitizeStFilePath(preInfo.metaPath, defaultMetaFileName)).catch(() => null);
                 if (prevMeta && typeof prevMeta === 'object') {
                     const prevIdxHash = computeJsonHash({
                         indexData: prevMeta.indexData,
@@ -831,6 +825,16 @@ async function stFilesSaveCorpus(pack) {
                     if (prevIdxHash !== nextIdxHash) {
                         const bakName = `${ST_FILES_PREFIX}bak__${cid}__${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.json`;
                         rollingBackupPath = await stUploadJsonFile(bakName, prevMeta).catch(() => null);
+                    }
+                }
+            }
+            if (!reuseTexts && preInfo.textsPath) {
+                const prevTexts = await stReadJsonFile(sanitizeStFilePath(preInfo.textsPath, `${ST_FILES_PREFIX}texts__${cid}.json`)).catch(() => null);
+                if (prevTexts && typeof prevTexts === 'object') {
+                    const prevTextsFp = computeTextsFingerprint(prevTexts.textsData || {});
+                    if (prevTextsFp !== textsFp) {
+                        const tBakName = `${ST_FILES_PREFIX}bak_texts__${cid}__${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}.json`;
+                        rollingTextsBackupPath = await stUploadJsonFile(tBakName, prevTexts).catch(() => null);
                     }
                 }
             }
@@ -847,9 +851,29 @@ async function stFilesSaveCorpus(pack) {
             // Phase 3: re-read latest manifest, merge only this corpus entry, write & verify via read-back.
             let prevCommitted = preInfo;
             let evictedBackups = [];
+            let evictedTextsBackups = [];
             await stCommitManifestEntry(cid, (latestPrev) => {
-                prevCommitted = latestPrev && !latestPrev.deleted ? latestPrev : preInfo;
                 const latestRev = Number(latestPrev?.rev) || 0;
+                if (!pack._forceOverwrite) {
+                    if (latestPrev?.deleted && (hasBaseRev || (latestPrev.deletedAt && (!preInfo.updatedAt || Date.parse(latestPrev.deletedAt) >= Date.parse(preInfo.updatedAt))))) {
+                        const err = new Error(`书库「${cid}」在上传期间已被其他设备删除（r${latestRev}），已中止提交以保护墓碑`);
+                        err.code = 'ST_FILES_CONFLICT';
+                        err.corpusId = cid;
+                        err.baseRev = hasBaseRev ? pack._baseRev : remoteRev;
+                        err.remoteRev = latestRev;
+                        err.deletedRemote = true;
+                        throw err;
+                    }
+                    if (latestRev > remoteRev) {
+                        const err = new Error(`书库「${cid}」在上传期间已被其他设备更新（r${latestRev} > 预检 r${remoteRev}），已中止覆盖，请刷新后重试`);
+                        err.code = 'ST_FILES_CONFLICT';
+                        err.corpusId = cid;
+                        err.baseRev = hasBaseRev ? pack._baseRev : remoteRev;
+                        err.remoteRev = latestRev;
+                        throw err;
+                    }
+                }
+                prevCommitted = latestPrev && !latestPrev.deleted ? latestPrev : preInfo;
                 const finalRev = Math.max(nextRev, latestRev + 1);
                 metaRecord.rev = finalRev;
                 const existingBaks = Array.isArray(prevCommitted.backupPaths) ? prevCommitted.backupPaths : [];
@@ -860,6 +884,14 @@ async function stFilesSaveCorpus(pack) {
                     ? mergedBaks.slice(0, mergedBaks.length - ST_ROLLING_BACKUP_KEEP)
                     : [];
                 const keptBaks = mergedBaks.slice(-ST_ROLLING_BACKUP_KEEP);
+                const existingTextsBaks = Array.isArray(prevCommitted.textsBackupPaths) ? prevCommitted.textsBackupPaths : [];
+                const mergedTextsBaks = rollingTextsBackupPath
+                    ? [...existingTextsBaks.filter((p) => p && p !== rollingTextsBackupPath), rollingTextsBackupPath]
+                    : existingTextsBaks;
+                evictedTextsBackups = mergedTextsBaks.length > ST_ROLLING_BACKUP_KEEP
+                    ? mergedTextsBaks.slice(0, mergedTextsBaks.length - ST_ROLLING_BACKUP_KEEP)
+                    : [];
+                const keptTextsBaks = mergedTextsBaks.slice(-ST_ROLLING_BACKUP_KEEP);
                 return {
                     ...prevCommitted,
                     deleted: false,
@@ -868,6 +900,7 @@ async function stFilesSaveCorpus(pack) {
                     textsPath: nextTextsPath,
                     memoryPath: prevCommitted.memoryPath || `/user/files/${ST_FILES_PREFIX}mem__${cid}.json`,
                     backupPaths: keptBaks,
+                    textsBackupPaths: keptTextsBaks,
                     updatedAt,
                     textsUpdatedAt: nextTextsUpdatedAt,
                 };
@@ -894,13 +927,15 @@ async function stFilesSaveCorpus(pack) {
 
             if (prevCommitted.metaPath && prevCommitted.metaPath !== nextMetaPath) await stDeleteJsonFile(prevCommitted.metaPath).catch(() => {});
             if (prevCommitted.textsPath && prevCommitted.textsPath !== nextTextsPath) await stDeleteJsonFile(prevCommitted.textsPath).catch(() => {});
-            for (const oldBak of evictedBackups) {
+            for (const oldBak of [...evictedBackups, ...evictedTextsBackups]) {
                 await stDeleteJsonFile(oldBak).catch(() => {});
             }
             return true;
         } catch (err) {
             if (uploadedMetaPath && uploadedMetaPath !== preInfo.metaPath) await stDeleteJsonFile(uploadedMetaPath).catch(() => {});
             if (uploadedTextsPath && uploadedTextsPath !== preInfo.textsPath) await stDeleteJsonFile(uploadedTextsPath).catch(() => {});
+            if (rollingBackupPath) await stDeleteJsonFile(rollingBackupPath).catch(() => {});
+            if (rollingTextsBackupPath) await stDeleteJsonFile(rollingTextsBackupPath).catch(() => {});
             stSavedTextsRefMap.delete(cid);
             throw err;
         }
@@ -925,7 +960,8 @@ async function stFilesDeleteCorpus(id) {
         let firstErr = null;
         if (prev && typeof prev === 'object') {
             const bakPaths = Array.isArray(prev.backupPaths) ? prev.backupPaths : [];
-            for (const p of [prev.metaPath, prev.textsPath, prev.memoryPath, prev.vectorPath, ...bakPaths]) {
+            const textsBakPaths = Array.isArray(prev.textsBackupPaths) ? prev.textsBackupPaths : [];
+            for (const p of [prev.metaPath, prev.textsPath, prev.memoryPath, prev.vectorPath, ...bakPaths, ...textsBakPaths]) {
                 if (!p) continue;
                 try {
                     await stDeleteJsonFile(p);
@@ -1296,153 +1332,65 @@ export async function idbDeleteCorpus(id) {
     });
 }
 
-export async function idbGetTocVectors(corpusId) {
-    const cid = String(corpusId || '').trim();
-    if (!cid) return null;
+export async function idbPurgeAllTocVectors() {
+    let removedStFiles = 0;
+    let removedIdb = 0;
     if (browserStorageMode === 'st-files') {
-        if (!isValidStCorpusId(cid)) return null;
-        try {
+        await withStManifestLock(async () => {
             const manifest = await stReadManifest();
-            const info = manifest.corpora?.[cid];
-            if (info?.deleted) return null;
-            const vecPath = sanitizeStFilePath(info?.vectorPath, `${ST_FILES_PREFIX}vec__${cid}.json`);
-            const raw = await stReadJsonFile(vecPath);
-            return raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw : null;
-        } catch (_) {
-            return null;
-        }
-    }
-    if (typeof indexedDB === 'undefined') return null;
-    const raw = await idbGetMeta(`toc_vectors:${cid}`, null);
-    return raw && typeof raw === 'object' && Array.isArray(raw.items) ? raw : null;
-}
-
-export async function idbSaveTocVectors(corpusId, vectorIndex) {
-    const cid = String(corpusId || '').trim();
-    if (!cid || !vectorIndex || typeof vectorIndex !== 'object') return false;
-    if (browserStorageMode === 'st-files') {
-        const validCid = assertValidStCorpusId(cid);
-        return withStManifestLock(async () => {
-            const preManifest = await stReadManifest();
-            const preInfo = preManifest.corpora[validCid];
-            const prevVecPath = preInfo?.vectorPath || `/user/files/${ST_FILES_PREFIX}vec__${validCid}.json`;
-            const remoteVec = await stReadJsonFile(prevVecPath).catch(() => null);
-            const mergedVec = mergeTocVectorsUnion(remoteVec, vectorIndex);
-            const vecFileName = `${ST_FILES_PREFIX}vec__${validCid}.json`;
-            const nextVecPath = await stUploadJsonFile(vecFileName, mergedVec);
-            if (preInfo && !preInfo.deleted && preInfo.vectorPath !== nextVecPath) {
-                await stCommitManifestEntry(validCid, (latestPrev) => {
-                    if (!latestPrev || latestPrev.deleted || latestPrev.vectorPath === nextVecPath) return null;
-                    return { ...latestPrev, vectorPath: nextVecPath };
-                });
-                if (prevVecPath && prevVecPath !== nextVecPath) await stDeleteJsonFile(prevVecPath).catch(() => {});
+            for (const [cid, info] of Object.entries(manifest.corpora || {})) {
+                const candidates = new Set();
+                if (info?.vectorPath) candidates.add(sanitizeStFilePath(info.vectorPath, `${ST_FILES_PREFIX}vec__${cid}.json`));
+                candidates.add(`/user/files/${ST_FILES_PREFIX}vec__${cid}.json`);
+                for (const p of candidates) {
+                    const exists = await stReadJsonFile(p).catch(() => null);
+                    if (exists !== null) {
+                        await stDeleteJsonFile(p).catch(() => {});
+                        removedStFiles += 1;
+                    }
+                }
+                if (info?.vectorPath) {
+                    await stCommitManifestEntry(cid, (latestPrev) => {
+                        if (!latestPrev || !latestPrev.vectorPath) return null;
+                        const next = { ...latestPrev };
+                        delete next.vectorPath;
+                        return next;
+                    }).catch(() => {});
+                }
             }
-            return true;
         });
     }
-    if (typeof indexedDB === 'undefined') return false;
-    return idbSetMeta(`toc_vectors:${cid}`, vectorIndex);
-}
-
-export async function buildBrowserTocVectorIndex(pack, embedCfg = {}, { batchSize = 32, force = false, signal = null, onProgress = null } = {}) {
-    const t0 = Date.now();
-    const cid = String(pack?.id || pack?.config?.id || '').trim();
-    if (!cid) throw new Error('书库 ID 为空');
-    const model = String(embedCfg?.embedModel || '').trim();
-    if (!model) throw new Error('请先填写 Embedding 模型名称（如 BAAI/bge-m3、text-embedding-3-small）');
-
-    const arcs = pack?.indexData?.arcs || [];
-    const entries = [];
-    for (const arc of arcs) {
-        for (const sc of arc.scenes || []) {
-            const nid = String(sc.node_id || '').trim();
-            if (!nid) continue;
-            const obi = buildSceneObiText(arc, sc);
-            if (!obi) continue;
-            entries.push({ node_id: nid, obi, hash: fnv1aHex(obi) });
-        }
-    }
-
-    const existing = force ? null : (pack.tocVectors || (await idbGetTocVectors(cid)));
-    const prevById = new Map();
-    if (existing && existing.model === model && Array.isArray(existing.items)) {
-        for (const it of existing.items) {
-            if (it?.node_id && it?.hash && it?.q8) prevById.set(it.node_id, it);
-        }
-    }
-
-    const todo = [];
-    const kept = [];
-    for (const e of entries) {
-        const prev = prevById.get(e.node_id);
-        if (prev && prev.hash === e.hash) kept.push({ node_id: prev.node_id, hash: prev.hash, q8: prev.q8 });
-        else todo.push(e);
-    }
-
-    const size = Math.min(Math.max(Number(batchSize) || 32, 1), 64);
-    let dims = existing && existing.model === model && kept.length > 0 ? Number(existing.dims) || 0 : 0;
-    const newlyBuilt = [];
-    let batchesSinceSave = 0;
-    for (let i = 0; i < todo.length; i += size) {
-        if (signal?.aborted) break;
-        const batch = todo.slice(i, i + size);
-        const vecs = await requestTocEmbeddings(batch.map((x) => x.obi), embedCfg, { signal });
-        for (let j = 0; j < batch.length; j++) {
-            const v = vecs[j];
-            if (!dims) dims = v.length;
-            else if (v.length !== dims) {
-                throw new Error(`Embedding 维度不一致（预期 ${dims}，实际 ${v.length}），请勾选强制重建`);
+    if (typeof indexedDB !== 'undefined') {
+        try {
+            const db = await openIdb();
+            if (db.objectStoreNames.contains(IDB_META_STORE)) {
+                const keys = await new Promise((resolve) => {
+                    const tx = db.transaction(IDB_META_STORE, 'readonly');
+                    const req = tx.objectStore(IDB_META_STORE).getAllKeys();
+                    req.onsuccess = () => resolve(Array.isArray(req.result) ? req.result : []);
+                    req.onerror = () => resolve([]);
+                });
+                const vecKeys = keys.filter((k) => typeof k === 'string' && k.startsWith('toc_vectors:'));
+                if (vecKeys.length) {
+                    await new Promise((resolve) => {
+                        const tx = db.transaction(IDB_META_STORE, 'readwrite');
+                        const st = tx.objectStore(IDB_META_STORE);
+                        for (const k of vecKeys) st.delete(k);
+                        tx.oncomplete = () => {
+                            removedIdb = vecKeys.length;
+                            resolve(true);
+                        };
+                        tx.onerror = () => resolve(false);
+                        tx.onabort = () => resolve(false);
+                    });
+                }
             }
-            newlyBuilt.push({
-                node_id: batch[j].node_id,
-                hash: batch[j].hash,
-                q8: quantizeUnitVectorToBase64(v),
-            });
-        }
-        batchesSinceSave += 1;
-        if (batchesSinceSave >= 2 && i + size < todo.length) {
-            // Checkpoint progress incrementally so a crash/abort does not lose paid embeddings.
-            const partialIdx = {
-                version: 1,
-                model,
-                dims,
-                updatedAt: new Date().toISOString(),
-                items: [...kept, ...newlyBuilt],
-            };
-            pack.tocVectors = partialIdx;
-            await idbSaveTocVectors(cid, partialIdx).catch(() => {});
-            batchesSinceSave = 0;
-        }
-        if (typeof onProgress === 'function') {
-            onProgress({
-                done: kept.length + newlyBuilt.length,
-                total: entries.length,
-                embedded: newlyBuilt.length,
-                skipped: kept.length,
-                percent: entries.length ? Math.round(((kept.length + newlyBuilt.length) / entries.length) * 100) : 100,
-            });
-        }
+        } catch (_) {}
     }
-
-    const vectorIndex = {
-        version: 1,
-        model,
-        dims,
-        updatedAt: new Date().toISOString(),
-        items: [...kept, ...newlyBuilt],
-    };
-    pack.tocVectors = vectorIndex;
-    await idbSaveTocVectors(cid, vectorIndex);
     return {
         ok: true,
-        corpus_id: cid,
-        model,
-        dims,
-        total: entries.length,
-        embedded: newlyBuilt.length,
-        skipped: kept.length,
-        aborted: Boolean(signal?.aborted),
-        elapsedMs: Date.now() - t0,
-        vectorIndex,
+        removedIdb,
+        removedStFiles,
+        totalRemoved: removedIdb + removedStFiles,
     };
 }

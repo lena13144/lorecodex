@@ -43,19 +43,19 @@ LoreCodex 的做法是：
 | 防剧透 | 无 | 无 | 按章节进度锁定可见范围（含手账联动过滤） |
 | 重复与关联查询 | 静态关键词 | 每次重搜切片 | 司书手账沉淀原文指针与关联边，二次命中直达原文 |
 
-**代价与局限也要说清楚：** 每轮对话都会调用检索模型；深度多轮翻树模式（`agent`）在查原文时会产生 2~4 次工具往返请求（通过司书手账、提示词瘦身与按需 `crossfire_search` 交火工具已大幅压低轮数与 token 消耗）。如果你的接口 **RPM 限流极严、按次计费或追求单点查证极速响应**，**低成本单轮终审模式（`low-cost`）**可通过「领域 Trie BM25F + 别名正文 Grep 线索 + 可选多探针书腰向量交火 + 可选正文级 Cross-Encoder Rerank 精排」初筛，再固定 **1 次** Chat 终审挑幕并按原著时间线注入完整原文（Embedding 与 Rerank 均为可选项，不配也可纯本地运行）。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
+**代价与局限也要说清楚：** 每轮对话都会调用检索模型；深度多轮翻树模式（`agent`）在查原文时会产生 2~4 次工具往返请求（通过司书手账、提示词瘦身、角色编年史时间线与按需 `crossfire_search` 交火工具已大幅压低轮数与 token 消耗）。如果你的接口 **RPM 限流极严、按次计费或追求单点查证极速响应**，**低成本单轮终审模式（`low-cost`）**现已内置**纯零向量快速引擎**（`Gemini Decision` 多 Key 分池两枪漏斗 / `分块 Rerank` 零向量精排，撞 429 自动降级至本地领域 Trie BM25F + 别名正文 Grep），再固定 **1 次** Chat 终审挑幕并按原著时间线注入完整原文（已彻底移除 Embedding 向量库，不配 Decision/Rerank 也可纯本地运行）。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
 
 ## 主要功能
 
 1. **纯前端，免后台（支持 `IndexedDB` 与 `st-files` 跨设备存储）。** 插件内置纯前端引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程；还可在「酒馆设置」中切换将书库与司书手账存到 SillyTavern 后端文件目录（`/api/files`）实现跨设备同步（API Key 始终保留在本地，不上传）。`st-files` 模式内置乐观锁（`rev`）、正交自动合并、冲突备份、目录覆写前 3 份滚动预覆盖备份、书库与司书手账软删除墓碑（防止旧设备并集复活）以及 `manifest` 回读校验重试；**升级提示**：多设备混用时需全部升级至新版后跨设备冲突检测才完整生效（过渡期内旧版盲写不递增 `rev`，但新版覆写前的滚动备份仍可兜底）。
-2. **双检索模式 + 可选交火与正文精排（纯前端与 Node 服务端共享 ESM 核心）：** LoreCodex 反对的是“把原文切碎还找不到”，而非排斥向量工具。内置浏览器引擎与 Node 服务端 / MCP / `dsh` 引擎现已共享同一套零依赖 ESM 检索核心：默认「深度多轮翻树（`agent`）」开局零向量锚定干扰，适合跨卷编年史与多跳考据，并自带按需 **`crossfire_search` 交火工具**供模型在模糊语义或跨卷定位时主动调用；「低成本单轮终审（`low-cost`）」不切文章且**不走工具调用**（兼容无 Function Calling 渠道），融合领域 Trie BM25F、正文 Grep 线索、可选多探针书腰 Int8 向量交火、可选正文级 Cross-Encoder Rerank 精排与 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（Embedding / Rerank 均为可选项）。
+2. **双检索模式 + 零向量快速引擎（纯前端与 Node 服务端共享 ESM 核心）：** 内置浏览器引擎与 Node 服务端 / MCP / `dsh` 引擎共享同一套零依赖 ESM 检索核心：默认「深度多轮翻树（`agent`）」开局零向量锚定干扰，提供 **100% 覆盖的角色编年史时间线**（零切片串起角色跨卷/跨时代全部登场脉络）与按需 **`crossfire_search`** 工具；「低成本单轮终审（`low-cost`）」**不走工具调用**（兼容无 Function Calling 渠道），v3.3 新增 **`Gemini Decision` 多 Key 分池两枪漏斗**与**分块 Rerank** 两套零向量快速引擎（无需预建向量，全 Key 撞 429 自动降级），配合别名正文 Grep 保底与 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（也支持查看内置提示词并配置**自定义检索提示词**）。
 3. **多种来源合成一棵树。** 支持 `.txt`（自动识别 UTF-8 / GB18030）、`.epub`、`.md`、SillyTavern 世界书 `.json`、带 `character_book` 的 V2 角色卡 `.json`，以及单文件书库包 `.lorepack.json`。
 4. **LLM 建目录，可断点续传与标准标签约束。** 按卷并发生成分幕摘要和卷总览，把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`），并将氛围标签严格约束归一化至 6 类标准标签（旧书过多野生标签在目录栏自动折叠）。进度实时持久化，暂停后可以接着建。
 5. **别名全文搜索。** 搜任一称呼会自动展开同一人物的所有别名，数百万字通常在 15 毫秒内完成；正文中出场但目录没署名的场景会标记为 `[CAMEO]`。
 6. **会成长的司书手账（笺语 / Loria）。** 每次经 `read_scene` 核实后，在本地沉淀主题线索、原文节点指针、宏观卷路标与指数衰减的共现关联边（零向量，严格遵守 `maxOrder` 防剧透门控）。工作台「司书手账」支持检索、锁定、删除与点击直达原文。
-7. **防剧透进度锁（`maxOrder`）。** 设置后，目录、搜索、向量预筛、读取与司书手账都不会返回之后的章节；不属于任何章节的通用设定不受影响。
+7. **防剧透进度锁（`maxOrder`）。** 设置后，目录、搜索、快速检索、读取与司书手账都不会返回之后的章节；不属于任何章节的通用设定不受影响。
 8. **本局记忆召回。** 如果你的数据库类插件在消息里附带了 `# 记忆召回` 块（`编号(摘要)` 格式），检索模型会用它来理解当前对话里的指代，但不会拿它去原作里搜本局才发生的事。
-9. **可分享的书库包。** 建好的目录可以导出为 `.lorepack.json`，别人导入即可使用，不必再付一次建目录的费用。
+9. **可分享的书库包与创意工坊（`.lorepack.json` / `.loreindex.json`）。** 建好的书库可导出为完整 `.lorepack.json`，或导出不含原著正文的轻量**仅索引包 `.loreindex.json`**——在工作台**「工坊」**一键拉取或本地导入时，配对自己的原著文件（`.txt` / `.md` / `.epub`）即可自动锚点缝合成完整书库，省去重复建库费用。
 
 ---
 
@@ -67,9 +67,11 @@ LoreCodex 的做法是：
 
 ---
 
-## 检索过程
+## 检索过程与原理
 
-每次生成回复前（通过 ST 的 `generate_interceptor`，在用户消息写入之后、提示词组装之前），检索模型拿到你这一轮说的话、最近几轮对话，按层级往下翻：
+每次生成回复前（通过 ST 的 `generate_interceptor`，在用户消息写入之后、提示词组装之前），LoreCodex 会根据所选模式将你的当前消息、最近几轮对话（及可选的本局记忆召回）送入检索引擎，并全程执行 `maxOrder` 防剧透门控：
+
+### 1. 深度多轮翻树模式（`agent`，默认）
 
 ```text
 你的消息 + 最近 N 轮对话（+ 可选的本局记忆召回）
@@ -77,17 +79,40 @@ LoreCodex 的做法是：
    ▼  检索模型先判断：要不要查原作？纯闲聊直接跳过，不注入
    │
    ├──► 第 0 / 1 层：`list_series` 看卷总览，`list_story_arcs` 看篇章目录
-   │       同时可以用 `grep_scenes` 按人名、别名全文搜索
+   │       配合 `grep_scenes`（别名全文搜索）、`get_character_timeline`（角色编年史时间线）
+   │       以及按需 `crossfire_search`（跨卷快检定位）
    │
    ├──► 第 2 层：`get_arc_scenes` 展开候选篇章，看每一幕的摘要
    │
    └──► 第 3 层：`read_scene` 读原文（一次最多 10 幕）
            只有读过原文的场景才能被选中；全程遵守防剧透进度锁
    │
-   ▼  注入正文模型：记忆导读 + 完整原文场景
+   ▼  注入正文模型：记忆导读 + 完整原文场景（按原著时间线保序）
 ```
 
 这套工具和编程 agent（如 Claude Code）找代码的方式很像：看目录、搜关键词、读文件，读够了再动手。区别是这里每轮对话都可能触发，所以检索模型要先判断这一轮是否真的需要查。
+
+### 2. 零向量快速引擎原理（`low-cost` 单轮终审 / `crossfire_search` 底层）
+
+面对超长篇书库或低 RPM / 不支持工具调用的渠道，v3.3 引入了**无需预建 Embedding 向量库**的两枪式层级筛选漏斗（自动按配置优先选择 `Gemini Decision` → `分块 Rerank` → 本地 `BM25F + Grep`）：
+
+```text
+用户查询 + 别名表展开 + 毫秒级正文 Grep / 司书手账命中
+   │
+   ├──► Shot 1（卷级全树海选）
+   │      • Gemini Decision：将所有可见卷按分区/体量拆为多池，多 Key 轮询并发判定各卷相关性
+   │      • 分块 Rerank：将可见卷目录按小块高并发送入 Rerank，按池保留胜出卷
+   │
+   ├──► 候选幕装填（预算上限 72 / 150 幕，防大卷挤占）
+   │      • 先为正文 Grep 命中与司书手账留出保底席位
+   │      • 剩余名额按池公平分配，确保支线/不同分区不被超大卷淹没
+   │
+   ├──► Shot 2（幕级精判打分 + 429 自动降级）
+   │      • 选用累计消耗最少的 Key，将候选幕书腰与 [正文命中] 一次精判打分并去重
+   │      • 全 Key 撞 429 时自动降级至分块 Rerank 或本地 BM25F + Grep，不中断对话
+   │
+   ▼  固定 1 轮 Chat 终审挑幕 → 按原著顺序注入完整原文场景（不切碎）
+```
 
 ---
 
@@ -127,10 +152,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v3.2.2.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、低成本单轮与目录书腰向量、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v3.2.2.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v3.2.2.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v3.2.2.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v3.3.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、纯零向量快速引擎（Gemini Decision / 分块 Rerank）与角色时间线、创意工坊与 `.loreindex.json` 锚点缝合、自定义检索提示词、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v3.3.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v3.3.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v3.3.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 
@@ -246,7 +271,7 @@ npm run build:releases
 
 ---
 
-## 从向量 RAG 到纯树检索，再到“交火 + 正文精排”的演进
+## 从向量 RAG 到纯树检索，再到“零向量快速决策引擎”的演进
 
 这个项目一开始并不是冲着“无向量、免后台”去的——恰恰相反，最开始做的就是一套标准的向量 RAG，弯路几乎一条没落：
 
@@ -268,6 +293,10 @@ npm run build:releases
      - 在 `low-cost` 单轮模式下，它不走工具调用，1 轮就能交出接近深度翻树的单点查证精度，同时省下 ~90% token；
      - 在 `agent` 深度模式下，撤掉会制造干扰的开局静态路标，改为按需调用的 `crossfire_search` 工具——让模型自己消解完指代、提炼干净意图后再开雷达，既保住深度考据的纯粹性，又能两发打穿跨十年的长篇编年史。
    - 走到这里，LoreCodex 早已不是任何框架的简单复刻，而是一座**专属于长篇叙事与酒馆角色扮演的「无损原文记忆数据库 + 检索 Agent」**：既有宏观摘要与导读，更永远把一字不改的原著原文翻到正确那一页递给你。
+5. **第五阶段（v3.3）：彻底移除向量层——零向量快速决策引擎、角色编年史与创意工坊**  
+   v3.2 的书腰向量交火跑起来后，很快又撞上了两道现实墙：第一，每换一个 Embedding 渠道或增补新章节，用户都得重新跑一遍向量化，对手机端和即导即用的书库包来说还是多了一道门槛；第二，一旦玩家问“某角色这十年的完整经历”，任何 Top-K 召回天生都会漏掉零散分布在支线里的关键出场。
+   - 于是 v3.3 索性**彻底移除了整套 Embedding 与 Int8 向量层**，把快速引擎也做成纯零向量：引入 **`Gemini Decision` 多 Key 分池两枪决策漏斗**（先全树分池挑卷、再结合正文 Grep 保底精判幕）和 **零向量分块 Rerank**，并内置全 Key 撞 429 自动降级链路——不用建向量库，导入书库打开就能直接快检。
+   - 针对跨卷人物考据，补上 **100% 覆盖的角色编年史时间线（零切片）**，按别名表一次串起角色在不同时代与卷章里的完整脉络；同时顺带补齐了 **创意工坊与 `.loreindex.json` 仅索引包锚点缝合**（分享目录索引而不分发原著正文，配对本地原著即可恢复完整书库）、**自定义检索提示词与内置提示词预览**，以及孤立 UTF-16 代理对清洗。
 
 ## 灵感来源与致谢
 

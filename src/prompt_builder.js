@@ -46,6 +46,7 @@ function normalizeCorpusConfig(raw, corpusId) {
       enabled: Boolean(sg.enabled),
       order_label: String(sg.order_label || '章节进度').trim(),
       default_max_order: normalizeOrder(sg.default_max_order),
+      hard_cap: normalizeOrder(sg.hard_cap),
     },
     hierarchy: {
       auto_series_threshold: Math.max(20, Number(hier.auto_series_threshold) || 250),

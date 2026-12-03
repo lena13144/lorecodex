@@ -22,70 +22,6 @@ export function buildSceneObiText(arc, scene) {
     return parts.join(' | ').slice(0, 600);
 }
 
-export function l2NormalizeVector(vec) {
-    if (!Array.isArray(vec) || !vec.length) return null;
-    let sumSq = 0;
-    const out = new Float32Array(vec.length);
-    for (let i = 0; i < vec.length; i++) {
-        const v = Number(vec[i]);
-        if (!Number.isFinite(v)) return null;
-        out[i] = v;
-        sumSq += v * v;
-    }
-    const norm = Math.sqrt(sumSq);
-    if (!(norm > 0)) return null;
-    for (let i = 0; i < out.length; i++) out[i] /= norm;
-    return out;
-}
-
-export function quantizeUnitVectorToBase64(unitVec) {
-    const u8 = new Uint8Array(unitVec.length);
-    for (let i = 0; i < unitVec.length; i++) {
-        const q = Math.max(-127, Math.min(127, Math.round(unitVec[i] * 127)));
-        u8[i] = q & 0xff;
-    }
-    const CHUNK = 0x6000;
-    const parts = [];
-    for (let i = 0; i < u8.length; i += CHUNK) {
-        const sub = u8.subarray(i, i + CHUNK);
-        let bin = '';
-        for (let j = 0; j < sub.length; j++) bin += String.fromCharCode(sub[j]);
-        parts.push(btoa(bin));
-    }
-    return parts.join('');
-}
-
-const tocVecDecodeCache = new WeakMap();
-
-export function getDecodedInt8Vector(item) {
-    let q8 = tocVecDecodeCache.get(item);
-    if (!q8) {
-        q8 = decodeBase64ToInt8(item.q8);
-        tocVecDecodeCache.set(item, q8);
-    }
-    return q8;
-}
-
-export function decodeBase64ToInt8(b64) {
-    const bin = atob(String(b64 || ''));
-    const out = new Int8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-        const b = bin.charCodeAt(i);
-        out[i] = b > 127 ? b - 256 : b;
-    }
-    return out;
-}
-
-export function dotQueryUnitWithInt8(qUnit, q8) {
-    const len = Math.min(qUnit.length, q8.length);
-    if (!len) return 0;
-    let sum = 0;
-    for (let i = 0; i < len; i++) {
-        sum += qUnit[i] * q8[i];
-    }
-    return sum / 127;
-}
-
 const BM25F_STOP_CHARS = new Set([
     '的', '了', '在', '是', '我', '你', '他', '她', '它', '们', '这', '那', '有', '和', '与', '就',
     '都', '也', '很', '吗', '呢', '吧', '啊', '呀', '哦', '嗯', '着', '过', '把', '被', '从', '到',
@@ -550,86 +486,6 @@ export function createBm25fIndex(arcs, corpusConfig) {
     return { tokenize, search, searchGroups, idfOf, isDomainTerm, extractQuerySignals };
 }
 
-export function scoreVectorCrossFire(probes, qVecs, vecItems, allowedIds, { limit = 80 } = {}) {
-    if (!Array.isArray(qVecs) || !qVecs.length || !Array.isArray(vecItems) || !vecItems.length) {
-        return { hits: [], confidence: 0, vectorWeight: 0, probeHitCounts: [] };
-    }
-    const probeCount = Math.min(probes.length, qVecs.length);
-    // Score every visible item against each probe
-    const perProbeTop = Array.from({ length: probeCount }, () => []);
-    const itemScores = new Map(); // node_id -> { best, weightedSum, weightTotal, scores: [] }
-    for (const it of vecItems) {
-        if (!it?.node_id || !it.q8 || (allowedIds && !allowedIds.has(it.node_id))) continue;
-        const q8 = getDecodedInt8Vector(it);
-        let best = -Infinity;
-        let wSum = 0;
-        let wTot = 0;
-        const pScores = new Array(probeCount);
-        for (let p = 0; p < probeCount; p++) {
-            const s = dotQueryUnitWithInt8(qVecs[p], q8);
-            pScores[p] = s;
-            const w = Number(probes[p]?.weight) || 1;
-            if (s > best) best = s;
-            wSum += s * w;
-            wTot += w;
-            perProbeTop[p].push({ node_id: it.node_id, score: s });
-        }
-        itemScores.set(it.node_id, { best, mean: wTot > 0 ? wSum / wTot : best, pScores });
-    }
-    if (!itemScores.size) return { hits: [], confidence: 0, vectorWeight: 0, probeHitCounts: [] };
-
-    // Identify Top-40 per probe to measure multi-probe cross-fire consensus
-    const topSets = perProbeTop.map((arr) => {
-        arr.sort((a, b) => b.score - a.score);
-        const set = new Set();
-        const cap = Math.min(40, arr.length);
-        for (let i = 0; i < cap; i++) set.add(arr[i].node_id);
-        return set;
-    });
-
-    const combined = [];
-    for (const [nid, info] of itemScores.entries()) {
-        let hitProbes = 0;
-        for (let p = 0; p < probeCount; p++) {
-            if (topSets[p].has(nid)) hitProbes += 1;
-        }
-        // Cross-fire score: emphasize best probe + weighted mean + multi-probe consensus boost
-        const crossBonus = probeCount > 1 && hitProbes >= 2 ? 0.06 * (hitProbes - 1) : 0;
-        const score = 0.65 * info.best + 0.35 * info.mean + crossBonus;
-        combined.push({ node_id: nid, score, hitProbes, rawBest: info.best });
-    }
-    combined.sort((a, b) => b.score - a.score);
-
-    // Adaptive SNR / margin gate: distinguish sharp semantic focus from flat noisy vector drift
-    const topSlice = combined.slice(0, Math.min(5, combined.length));
-    const tailStart = Math.min(40, Math.floor(combined.length * 0.2));
-    const tailEnd = Math.min(240, combined.length);
-    const tailSlice = combined.slice(tailStart, Math.max(tailStart + 1, tailEnd));
-    const top5Mean = topSlice.reduce((s, x) => s + x.rawBest, 0) / Math.max(1, topSlice.length);
-    const tailMean = tailSlice.reduce((s, x) => s + x.rawBest, 0) / Math.max(1, tailSlice.length);
-    const tailVar = tailSlice.reduce((s, x) => s + (x.rawBest - tailMean) ** 2, 0) / Math.max(1, tailSlice.length);
-    const tailStd = Math.sqrt(tailVar) + 1e-4;
-    const top1 = combined[0]?.rawBest || 0;
-    const top10 = combined[Math.min(9, combined.length - 1)]?.rawBest || tailMean;
-    const zScore = (top1 - tailMean) / tailStd;
-    const margin = top5Mean - tailMean;
-    const peakGap = top1 - top10;
-    // Confidence in [0, 1]: high when top1 stands out sharply above both top10 and background tail
-    const zConf = Math.max(0, Math.min(1, (zScore - 2.2) / 3.2));
-    const mConf = Math.max(0, Math.min(1, (margin - 0.04) / 0.12));
-    const pConf = Math.max(0, Math.min(1, (peakGap - 0.02) / 0.10));
-    const confidence = Number((0.45 * zConf + 0.30 * mConf + 0.25 * pConf).toFixed(3));
-    const vectorWeight = Number((0.20 + 1.05 * confidence).toFixed(3));
-
-    return {
-        hits: combined.slice(0, limit),
-        confidence,
-        vectorWeight,
-        zScore: Number(zScore.toFixed(2)),
-        margin: Number(margin.toFixed(4)),
-    };
-}
-
 export function rrfFuseLists(lists, { rrfK = 60, limit = 12, pureTop = 0, maxPerArc = 0, arcOfId = null, maxPerSeries = 0, seriesOfId = null, crossFire = false } = {}) {
     const byId = new Map();
     const arcSources = new Map(); // arc_id -> Set<source> (only cross-modal distinct sources count for resonance!)
@@ -724,21 +580,11 @@ export function rrfFuseLists(lists, { rrfK = 60, limit = 12, pureTop = 0, maxPer
     return picked;
 }
 
-export function resolveEmbedEndpoint(rawBase) {
-    const clean = String(rawBase || '')
-        .trim()
-        .replace(/\/+$/, '')
-        .replace(/\/(?:chat\/completions|models)$/i, '')
-        .replace(/\/+$/, '');
-    if (!clean) return '';
-    return /\/embeddings$/i.test(clean) ? clean : `${clean}/embeddings`;
-}
-
 export function resolveRerankEndpoint(rawBase) {
     const clean = String(rawBase || '')
         .trim()
         .replace(/\/+$/, '')
-        .replace(/\/(?:chat\/completions|embeddings|models)$/i, '')
+        .replace(/\/(?:chat\/completions|models)$/i, '')
         .replace(/\/+$/, '');
     if (!clean) return '';
     return /\/rerank$/i.test(clean) ? clean : `${clean}/rerank`;
@@ -759,24 +605,20 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     const docs = Array.isArray(documents) ? documents.map((d) => String(d ?? '').trim().slice(0, 2000)) : [];
     if (!q || !docs.length) return [];
     const rawRerankBase = String(rerankCfg.rerankBase || '').trim();
-    const rawEmbedBase = String(rerankCfg.embedBase || '').trim();
     const rawChatBase = String(rerankCfg.chatBase || '').trim();
-    const fallbackBase = rawEmbedBase || rawChatBase;
-    const endpoint = resolveRerankEndpoint(rawRerankBase || fallbackBase);
+    const endpoint = resolveRerankEndpoint(rawRerankBase || rawChatBase);
     const hasExplicitKey = Boolean(String(rerankCfg.rerankKey || '').trim());
     const isSameOrigin = (a, b) => {
         if (!a || !b) return false;
         try { return new URL(resolveRerankEndpoint(a)).origin === new URL(resolveRerankEndpoint(b)).origin; }
         catch (_) { return false; }
     };
-    const sameAsEmbed = !rawRerankBase ? Boolean(rawEmbedBase) : isSameOrigin(rawRerankBase, rawEmbedBase);
-    const sameAsChat = !rawRerankBase ? (!rawEmbedBase && Boolean(rawChatBase)) : isSameOrigin(rawRerankBase, rawChatBase);
-    if (rawRerankBase && !hasExplicitKey && !sameAsEmbed && !sameAsChat) {
+    const sameAsChat = !rawRerankBase ? Boolean(rawChatBase) : isSameOrigin(rawRerankBase, rawChatBase);
+    if (rawRerankBase && !hasExplicitKey && !sameAsChat) {
         throw new Error('自定义不同域名的 Rerank API Base 时请同时填写对应的 Rerank API Key（防止其他 API Key 发送至第三方地址）');
     }
     const apiKey = String(
         rerankCfg.rerankKey
-        || (sameAsEmbed ? rerankCfg.embedKey : '')
         || (sameAsChat ? rerankCfg.chatKey : '')
         || ''
     ).trim();
@@ -836,91 +678,6 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     }
 }
 
-export async function requestTocEmbeddings(texts, embedCfg = {}, { signal = null } = {}) {
-    const list = Array.isArray(texts) ? texts.map((t) => String(t || '').trim()).filter(Boolean) : [];
-    if (!list.length) return [];
-    const rawEmbedBase = String(embedCfg.embedBase || '').trim();
-    const rawChatBase = String(embedCfg.chatBase || '').trim();
-    const endpoint = resolveEmbedEndpoint(rawEmbedBase || rawChatBase);
-    const hasExplicitEmbedKey = Boolean(String(embedCfg.embedKey || '').trim());
-    let sameOriginAsChat = !rawEmbedBase || !rawChatBase;
-    if (!sameOriginAsChat) {
-        try {
-            sameOriginAsChat = new URL(resolveEmbedEndpoint(rawEmbedBase)).origin === new URL(resolveEmbedEndpoint(rawChatBase)).origin;
-        } catch (_) {
-            sameOriginAsChat = false;
-        }
-    }
-    if (rawEmbedBase && !sameOriginAsChat && !hasExplicitEmbedKey) {
-        throw new Error('自定义不同域名的 Embedding API Base 时请同时填写对应的 Embedding API Key（防止 Chat API Key 发送至第三方地址）');
-    }
-    const apiKey = String(embedCfg.embedKey || (sameOriginAsChat ? embedCfg.chatKey : '') || '').trim();
-    const model = String(embedCfg.embedModel || '').trim();
-    if (!endpoint || !apiKey || !model) {
-        throw new Error('请先配置 Embedding 模型（embedModel）及 API Base / Key');
-    }
-    let parsedUrl;
-    try {
-        parsedUrl = new URL(endpoint);
-    } catch (_) {
-        throw new Error('Embedding API Base URL 格式不合法');
-    }
-    if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
-        throw new Error('Embedding API Base URL 仅支持 http/https');
-    }
-    const maxAttempts = 2;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
-        const res = await fetch(endpoint, {
-            method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
-            },
-            body: safeJsonStringify({ model, input: list }),
-            signal: signal || undefined,
-        });
-        if (!res.ok) {
-            const rawErr = await res.text().catch(() => '');
-            const retryable = res.status === 429 || res.status === 408 || res.status >= 500;
-            if (retryable && attempt + 1 < maxAttempts && !signal?.aborted) {
-                const ra = Number(res.headers?.get?.('retry-after'));
-                const waitMs = Number.isFinite(ra) && ra > 0 ? Math.min(5000, ra * 1000) : 1200;
-                await new Promise((resolve, reject) => {
-                    if (signal?.aborted) {
-                        reject(new Error('Embedding 请求已中止'));
-                        return;
-                    }
-                    const onAbort = () => {
-                        clearTimeout(timer);
-                        reject(new Error('Embedding 请求已中止'));
-                    };
-                    const timer = setTimeout(() => {
-                        signal?.removeEventListener?.('abort', onAbort);
-                        resolve();
-                    }, waitMs);
-                    signal?.addEventListener?.('abort', onAbort, { once: true });
-                });
-                continue;
-            }
-            throw new Error(`Embedding HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
-        }
-        const j = await res.json();
-        const rawArr = Array.isArray(j?.data) ? j.data : Array.isArray(j?.embeddings) ? j.embeddings : [];
-        const sorted = rawArr
-            .map((it, idx) => ({
-                index: Number.isInteger(it?.index) ? it.index : idx,
-                vec: l2NormalizeVector(it?.embedding ?? it),
-            }))
-            .filter((x) => x.vec !== null)
-            .sort((a, b) => a.index - b.index);
-        if (sorted.length !== list.length) {
-            throw new Error(`Embedding 返回条数不匹配（预期 ${list.length}，实际 ${sorted.length}）`);
-        }
-        return sorted.map((x) => x.vec);
-    }
-    return [];
-}
-
 // ---- Zero-Vector High-Concurrency Engines: Gemini Decisions (3-Pool) & Chunked Rerank ----
 
 const DEFAULT_DECISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
@@ -953,17 +710,16 @@ export function resolveFastEngine(cfg = {}) {
     const hasDecision = parseDecisionKeys(cfg?.decisionKeys || cfg?.decisionKey).length > 0;
     const hasRerank = Boolean(
         String(cfg?.rerankModel || '').trim() &&
-        (String(cfg?.rerankBase || '').trim() || String(cfg?.embedBase || '').trim()) &&
-        (String(cfg?.rerankKey || '').trim() || String(cfg?.embedKey || '').trim())
+        String(cfg?.rerankBase || '').trim() &&
+        String(cfg?.rerankKey || '').trim()
     );
-    const hasEmbed = Boolean(String(cfg?.embedModel || '').trim());
 
     if (raw === 'legacy') return 'legacy';
     if (raw === 'decision') return hasDecision ? 'decision' : 'legacy';
     if (raw === 'chunked-rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
-    // auto: prefer Gemini Decision if keys are configured; else chunked-rerank when rerankModel is set without embedModel
+    // auto: prefer Gemini Decision if keys are configured; else chunked-rerank when rerankModel is set
     if (hasDecision) return 'decision';
-    if (hasRerank && !hasEmbed) return 'chunked-rerank';
+    if (hasRerank) return 'chunked-rerank';
     return 'legacy';
 }
 
@@ -1306,8 +1062,6 @@ export async function runChunkedRerankSearch(
         rerankBase = '',
         rerankKey = '',
         rerankModel = '',
-        embedBase = '',
-        embedKey = '',
         aliases = [],
         grepHits = [],
         chunkSize = 30,
@@ -1321,7 +1075,7 @@ export async function runChunkedRerankSearch(
     const cap = Math.min(Math.max(Math.floor(Number(limit) || 10), 3), 24);
     const step = Math.min(Math.max(Math.floor(Number(chunkSize) || 30), 10), 200);
     if (!q || !rerankModel || !Array.isArray(visibleArcs) || !visibleArcs.length) {
-        return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+        return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
     }
 
     const aliasGroups = buildAliasHint(q, aliases);
@@ -1329,7 +1083,7 @@ export async function runChunkedRerankSearch(
         ? `${q} (${aliasGroups.map((g) => g.join('/')).join(', ')})`
         : q;
 
-    const rrOpts = { rerankBase, rerankKey, rerankModel, embedBase, embedKey };
+    const rrOpts = { rerankBase, rerankKey, rerankModel };
 
     async function rerankInChunks(items, textFn, topPerChunk) {
         const chunks = [];

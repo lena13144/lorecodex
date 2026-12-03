@@ -46,7 +46,8 @@
   "spoiler_gate": {
     "enabled": true,
     "order_label": "章节进度",
-    "default_max_order": null
+    "default_max_order": null,
+    "hard_cap": null
   },
   "hierarchy": {
     "auto_series_threshold": 250

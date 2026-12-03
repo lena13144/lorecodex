@@ -516,7 +516,7 @@ export function cleanNovelLinesInBrowser(lines, { bookName = '', cleanAds = true
             stats.custom_blocks += 1;
             stats.custom_lines += 1;
             sample('自定义规则', s);
-            if (!(hit.endRe && hit.endRe.test(s))) {
+            if (hit.endRe && !hit.endRe.test(s)) {
                 mode = 'custom';
                 endRe = hit.endRe;
                 customLines = 1;
@@ -954,7 +954,10 @@ export function buildNovelCorpusInBrowser({ rawText, corpusId, name, category = 
         ? normalizeCorpusConfig(existingPack.config, corpusId)
         : normalizeCorpusConfig({ id: corpusId, name: name || corpusId }, corpusId);
     const graphData = Array.isArray(existingPack?.graphData) ? existingPack.graphData : [];
-    return { id: corpusId, config, indexData, textsData, graphData, cleanStats };
+    const syncBase = existingPack && typeof existingPack._baseRev === 'number' && Number.isFinite(existingPack._baseRev)
+        ? { _baseRev: existingPack._baseRev, _baseConfigHash: existingPack._baseConfigHash, _baseIndexHash: existingPack._baseIndexHash }
+        : {};
+    return { id: corpusId, config, indexData, textsData, graphData, cleanStats, ...syncBase };
 }
 
 // ── 世界书条目解析 ───────────────────────────────────────────────────────────
@@ -1024,8 +1027,32 @@ export function listWorldbookEntriesInBrowser(rawJson) {
 
 // Pure-JS Worldbook / Character Card V2 Builder (.json) for In-Browser Mode
 // selectedUids：只导入这些条目（来自 listWorldbookEntriesInBrowser）；省略时沿用旧行为——导入已启用条目。
+function validateImportedPackOrders(indexData) {
+    for (const a of indexData?.arcs || []) {
+        if (a && a.order !== null && a.order !== undefined) {
+            const n = Number(a.order);
+            if (a.order === '' || !Number.isFinite(n) || n <= 0) {
+                throw new Error(`导入失败：篇章「${a.title || a.arc_id || '?'}」包含非法章节序 order=${JSON.stringify(a.order)}`);
+            }
+        }
+        for (const s of a?.scenes || []) {
+            if (s && s.order !== null && s.order !== undefined) {
+                const n = Number(s.order);
+                if (s.order === '' || !Number.isFinite(n) || n <= 0) {
+                    throw new Error(`导入失败：场景「${s.title || s.node_id || '?'}」包含非法章节序 order=${JSON.stringify(s.order)}`);
+                }
+            }
+        }
+    }
+}
+
 export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '档案设定', existingPack = null, selectedUids = null, filterGameStats = false }) {
     const parsed = typeof rawJson === 'string' ? JSON.parse(rawJson) : rawJson;
+
+    // Detect index-only .loreindex.json bundle (requires pairing with local novel text)
+    if (parsed && (parsed.format === 'lorecodex-index-v1' || (parsed.indexData && !parsed.textsData))) {
+        throw new Error('这是一个仅索引包 (.loreindex.json)，不含原著正文；请在导入弹窗中同时选择对应的本地原著 (.txt / .md / .epub) 进行锚点缝合。');
+    }
 
     // Also support full .lorepack.json export bundle
     if (parsed && parsed.indexData && parsed.textsData) {
@@ -1034,22 +1061,7 @@ export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '
         }
         const packId = String(corpusId || parsed.id || parsed.indexData.corpus_id || 'imported-pack').trim();
         // Validate order fields on imported lorepacks so malformed non-numeric values cannot bypass spoiler gating.
-        for (const a of parsed.indexData.arcs || []) {
-            if (a && a.order !== null && a.order !== undefined) {
-                const n = Number(a.order);
-                if (a.order === '' || !Number.isFinite(n) || n <= 0) {
-                    throw new Error(`导入失败：篇章「${a.title || a.arc_id || '?'}」包含非法章节序 order=${JSON.stringify(a.order)}`);
-                }
-            }
-            for (const s of a?.scenes || []) {
-                if (s && s.order !== null && s.order !== undefined) {
-                    const n = Number(s.order);
-                    if (s.order === '' || !Number.isFinite(n) || n <= 0) {
-                        throw new Error(`导入失败：场景「${s.title || s.node_id || '?'}」包含非法章节序 order=${JSON.stringify(s.order)}`);
-                    }
-                }
-            }
-        }
+        validateImportedPackOrders(parsed.indexData);
         return {
             id: packId,
             config: normalizeCorpusConfig(parsed.config || { id: packId, name: name || parsed.indexData.corpus_name || packId }, packId),
@@ -1214,7 +1226,10 @@ export function buildLoreCorpusInBrowser({ rawJson, corpusId, name, category = '
     };
     const config = existingPack ? existingPack.config : normalizeCorpusConfig({ id: targetId, name: targetName }, targetId);
     const graphData = Array.isArray(existingPack?.graphData) ? existingPack.graphData : [];
-    return { id: targetId, config, indexData, textsData, graphData };
+    const syncBase = existingPack && typeof existingPack._baseRev === 'number' && Number.isFinite(existingPack._baseRev)
+        ? { _baseRev: existingPack._baseRev, _baseConfigHash: existingPack._baseConfigHash, _baseIndexHash: existingPack._baseIndexHash }
+        : {};
+    return { id: targetId, config, indexData, textsData, graphData, ...syncBase };
 }
 
 /**
@@ -1465,5 +1480,431 @@ export function inspectCorpusStructure(pack) {
         warnings,
         severity,
         shouldBlockAutoLlm: severity === 'error',
+    };
+}
+
+// ============================================================================
+// Index-Only Bundle (.loreindex.json) Export & Local-Text Anchor Hydration
+// ============================================================================
+
+const LOREINDEX_ANCHOR_LEN = 24;
+
+function normalizeAnchorText(text) {
+    return String(text || '').replace(/[^\p{L}\p{N}]+/gu, '').toLowerCase();
+}
+
+function buildNormalizedCharMap(rawText) {
+    const str = String(rawText || '');
+    const chars = [];
+    const map = [];
+    const re = /[\p{L}\p{N}]/u;
+    for (let i = 0; i < str.length; i++) {
+        const ch = str[i];
+        if (re.test(ch)) {
+            chars.push(ch.toLowerCase());
+            map.push(i);
+        }
+    }
+    return { norm: chars.join(''), map };
+}
+
+function extractSceneAnchor(text, meta = {}) {
+    const norm = normalizeAnchorText(text);
+    const len = LOREINDEX_ANCHOR_LEN;
+    return {
+        arc_id: String(meta.arc_id || ''),
+        arc_title: String(meta.arc_title || ''),
+        order: meta.order ?? null,
+        chars: String(text || '').length,
+        head: norm.slice(0, len),
+        tail: norm.length > len ? norm.slice(-len) : norm,
+    };
+}
+
+function parseChapterSignature(title) {
+    const raw = String(title || '').trim();
+    let num = null;
+    let subRaw = raw;
+    const mZh = raw.match(/第\s*([零〇一二三四五六七八九十百千万两\d]+)\s*[章节回集话幕部](.*)/);
+    if (mZh) {
+        num = parseChineseOrArabicInt(mZh[1]);
+        subRaw = mZh[2] || '';
+    } else {
+        const mNum = raw.match(/^(\d{1,5})(?:[\s.、:：\-—]+(.*))?$/);
+        if (mNum) {
+            num = parseInt(mNum[1], 10);
+            subRaw = mNum[2] || '';
+        }
+    }
+    const sub = normalizeAnchorText(subRaw);
+    const full = num !== null ? `ch${num}:${sub}` : normalizeAnchorText(raw);
+    return { raw, num, sub, full };
+}
+
+function findAnchorPos(haystackNorm, anchorStr, fromPos = 0) {
+    const a = String(anchorStr || '');
+    if (!a || !haystackNorm) return -1;
+    const minFrom = Math.max(0, fromPos);
+    let idx = haystackNorm.indexOf(a, minFrom);
+    if (idx >= 0) return idx;
+    if (a.length >= 14) {
+        idx = haystackNorm.indexOf(a.slice(0, 14), minFrom);
+        if (idx >= 0) return idx;
+    }
+    if (a.length >= 10) {
+        idx = haystackNorm.indexOf(a.slice(0, 10), minFrom);
+        if (idx >= 0) return idx;
+    }
+    return -1;
+}
+
+function snapToLineBoundary(text, pos, minPos, maxPos) {
+    const clamped = Math.max(minPos, Math.min(maxPos, pos));
+    const searchWin = 180;
+    const before = text.lastIndexOf('\n', clamped);
+    const after = text.indexOf('\n', clamped);
+    const dBefore = before >= minPos && clamped - before <= searchWin ? clamped - before : Infinity;
+    const dAfter = after >= 0 && after <= maxPos && after - clamped <= searchWin ? after - clamped : Infinity;
+    if (dBefore === Infinity && dAfter === Infinity) return clamped;
+    return dBefore <= dAfter ? before + 1 : after + 1;
+}
+
+/**
+ * Strip full textsData from a corpus pack and export a copyright-safe
+ * index-only bundle (`lorecodex-index-v1`) with compact per-scene anchors.
+ */
+export function buildLoreIndexPack(pack) {
+    if (!pack || !pack.indexData) {
+        throw new Error('导出仅索引包失败：缺少 indexData');
+    }
+    const id = String(pack.id || pack.indexData.corpus_id || 'corpus').trim();
+    const indexData = JSON.parse(JSON.stringify(pack.indexData));
+    const textsData = pack.textsData && typeof pack.textsData === 'object' ? pack.textsData : {};
+    const anchors = {};
+
+    for (const arc of indexData.arcs || []) {
+        for (const sc of arc?.scenes || []) {
+            const nid = String(sc?.node_id || '');
+            if (!nid) continue;
+            const rec = textsData[nid];
+            const txt = typeof rec === 'string' ? rec : String(rec?.text || '');
+            anchors[nid] = extractSceneAnchor(txt, {
+                arc_id: arc.arc_id,
+                arc_title: arc.title,
+                order: sc.order ?? arc.order ?? null,
+            });
+        }
+    }
+
+    return {
+        format: 'lorecodex-index-v1',
+        id,
+        corpus_id: id,
+        corpus_name: String(pack.config?.name || indexData.corpus_name || id),
+        config: pack.config ? JSON.parse(JSON.stringify(pack.config)) : normalizeCorpusConfig({ id }, id),
+        indexData,
+        graphData: Array.isArray(pack.graphData) ? JSON.parse(JSON.stringify(pack.graphData)) : [],
+        anchors,
+        exportedAt: new Date().toISOString(),
+    };
+}
+
+/**
+ * Hydrate an index-only `.loreindex.json` bundle by aligning its chapters and
+ * per-scene anchors against a user-supplied local novel text (`.txt`/`.md`/`.epub`).
+ */
+export function hydrateLoreIndexWithNovel({
+    indexPack,
+    rawText,
+    corpusId,
+    name,
+    cleanAds = true,
+    stripBlocks = [],
+}) {
+    const parsed = typeof indexPack === 'string' ? JSON.parse(indexPack) : indexPack;
+    if (!parsed || !parsed.indexData || !Array.isArray(parsed.indexData.arcs)) {
+        throw new Error('无效的 .loreindex.json 索引包：缺少 indexData.arcs');
+    }
+    validateImportedPackOrders(parsed.indexData);
+
+    const targetId = String(corpusId || parsed.id || parsed.indexData.corpus_id || 'hydrated-corpus').trim();
+    const targetName = String(name || parsed.config?.name || parsed.indexData.corpus_name || targetId).trim();
+
+    // Parse local source text using the standard browser novel importer to get clean chapters.
+    const localPack = buildNovelCorpusInBrowser({
+        rawText,
+        corpusId: targetId,
+        name: targetName,
+        cleanAds,
+        stripBlocks,
+    });
+
+    const localArcs = (localPack.indexData?.arcs || []).map((arc, idx) => {
+        const fullText = (arc.scenes || [])
+            .map((sc) => {
+                const rec = localPack.textsData?.[sc.node_id];
+                return typeof rec === 'string' ? rec : String(rec?.text || '');
+            })
+            .filter(Boolean)
+            .join('\n');
+        const { norm, map } = buildNormalizedCharMap(fullText);
+        return {
+            idx,
+            title: String(arc.title || ''),
+            series: String(arc.series || ''),
+            sig: parseChapterSignature(arc.title),
+            fullText,
+            norm,
+            map,
+        };
+    });
+
+    const anchors = parsed.anchors && typeof parsed.anchors === 'object' ? parsed.anchors : {};
+    const indexData = JSON.parse(JSON.stringify(parsed.indexData));
+    indexData.corpus_id = targetId;
+    if (name) indexData.corpus_name = targetName;
+
+    const usedLocal = new Set();
+    let cursor = 0;
+    const textsData = {};
+    let totalArcs = 0;
+    let matchedArcs = 0;
+    let totalScenes = 0;
+    let matchedScenes = 0;
+    let anchorHits = 0;
+    let fallbackScenes = 0;
+    let hydratedChars = 0;
+    const missingArcs = [];
+
+    const findBestLocalArc = (idxArc) => {
+        const sig = parseChapterSignature(idxArc.title);
+        const firstSc = (idxArc.scenes || [])[0];
+        const firstAnchor = firstSc ? anchors[String(firstSc.node_id || '')] : null;
+        const headAnchor = String(firstAnchor?.head || '');
+
+        let bestIdx = -1;
+        let bestScore = -1;
+
+        for (let i = 0; i < localArcs.length; i++) {
+            if (usedLocal.has(i)) continue;
+            const la = localArcs[i];
+            let score = 0;
+            const dist = Math.abs(i - cursor);
+
+            if (sig.full && sig.full === la.sig.full) {
+                score += 100;
+            } else if (sig.num !== null && sig.num === la.sig.num) {
+                score += 65;
+                if (sig.sub && la.sig.sub && (sig.sub === la.sig.sub || sig.sub.includes(la.sig.sub) || la.sig.sub.includes(sig.sub))) {
+                    score += 30;
+                }
+            } else if (sig.sub.length >= 2 && sig.sub === la.sig.sub) {
+                score += 60;
+            }
+
+            if (headAnchor.length >= 8) {
+                const pos = findAnchorPos(la.norm, headAnchor, 0);
+                if (pos >= 0 && pos <= 400) {
+                    score += 120;
+                } else if (pos > 400) {
+                    score += 80;
+                }
+            }
+
+            if (score <= 0) continue;
+            // Mild proximity preference so duplicate chapter numbers across volumes pick the nearest one.
+            score -= Math.min(dist, 40) * 0.25;
+            if (score > bestScore) {
+                bestScore = score;
+                bestIdx = i;
+            }
+        }
+
+        return bestScore >= 50 ? bestIdx : -1;
+    };
+
+    for (const idxArc of indexData.arcs || []) {
+        const scenes = Array.isArray(idxArc.scenes) ? idxArc.scenes : [];
+        if (!scenes.length) continue;
+        totalArcs += 1;
+        totalScenes += scenes.length;
+
+        const matchIdx = findBestLocalArc(idxArc);
+        if (matchIdx < 0) {
+            missingArcs.push(String(idxArc.title || idxArc.arc_id || '?'));
+            for (const sc of scenes) {
+                const nid = String(sc.node_id || '');
+                if (!nid) continue;
+                textsData[nid] = {
+                    arc_id: idxArc.arc_id,
+                    arc_title: idxArc.title,
+                    group: sc.group || '',
+                    group_title: sc.group_title || sc.title || '',
+                    text: '',
+                };
+                sc.chars = 0;
+            }
+            idxArc.total_chars = 0;
+            continue;
+        }
+
+        usedLocal.add(matchIdx);
+        matchedArcs += 1;
+        cursor = matchIdx + 1;
+        let la = localArcs[matchIdx];
+
+        // If the local splitter over-split a chapter (e.g. an in-text diary heading matched NOVEL_CHAP_RE),
+        // absorb immediately following unused local chunks when our expected chapter length is much larger
+        // and the next chunk does not belong to the next index arc.
+        const expectedArcChars = scenes.reduce((sum, sc) => sum + (Number(anchors[String(sc.node_id || '')]?.chars) || Number(sc.chars) || 0), 0);
+        const nextIdxArc = (indexData.arcs || []).slice((indexData.arcs || []).indexOf(idxArc) + 1).find((a) => Array.isArray(a?.scenes) && a.scenes.length);
+        const nextIdxSig = nextIdxArc ? parseChapterSignature(nextIdxArc.title) : null;
+        const nextIdxHead = nextIdxArc ? String(anchors[String(nextIdxArc.scenes[0]?.node_id || '')]?.head || '') : '';
+        if (expectedArcChars > 0 && la.fullText.length < expectedArcChars * 0.8) {
+            let mergedText = la.fullText;
+            let probe = matchIdx + 1;
+            while (probe < localArcs.length && !usedLocal.has(probe) && mergedText.length < expectedArcChars * 0.92) {
+                const cand = localArcs[probe];
+                const looksLikeNextArc = Boolean(
+                    nextIdxSig &&
+                    ((nextIdxSig.full && nextIdxSig.full === cand.sig.full) ||
+                        (nextIdxSig.num !== null && nextIdxSig.num === cand.sig.num) ||
+                        (nextIdxHead.length >= 8 && findAnchorPos(cand.norm, nextIdxHead, 0) >= 0))
+                );
+                if (looksLikeNextArc) break;
+                mergedText = `${mergedText}\n${cand.title}\n${cand.fullText}`;
+                usedLocal.add(probe);
+                cursor = probe + 1;
+                probe += 1;
+            }
+            if (mergedText !== la.fullText) {
+                const rebuilt = buildNormalizedCharMap(mergedText);
+                la = { ...la, fullText: mergedText, norm: rebuilt.norm, map: rebuilt.map };
+            }
+        }
+        const fullText = la.fullText;
+
+        if (scenes.length === 1) {
+            const sc = scenes[0];
+            const nid = String(sc.node_id || '');
+            const a = anchors[nid];
+            if (a?.head && findAnchorPos(la.norm, a.head, 0) >= 0) anchorHits += 1;
+            textsData[nid] = {
+                arc_id: idxArc.arc_id,
+                arc_title: idxArc.title,
+                group: sc.group || `${idxArc.arc_id}-1`,
+                group_title: sc.group_title || sc.title || idxArc.title,
+                text: fullText,
+            };
+            sc.chars = fullText.length;
+            idxArc.total_chars = fullText.length;
+            hydratedChars += fullText.length;
+            matchedScenes += 1;
+            continue;
+        }
+
+        // Multi-scene arc: locate each scene start via normalized head anchor, falling back to proportional split.
+        const starts = new Array(scenes.length).fill(-1);
+        const anchored = new Array(scenes.length).fill(false);
+        starts[0] = 0;
+        anchored[0] = Boolean(anchors[String(scenes[0].node_id || '')]?.head && findAnchorPos(la.norm, anchors[String(scenes[0].node_id || '')].head, 0) >= 0);
+
+        let searchNormFrom = 0;
+        for (let k = 1; k < scenes.length; k++) {
+            const nid = String(scenes[k].node_id || '');
+            const a = anchors[nid];
+            if (a?.head && a.head.length >= 8) {
+                const normPos = findAnchorPos(la.norm, a.head, searchNormFrom);
+                if (normPos >= 0 && normPos < la.map.length) {
+                    const rawPos = la.map[normPos];
+                    if (rawPos > (starts[k - 1] >= 0 ? starts[k - 1] : 0)) {
+                        starts[k] = snapToLineBoundary(fullText, rawPos, 0, fullText.length);
+                        anchored[k] = true;
+                        searchNormFrom = normPos + 1;
+                    }
+                }
+            }
+        }
+
+        // Fill any unanchored scene starts proportionally between nearest anchored neighbors.
+        const weights = scenes.map((sc) => {
+            const nid = String(sc.node_id || '');
+            return Math.max(100, Number(anchors[nid]?.chars) || Number(sc.chars) || 1000);
+        });
+        let segStartIdx = 0;
+        while (segStartIdx < scenes.length) {
+            let nextAnchorIdx = segStartIdx + 1;
+            while (nextAnchorIdx < scenes.length && starts[nextAnchorIdx] < 0) nextAnchorIdx += 1;
+            if (nextAnchorIdx > segStartIdx + 1) {
+                const leftChar = starts[segStartIdx];
+                const rightChar = nextAnchorIdx < scenes.length ? starts[nextAnchorIdx] : fullText.length;
+                const totalW = weights.slice(segStartIdx, nextAnchorIdx).reduce((s, w) => s + w, 0);
+                let accW = 0;
+                for (let j = segStartIdx + 1; j < nextAnchorIdx; j++) {
+                    accW += weights[j - 1];
+                    const est = leftChar + Math.round(((rightChar - leftChar) * accW) / totalW);
+                    const minP = starts[j - 1] + 1;
+                    const maxP = Math.max(minP, rightChar - (nextAnchorIdx - j));
+                    starts[j] = snapToLineBoundary(fullText, est, minP, maxP);
+                }
+            }
+            segStartIdx = nextAnchorIdx;
+        }
+
+        let arcChars = 0;
+        for (let k = 0; k < scenes.length; k++) {
+            const sc = scenes[k];
+            const nid = String(sc.node_id || '');
+            const s0 = starts[k];
+            const s1 = k + 1 < scenes.length ? starts[k + 1] : fullText.length;
+            const piece = fullText.slice(s0, Math.max(s0, s1)).trim();
+            textsData[nid] = {
+                arc_id: idxArc.arc_id,
+                arc_title: idxArc.title,
+                group: sc.group || `${idxArc.arc_id}-${k + 1}`,
+                group_title: sc.group_title || sc.title || `${idxArc.title}（${k + 1}）`,
+                text: piece,
+            };
+            sc.chars = piece.length;
+            arcChars += piece.length;
+            hydratedChars += piece.length;
+            matchedScenes += 1;
+            if (anchored[k]) anchorHits += 1;
+            else fallbackScenes += 1;
+        }
+        idxArc.total_chars = arcChars;
+    }
+
+    indexData.stats = {
+        ...(indexData.stats || {}),
+        arcs: (indexData.arcs || []).length,
+        scenes: totalScenes,
+        total_chars: hydratedChars,
+    };
+
+    const config = normalizeCorpusConfig(
+        { ...(parsed.config || {}), id: targetId, name: targetName },
+        targetId,
+    );
+
+    const hydrationReport = {
+        totalArcs,
+        matchedArcs,
+        totalScenes,
+        matchedScenes,
+        anchorHits,
+        fallbackScenes,
+        missingArcsCount: missingArcs.length,
+        missingArcsSample: missingArcs.slice(0, 10),
+        matchRate: totalScenes ? Math.round((matchedScenes * 1000) / totalScenes) / 10 : 0,
+    };
+
+    return {
+        id: targetId,
+        config,
+        indexData,
+        textsData,
+        graphData: Array.isArray(parsed.graphData) ? parsed.graphData : [],
+        hydrationReport,
     };
 }

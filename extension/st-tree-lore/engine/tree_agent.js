@@ -1,8 +1,8 @@
 import { stripMarkup, formatCharCount, normalizeOrder, isOrderAllowed, extractJsonObject, normalizeCorpusConfig } from './core_utils.js';
 import { postChatCompletion } from './llm_stream.js';
 import { normalizeLibrarianMemoryInBrowser, matchLibrarianNotesInBrowser, formatLibrarianHintsInBrowser, deriveLibrarianNoteInBrowser, recordLibrarianNoteInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
-import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, scoreVectorCrossFire, rrfFuseLists, requestSceneRerank, requestTocEmbeddings, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
-import { idbGetTocVectors, idbGetLibrarianMemory, persistLibrarianMemory } from './storage.js';
+import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, rrfFuseLists, requestSceneRerank, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
+import { idbGetLibrarianMemory, persistLibrarianMemory } from './storage.js';
 
 // In-Browser Tree Agent & Grep Runtime
 /** 本局记忆召回：数据库插件附在用户消息里的「编号(摘要)」条目，由扩展端提取后传入。 */
@@ -609,47 +609,7 @@ export function createBrowserTreeAgent(pack) {
         const bm25fIdx = getBm25fIndex();
         const signals = bm25fIdx.extractQuerySignals(primaryQuery, recentSnippet.slice(0, 360), { expandAliases });
 
-        // Route 1: Multi-Probe Vector Cross-Fire (1 batched /embeddings call = 0 extra RPM, graceful fallback)
-        let vectorHits = [];
-        let vectorStatus = 'skipped';
-        let vectorWeight = 0;
-        let vectorMeta = null;
-        const vecIdx = pack.tocVectors || (await idbGetTocVectors(corpusId));
-        if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
-            pack.tocVectors = vecIdx;
-            const embedModel = String(apiCfg.embedModel || vecIdx.model || '').trim();
-            const hasEmbedEndpoint = Boolean(String(apiCfg.embedBase || apiCfg.chatBase || '').trim());
-            const hasAnyKey = Boolean(String(apiCfg.embedKey || apiCfg.chatKey || '').trim());
-            if (embedModel && hasEmbedEndpoint && hasAnyKey && vecIdx.model === embedModel) {
-                try {
-                    const probes = signals.vectorProbes.length
-                        ? signals.vectorProbes
-                        : [{ name: 'focus', text: primaryQuery.slice(0, 320), weight: 1.0 }];
-                    // Pass embedBase/chatBase and embedKey/chatKey separately so requestTocEmbeddings enforces same-origin key isolation.
-                    const qVecs = await requestTocEmbeddings(probes.map((p) => p.text), {
-                        embedBase: apiCfg.embedBase || '',
-                        chatBase: apiCfg.chatBase || '',
-                        embedKey: apiCfg.embedKey || '',
-                        chatKey: apiCfg.chatKey || '',
-                        embedModel,
-                    }, { signal });
-                    const validPairs = Array.isArray(qVecs)
-                        ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
-                        : [];
-                    if (validPairs.length) {
-                        const cf = scoreVectorCrossFire(validPairs.map((x) => x.probe), validPairs.map((x) => x.vec), vecIdx.items, obiById, { limit: 80 });
-                        vectorHits = cf.hits;
-                        vectorWeight = cf.vectorWeight;
-                        vectorMeta = { probes: validPairs.length, confidence: cf.confidence, weight: cf.vectorWeight, z: cf.zScore };
-                        vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
-                    }
-                } catch (e) {
-                    vectorStatus = `fallback:${e?.message || 'embed_err'}`;
-                }
-            }
-        }
-
-        // Route 2: Alias-Group Deduplicated Domain-Trie BM25F (primary/context weighted separately)
+        // Route 1: Alias-Group Deduplicated Domain-Trie BM25F (primary/context weighted separately)
         const bm25Hits = signals.bm25Groups.length
             ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 60 })
             : bm25fIdx.search(primaryQuery, { allowedIds: obiById, limit: 60 });
@@ -713,22 +673,18 @@ export function createBrowserTreeAgent(pack) {
         }
 
         const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0 || signals.recentEntities.length > 0;
-        const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && (vectorMeta?.confidence || 0) >= 0.45 ? 0.65 : 1.0);
-        const effVectorWeight = vectorHits.length
-            ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3)))
-            : 0;
+        const bm25Weight = hasLexicalAnchor ? 1.2 : 1.0;
 
         const rerankModel = String(apiCfg.rerankModel || '').trim();
         const hasRerankCfg = Boolean(
             rerankModel
-            && String(apiCfg.rerankBase || apiCfg.embedBase || apiCfg.chatBase || '').trim()
-            && String(apiCfg.rerankKey || apiCfg.embedKey || apiCfg.chatKey || '').trim()
+            && String(apiCfg.rerankBase || apiCfg.chatBase || '').trim()
+            && String(apiCfg.rerankKey || apiCfg.chatKey || '').trim()
         );
 
         const distinctSeriesCount = new Set(obiPool.map((x) => x.series).filter(Boolean)).size;
         const fused = rrfFuseLists(
             [
-                { source: 'vector', items: vectorHits, weight: effVectorWeight },
                 { source: 'bm25', items: bm25Hits, weight: bm25Weight },
                 { source: 'grep', items: grepHits, weight: 1.2 },
                 { source: 'memory', items: memHits, weight: 1.1 },
@@ -756,8 +712,8 @@ export function createBrowserTreeAgent(pack) {
             ];
             const hasChunked = Boolean(
                 String(apiCfg.rerankModel || '').trim() &&
-                (String(apiCfg.rerankBase || '').trim() || String(apiCfg.embedBase || '').trim()) &&
-                (String(apiCfg.rerankKey || '').trim() || String(apiCfg.embedKey || '').trim())
+                String(apiCfg.rerankBase || '').trim() &&
+                String(apiCfg.rerankKey || '').trim()
             );
             let tryChunked = fastEngine === 'chunked-rerank';
             if (fastEngine === 'decision') {
@@ -778,7 +734,6 @@ export function createBrowserTreeAgent(pack) {
                             rerankScore: c._score ?? null,
                             sources: c._rrf?.sources || ['decision'],
                         }));
-                        vectorStatus = decRes.vectorStatus;
                         rerankStatus = `ok:${decRes.rerankStatus}`;
                     }
                 } catch (e) {
@@ -793,8 +748,6 @@ export function createBrowserTreeAgent(pack) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
-                        embedBase: apiCfg.embedBase,
-                        embedKey: apiCfg.embedKey,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrep,
                         limit: 22,
@@ -807,7 +760,6 @@ export function createBrowserTreeAgent(pack) {
                             rerankScore: c._score ?? null,
                             sources: c._rrf?.sources || ['rerank'],
                         }));
-                        vectorStatus = rrRes.vectorStatus;
                         rerankStatus = `ok:${rrRes.rerankStatus}`;
                     }
                 } catch (e) {
@@ -836,8 +788,6 @@ export function createBrowserTreeAgent(pack) {
                     rerankBase: apiCfg.rerankBase || '',
                     rerankKey: apiCfg.rerankKey || '',
                     rerankModel,
-                    embedBase: apiCfg.embedBase || '',
-                    embedKey: apiCfg.embedKey || '',
                     chatBase: apiCfg.chatBase || '',
                     chatKey: apiCfg.chatKey || '',
                 }, { signal });
@@ -894,12 +844,12 @@ export function createBrowserTreeAgent(pack) {
             }
         }
 
-        const prefilterPreview = `候选书腰 ${candidates.length} 条（向量 ${vectorStatus} / BM25F ${bm25Hits.length} / 正文grep ${grepHits.length} / Rerank ${rerankStatus} / 手账 ${memHits.length}${neighborsAdded ? ` / 邻幕 +${neighborsAdded}` : ''}）:\n` +
+        const prefilterPreview = `候选书腰 ${candidates.length} 条（BM25F ${bm25Hits.length} / 正文grep ${grepHits.length} / Rerank ${rerankStatus} / 手账 ${memHits.length}${neighborsAdded ? ` / 邻幕 +${neighborsAdded}` : ''}）:\n` +
             candidates.slice(0, 8).map((c) => `- [${c.node_id}] ${c.arc_title} · ${c.title}`).join('\n');
         trace.push({
             turn: 0,
             tool: 'low_cost_prefilter',
-            args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded, grepQueries: ranGrepQueries },
+            args: { rerankStatus, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded, grepQueries: ranGrepQueries },
             result_preview: prefilterPreview,
         });
         steps.push({
@@ -910,8 +860,8 @@ export function createBrowserTreeAgent(pack) {
             reasoning: '',
             calls: [{
                 name: 'low_cost_prefilter',
-                args: { vectorStatus, vectorMeta, rerankStatus, vectorHits: vectorHits.length, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded },
-                summary: `交火预筛：向量(${vectorStatus}) + BM25F(${bm25Hits.length}) + 正文(${grepHits.length})${rerankStatus !== 'off' ? ` + Rerank(${rerankStatus})` : ''} → ${candidates.length}条书腰`,
+                args: { rerankStatus, bm25Hits: bm25Hits.length, grepHits: grepHits.length, memHits: memHits.length, neighborsAdded },
+                summary: `交火预筛：BM25F(${bm25Hits.length}) + 正文(${grepHits.length})${rerankStatus !== 'off' ? ` + Rerank(${rerankStatus})` : ''} → ${candidates.length}条书腰`,
                 result_preview: prefilterPreview,
                 meta: {},
             }],
@@ -947,7 +897,7 @@ export function createBrowserTreeAgent(pack) {
         if (typeof onProgress === 'function') {
             onProgress({ turn: 1, kind: 'content', toolNames: [] });
         }
-        const sourceLabelMap = { vector: '向量', bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排' };
+        const sourceLabelMap = { bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
         const candBlock = candidates
             .map((c, idx) => {
                 const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
@@ -984,7 +934,7 @@ export function createBrowserTreeAgent(pack) {
             ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
             : '';
         const sysPrompt =
-            `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「多探针向量交火 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
+            `你是《${corpusConfig.name}》的低成本典籍终审员。下面已由「领域词法 BM25F + 正文精确扫描 + 邻幕脉络」为你初筛出最多 24 条跨卷候选书腰（部分附带正文命中线索）。${premiseBlock}${glossaryBlock}` +
             `请先通览全部候选书腰与正文线索把握完整脉络，结合最近对话消解指代，只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
             `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"完整脉络导读（跨章节大题可写3~5句覆盖全阶段，skip时为空）"}\n` +
             `规则：\n` +
@@ -1137,7 +1087,7 @@ export function createBrowserTreeAgent(pack) {
         const t0 = performance.now();
         const q = String(rawQuery || '').trim();
         const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
-        if (!q) return { took_ms: 0, candidates: [], vectorStatus: 'skipped', rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+        if (!q) return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
 
         const obiPool = [];
         const obiById = new Map();
@@ -1166,15 +1116,15 @@ export function createBrowserTreeAgent(pack) {
         const fastEngine = resolveFastEngine(apiCfg);
         const hasChunkedRerank = Boolean(
             String(apiCfg.rerankModel || '').trim() &&
-            (String(apiCfg.rerankBase || '').trim() || String(apiCfg.embedBase || '').trim()) &&
-            (String(apiCfg.rerankKey || '').trim() || String(apiCfg.embedKey || '').trim())
+            String(apiCfg.rerankBase || '').trim() &&
+            String(apiCfg.rerankKey || '').trim()
         );
         if (fastEngine === 'decision' || fastEngine === 'chunked-rerank') {
             const fastGrepHits = [];
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
-                const g = grepScenes({ query: gq, maxOrder, limit: 15, sortBy: 'relevance' });
+                const g = grepScenes(gq, { maxOrder, limit: 15, sortBy: 'relevance' });
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
                     fastGrepMap.set(h.node_id, h);
@@ -1210,8 +1160,6 @@ export function createBrowserTreeAgent(pack) {
                         rerankBase: apiCfg.rerankBase,
                         rerankKey: apiCfg.rerankKey,
                         rerankModel: apiCfg.rerankModel,
-                        embedBase: apiCfg.embedBase,
-                        embedKey: apiCfg.embedKey,
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         limit: cap,
@@ -1229,45 +1177,7 @@ export function createBrowserTreeAgent(pack) {
             }
         }
 
-        // Route 1: Optional multi-probe vector cross-fire (only when user built vectors & configured embed)
-        let vectorHits = [];
-        let vectorStatus = 'skipped';
-        let vectorWeight = 0;
-        let vectorConf = 0;
-        const vecIdx = pack.tocVectors || (typeof indexedDB !== 'undefined' ? await idbGetTocVectors(corpusId).catch(() => null) : null);
-        if (vecIdx && Array.isArray(vecIdx.items) && vecIdx.items.length) {
-            pack.tocVectors = vecIdx;
-            const embedModel = String(apiCfg.embedModel || vecIdx.model || '').trim();
-            const hasEmbedEndpoint = Boolean(String(apiCfg.embedBase || apiCfg.chatBase || '').trim());
-            const hasAnyKey = Boolean(String(apiCfg.embedKey || apiCfg.chatKey || '').trim());
-            if (embedModel && hasEmbedEndpoint && hasAnyKey && vecIdx.model === embedModel) {
-                try {
-                    const probes = signals.vectorProbes.length ? signals.vectorProbes : [{ name: 'focus', text: q.slice(0, 320), weight: 1.0 }];
-                    const qVecs = await requestTocEmbeddings(probes.map((p) => p.text), {
-                        embedBase: apiCfg.embedBase || '',
-                        chatBase: apiCfg.chatBase || '',
-                        embedKey: apiCfg.embedKey || '',
-                        chatKey: apiCfg.chatKey || '',
-                        embedModel,
-                    }, { signal });
-                    const validPairs = Array.isArray(qVecs)
-                        ? probes.map((p, i) => ({ probe: p, vec: qVecs[i] })).filter((x) => x.vec && (!vecIdx.dims || x.vec.length === vecIdx.dims))
-                        : [];
-                    if (validPairs.length) {
-                        const cf = scoreVectorCrossFire(validPairs.map((x) => x.probe), validPairs.map((x) => x.vec), vecIdx.items, obiById, { limit: 60 });
-                        vectorHits = cf.hits;
-                        vectorWeight = cf.vectorWeight;
-                        vectorConf = cf.confidence;
-                        vectorStatus = `ok:${vectorHits.length}(p=${validPairs.length},c=${cf.confidence})`;
-                    }
-                } catch (e) {
-                    if (signal?.aborted) throw e;
-                    vectorStatus = `fallback:${String(e?.message || 'embed_err').slice(0, 40)}`;
-                }
-            }
-        }
-
-        // Route 2: Domain-Trie BM25F
+        // Route 1: Domain-Trie BM25F
         const bm25Hits = signals.bm25Groups.length
             ? bm25fIdx.searchGroups(signals.bm25Groups, { allowedIds: obiById, limit: 50 })
             : bm25fIdx.search(q, { allowedIds: obiById, limit: 50 });
@@ -1296,16 +1206,14 @@ export function createBrowserTreeAgent(pack) {
         const rerankModel = String(apiCfg.rerankModel || '').trim();
         const hasRerankCfg = Boolean(
             rerankModel
-            && String(apiCfg.rerankBase || apiCfg.embedBase || apiCfg.chatBase || '').trim()
-            && String(apiCfg.rerankKey || apiCfg.embedKey || apiCfg.chatKey || '').trim()
+            && String(apiCfg.rerankBase || apiCfg.chatBase || '').trim()
+            && String(apiCfg.rerankKey || apiCfg.chatKey || '').trim()
         );
         const hasLexicalAnchor = signals.primaryEntities.length > 0 || signals.quotedPhrases.length > 0;
-        const bm25Weight = hasLexicalAnchor ? 1.2 : (vectorHits.length && vectorConf >= 0.45 ? 0.65 : 1.0);
-        const effVectorWeight = vectorHits.length ? (hasLexicalAnchor ? vectorWeight : Number(Math.min(1.45, vectorWeight * 1.25).toFixed(3))) : 0;
+        const bm25Weight = hasLexicalAnchor ? 1.2 : 1.0;
 
         const fused = rrfFuseLists(
             [
-                { source: 'vector', items: vectorHits, weight: effVectorWeight },
                 { source: 'bm25', items: bm25Hits, weight: bm25Weight },
                 { source: 'grep', items: grepHits, weight: 1.2 },
             ],
@@ -1333,8 +1241,6 @@ export function createBrowserTreeAgent(pack) {
                     rerankBase: apiCfg.rerankBase || '',
                     rerankKey: apiCfg.rerankKey || '',
                     rerankModel,
-                    embedBase: apiCfg.embedBase || '',
-                    embedKey: apiCfg.embedKey || '',
                     chatBase: apiCfg.chatBase || '',
                     chatKey: apiCfg.chatKey || '',
                 }, { signal });
@@ -1368,7 +1274,6 @@ export function createBrowserTreeAgent(pack) {
         return {
             took_ms: Number((performance.now() - t0).toFixed(1)),
             candidates,
-            vectorStatus,
             rerankStatus,
             bm25Hits: bm25Hits.length,
             grepHits: grepHits.length,
@@ -1796,7 +1701,7 @@ ${corpusConfig.world_premise || ''}${glossaryBlock}
                 arcIds.forEach((id) => listedArcsSet.add(id));
                 const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
                 const text = cf.candidates.length
-                    ? `[交火检索 ${cf.took_ms}ms | 向量:${cf.vectorStatus} | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
+                    ? `[交火检索 ${cf.took_ms}ms | BM25F:${cf.bm25Hits} | 正文:${cf.grepHits}${cf.rerankStatus !== 'off' ? ` | Rerank:${cf.rerankStatus}` : ''}]\n` +
                       cf.candidates.map((c, idx) => {
                           const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (srcMap[s] || s)));
                           if (c._grep?.cameo) tags.push('客串');

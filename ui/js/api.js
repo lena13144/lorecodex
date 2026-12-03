@@ -132,9 +132,6 @@ async function getLocalApiConfig(be) {
     chatBase: cfg.chatBase || 'https://api.openai.com/v1',
     chatKey: cfg.chatKey || '',
     chatModel: cfg.chatModel || 'deepseek-chat',
-    embedBase: cfg.embedBase || '',
-    embedKey: cfg.embedKey || '',
-    embedModel: cfg.embedModel || '',
     rerankBase: cfg.rerankBase || '',
     rerankKey: cfg.rerankKey || '',
     rerankModel: cfg.rerankModel || '',
@@ -390,7 +387,6 @@ export async function fetchConfig() {
   return {
     ...cfg,
     chatKey: cfg.chatKey ? '***' : '',
-    embedKey: cfg.embedKey ? '***' : '',
   };
 }
 
@@ -428,12 +424,6 @@ export async function saveConfig(patch) {
           ? 'low-cost'
           : 'agent'
         : cur.retrievalMode || 'agent',
-    embedBase: patch.embedBase !== undefined ? String(patch.embedBase).trim() : cur.embedBase || '',
-    embedKey:
-      patch.embedKey === undefined || /^\*+$/.test(String(patch.embedKey).trim())
-        ? cur.embedKey || ''
-        : String(patch.embedKey).trim(),
-    embedModel: patch.embedModel !== undefined ? String(patch.embedModel).trim() : cur.embedModel || '',
     rerankBase: patch.rerankBase !== undefined ? String(patch.rerankBase).trim() : cur.rerankBase || '',
     rerankKey:
       patch.rerankKey === undefined || /^\*+$/.test(String(patch.rerankKey).trim())
@@ -452,7 +442,7 @@ export async function saveConfig(patch) {
   await be.idbSetMeta('local_api_config', next);
   return {
     ok: true,
-    config: { ...next, chatKey: next.chatKey ? '***' : '', embedKey: next.embedKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '', decisionKeys: next.decisionKeys ? '***' : '' },
+    config: { ...next, chatKey: next.chatKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '', decisionKeys: next.decisionKeys ? '***' : '' },
   };
 }
 
@@ -521,7 +511,7 @@ export async function previewLocalImportFile({ filename = 'upload.txt', buffer, 
     const be = await getBrowserEngine();
     const rawBytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     const fnameLower = String(filename || '').toLowerCase();
-    const isLorepack = fnameLower.endsWith('.lorepack.json');
+    const isLorepack = fnameLower.endsWith('.lorepack.json') || fnameLower.endsWith('.loreindex.json');
     if (isLorepack) return { ok: false, skipped: true };
     const isEpub = fnameLower.endsWith('.epub');
     const isJson = kind === 'lore' || fnameLower.endsWith('.json') || fnameLower.endsWith('.jsonl');
@@ -624,8 +614,53 @@ export async function importCorpus(payload) {
     try {
       const rawBytes = decodeBase64ToBytes(payload.contentBase64);
       const fnameLower = String(payload.filename || '').toLowerCase();
+      const isLoreIndex = fnameLower.endsWith('.loreindex.json') || Boolean(payload.sourceContentBase64);
       const isEpub = fnameLower.endsWith('.epub');
-      const isJson = payload.kind === 'lore' || fnameLower.endsWith('.json') || fnameLower.endsWith('.jsonl');
+      const isJson = !isLoreIndex && (payload.kind === 'lore' || fnameLower.endsWith('.json') || fnameLower.endsWith('.jsonl'));
+      if (isLoreIndex) {
+        if (!payload.sourceContentBase64) {
+          throw new Error('导入 .loreindex.json 仅索引包时必须同时选择对应的本地原著文件 (.txt / .md / .epub)');
+        }
+        const indexJsonText = be.decodeTextBufferAuto(rawBytes);
+        const srcBytes = decodeBase64ToBytes(payload.sourceContentBase64);
+        const srcNameLower = String(payload.sourceFilename || 'novel.txt').toLowerCase();
+        const srcRawText = srcNameLower.endsWith('.epub')
+          ? await be.extractEpubTextInBrowser(srcBytes)
+          : be.decodeTextBufferAuto(srcBytes);
+        pack = be.hydrateLoreIndexWithNovel({
+          indexPack: indexJsonText,
+          rawText: srcRawText,
+          corpusId: payload.corpusId,
+          name: payload.name || payload.corpusId,
+          cleanAds: payload.cleanAds !== false,
+          stripBlocks: payload.stripBlocks || '',
+        });
+        await be.idbSaveCorpus(pack);
+        clearLocalCaches();
+        const hr = pack.hydrationReport || {};
+        const stTag = getStorageTag();
+        job.hydrationReport = hr;
+        job.logs.push(
+          `[${stTag}] 索引锚点缝合完成：对齐 ${hr.matchedArcs || 0}/${hr.totalArcs || 0} 章，${hr.matchedScenes || 0}/${hr.totalScenes || 0} 幕 (${hr.matchRate || 0}%)，锚点精确命中 ${hr.anchorHits || 0} 幕`
+        );
+        if (hr.fallbackScenes) {
+          job.logs.push(`[提示] 其中 ${hr.fallbackScenes} 幕未找到精确首句锚点，已按字数比例在章节边界平滑切分。`);
+        }
+        if (hr.missingArcsCount) {
+          job.logs.push(`[提示] 本地原著中未匹配到 ${hr.missingArcsCount} 章：${(hr.missingArcsSample || []).join('、')}`);
+        }
+        job.status = 'done';
+        job.progress = {
+          ...job.progress,
+          phase: 'done',
+          event: 'done',
+          percent: 100,
+          updatedAtMs: Date.now(),
+          currentLabel: '索引与本地原著缝合完成',
+        };
+        job.finishedAt = new Date().toISOString();
+        return;
+      }
       const rawText = isEpub
         ? await be.extractEpubTextInBrowser(rawBytes)
         : be.decodeTextBufferAuto(rawBytes);
@@ -964,6 +999,25 @@ export async function exportCorpusLorepack(id) {
   setTimeout(() => URL.revokeObjectURL(url), 2000);
 }
 
+export async function exportCorpusLoreIndex(id) {
+  if (!forceLocalMode) {
+    window.open(`/corpora/${encodeURIComponent(id)}/export?mode=index`, '_blank');
+    return;
+  }
+  const be = await getBrowserEngine();
+  const { pack } = await getLocalAgentAndPack(id);
+  const indexPack = be.buildLoreIndexPack(pack);
+  const blob = new Blob([JSON.stringify(indexPack)], {
+    type: 'application/json',
+  });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `${indexPack.id}.loreindex.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+
 export async function deleteCorpus(id) {
   const cid = String(id || '').trim();
   if (!cid) throw new Error('书库 ID 不能为空');
@@ -980,79 +1034,94 @@ export async function deleteCorpus(id) {
   return { ok: true, deleted: cid, ...listRes };
 }
 
-export async function fetchTocVectorStatus(corpusId) {
-  if (!forceLocalMode) return { supported: false, count: 0, model: '' };
-  const be = await getBrowserEngine();
-  if (typeof be.idbGetTocVectors !== 'function') return { supported: false, count: 0, model: '' };
-  const idx = await be.idbGetTocVectors(corpusId);
-  return {
-    supported: true,
-    count: Array.isArray(idx?.items) ? idx.items.length : 0,
-    model: String(idx?.model || ''),
-    dims: Number(idx?.dims) || 0,
-    updatedAt: String(idx?.updatedAt || ''),
-  };
-}
-
-export async function buildTocVectors(
-  corpusId,
-  { embedBase = '', embedKey = '', embedModel = '', chatBase = '', chatKey = '', force = false, onProgress = null } = {},
-) {
+export async function purgeLegacyVectors() {
   if (!forceLocalMode) {
-    throw new Error('目录书腰向量构建仅在纯前端免后台模式下可用');
-  }
-  const { be, pack } = await getLocalAgentAndPack(corpusId);
-  const localCfg = await getLocalApiConfig(be);
-  const rawEmbedBase = String(embedBase || localCfg.embedBase || '').trim();
-  const rawChatBase = String(chatBase || localCfg.chatBase || '').trim();
-  const resolvedKey =
-    embedKey && !/^\*+$/.test(String(embedKey).trim())
-      ? String(embedKey).trim()
-      : (localCfg.embedKey || '');
-  const resolvedChatKey =
-    chatKey && !/^\*+$/.test(String(chatKey).trim())
-      ? String(chatKey).trim()
-      : (localCfg.chatKey || '');
-  const embedCfg = {
-    embedBase: rawEmbedBase,
-    chatBase: rawChatBase,
-    embedKey: resolvedKey,
-    chatKey: resolvedChatKey,
-    embedModel: String(embedModel || localCfg.embedModel || '').trim(),
-  };
-  const res = await be.buildBrowserTocVectorIndex(pack, embedCfg, { force, onProgress });
-  clearLocalCaches();
-  return res;
-}
-
-export async function importTocVectors(corpusId, vectorIndex) {
-  if (!forceLocalMode) {
-    throw new Error('目录书腰向量导入仅在纯前端免后台模式下可用');
-  }
-  const cid = String(corpusId || '').trim();
-  if (!cid) throw new Error('请先选择一个书库');
-  const raw = vectorIndex && typeof vectorIndex === 'object' ? vectorIndex : null;
-  const dims = Number(raw?.dims) || 0;
-  const model = String(raw?.model || '').trim();
-  const rawItems = Array.isArray(raw?.items) ? raw.items : [];
-  const items = rawItems
-    .filter((it) => it && typeof it.node_id === 'string' && it.node_id && typeof it.q8 === 'string' && it.q8)
-    .map((it) => ({ node_id: it.node_id, hash: String(it.hash || ''), q8: it.q8 }));
-  if (!dims || !model || !items.length) {
-    throw new Error('无效的向量 JSON（需包含 model、dims 与非空 items）');
+    return reqJson('/purge-vectors', { method: 'POST' });
   }
   const be = await getBrowserEngine();
-  if (typeof be.idbSaveTocVectors !== 'function') {
-    throw new Error('当前引擎不支持保存目录书腰向量');
+  if (typeof be.idbPurgeAllTocVectors !== 'function') {
+    return { ok: true, removedIdb: 0, removedStFiles: 0, totalRemoved: 0 };
   }
-  const normalized = {
-    version: Number(raw.version) || 1,
-    model,
-    dims,
-    updatedAt: String(raw.updatedAt || new Date().toISOString()),
-    items,
-  };
-  await be.idbSaveTocVectors(cid, normalized);
+  const res = await be.idbPurgeAllTocVectors();
+  const cur = await be.idbGetMeta('local_api_config', null);
+  let clearedConfig = false;
+  if (cur && typeof cur === 'object' && (cur.embedBase || cur.embedKey || cur.embedModel)) {
+    const cleaned = { ...cur };
+    delete cleaned.embedBase;
+    delete cleaned.embedKey;
+    delete cleaned.embedModel;
+    await be.idbSetMeta('local_api_config', cleaned);
+    clearedConfig = true;
+  }
   clearLocalCaches();
-  return { ok: true, count: items.length, dims, model };
+  return { ...res, clearedConfig };
+}
+
+export const DEFAULT_WORKSHOP_URL = 'https://workshop.lena114.cc.cd';
+const WORKSHOP_URL_KEY = 'lorecodex_workshop_url';
+
+export function getWorkshopUrl() {
+  try {
+    const saved = String(localStorage.getItem(WORKSHOP_URL_KEY) || '').trim();
+    if (saved && /^https?:\/\//i.test(saved)) return saved.replace(/\/+$/, '');
+  } catch (_) {}
+  return DEFAULT_WORKSHOP_URL;
+}
+
+export function setWorkshopUrl(url) {
+  const clean = String(url || '').trim().replace(/\/+$/, '');
+  try {
+    if (!clean) localStorage.removeItem(WORKSHOP_URL_KEY);
+    else if (/^https?:\/\//i.test(clean)) localStorage.setItem(WORKSHOP_URL_KEY, clean);
+  } catch (_) {}
+  return getWorkshopUrl();
+}
+
+export async function fetchWorkshopRegistry(baseUrl = '') {
+  const raw = String(baseUrl || getWorkshopUrl()).trim().replace(/\/+$/, '');
+  if (!/^https?:\/\//i.test(raw)) {
+    throw new Error('工坊订阅源地址必须以 http:// 或 https:// 开头');
+  }
+  const regUrl = raw.endsWith('.json') ? raw : `${raw}/registry.json`;
+  const res = await fetch(regUrl, { cache: 'no-store' });
+  if (!res.ok) throw new Error(`拉取工坊索引失败 (HTTP ${res.status})`);
+  const data = await res.json();
+  if (!data || !Array.isArray(data.packs)) {
+    throw new Error('工坊订阅源格式无效（缺少 packs 列表）');
+  }
+  return { ...data, baseUrl: raw.endsWith('.json') ? raw.replace(/\/[^/]+$/, '') : raw };
+}
+
+function bytesToBase64(uint8) {
+  let bin = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < uint8.length; i += chunk) {
+    bin += String.fromCharCode(...uint8.subarray(i, i + chunk));
+  }
+  return btoa(bin);
+}
+
+export async function installWorkshopPackWithLocalSource({ packMeta, sourceFile, corpusId, name }) {
+  if (!packMeta?.download_url) throw new Error('该工坊条目缺少下载地址');
+  if (!sourceFile) throw new Error('请选择对应的本地原著文件 (.txt / .md / .epub)');
+  const idxRes = await fetch(packMeta.download_url, { cache: 'no-store' });
+  if (!idxRes.ok) throw new Error(`下载索引包失败 (HTTP ${idxRes.status})`);
+  const idxBytes = new Uint8Array(await idxRes.arrayBuffer());
+  const srcBytes = new Uint8Array(await sourceFile.arrayBuffer());
+  const slug = String(corpusId || packMeta.slug || packMeta.id || 'workshop-book')
+    .replace(/[^a-z0-9_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'workshop-book';
+
+  return importCorpus({
+    kind: 'novel',
+    corpusId: slug,
+    name: String(name || packMeta.title || slug).trim(),
+    filename: `${slug}.loreindex.json`,
+    contentBase64: bytesToBase64(idxBytes),
+    sourceFilename: sourceFile.name || 'novel.txt',
+    sourceContentBase64: bytesToBase64(srcBytes),
+    cleanAds: true,
+    useLlm: false,
+  });
 }

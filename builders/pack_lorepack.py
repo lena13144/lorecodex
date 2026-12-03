@@ -21,6 +21,7 @@ import json
 import os
 import secrets
 import sys
+import unicodedata
 
 try:
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
@@ -331,7 +332,8 @@ def main():
         default=[],
         help="Optional JSON file(s) containing scene_summaries, arc_summaries, series_summaries, aliases, glossary (repeatable)",
     )
-    parser.add_argument("--out", default="", help="Output .lorepack.json path (default: <corpus_id>.lorepack.json)")
+    parser.add_argument("--out", default="", help="Output .lorepack.json (or .loreindex.json with --index-only) path")
+    parser.add_argument("--index-only", action="store_true", help="Strip full scene texts and export a copyright-safe .loreindex.json bundle with compact per-scene anchors")
     parser.add_argument("--pretty", action="store_true", help="Pretty-print output JSON instead of compact single-line JSON")
     parser.add_argument("--strict", action="store_true", help="Exit non-zero if any scene node_id is missing from tree_texts.json")
     args = parser.parse_args()
@@ -400,23 +402,57 @@ def main():
             save_json(manifest_path, manifest)
             print_status(manifest)
 
-    out_path = os.path.abspath(args.out) if args.out else os.path.abspath(f"{cid}.lorepack.json")
-    pack = {
-        "format": "lorecodex-pack-v2",
-        "id": cid,
-        "corpus_id": cid,
-        "corpus_name": cname,
-        "config": corpus_cfg,
-        "indexData": index_data,
-        "textsData": texts_data,
-        "graphData": graph_data,
-        "exportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
-    }
+    if args.index_only:
+        def _norm_anchor(txt):
+            return "".join(ch.lower() for ch in str(txt or "") if unicodedata.category(ch)[0] in ("L", "N"))
+
+        anchors = {}
+        for arc in index_data.get("arcs") or []:
+            for sc in arc.get("scenes") or []:
+                nid = str(sc.get("node_id") or "")
+                if not nid:
+                    continue
+                raw_txt = scene_text(texts_data, nid) or ""
+                norm = _norm_anchor(raw_txt)
+                anchors[nid] = {
+                    "arc_id": str(arc.get("arc_id") or ""),
+                    "arc_title": str(arc.get("title") or ""),
+                    "order": sc.get("order") if sc.get("order") is not None else arc.get("order"),
+                    "chars": len(raw_txt),
+                    "head": norm[:24],
+                    "tail": norm[-24:] if len(norm) > 24 else norm,
+                }
+        out_path = os.path.abspath(args.out) if args.out else os.path.abspath(f"{cid}.loreindex.json")
+        pack = {
+            "format": "lorecodex-index-v1",
+            "id": cid,
+            "corpus_id": cid,
+            "corpus_name": cname,
+            "config": corpus_cfg,
+            "indexData": index_data,
+            "graphData": graph_data,
+            "anchors": anchors,
+            "exportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
+    else:
+        out_path = os.path.abspath(args.out) if args.out else os.path.abspath(f"{cid}.lorepack.json")
+        pack = {
+            "format": "lorecodex-pack-v2",
+            "id": cid,
+            "corpus_id": cid,
+            "corpus_name": cname,
+            "config": corpus_cfg,
+            "indexData": index_data,
+            "textsData": texts_data,
+            "graphData": graph_data,
+            "exportedAt": datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z"),
+        }
     save_json(out_path, pack, compact=(not args.pretty))
     size_kb = os.path.getsize(out_path) / 1024.0
     cov = (summary["llm_scenes"] / summary["scenes"] * 100.0) if summary["scenes"] else 0.0
+    mode_tag = "index-only" if args.index_only else "full"
     print(
-        f"[pack_lorepack] DONE: {out_path} ({size_kb:.1f} KB) | "
+        f"[pack_lorepack] DONE ({mode_tag}): {out_path} ({size_kb:.1f} KB) | "
         f"arcs={summary['arcs']}, scenes={summary['scenes']}, "
         f"llm_toc={summary['llm_scenes']}/{summary['scenes']} ({cov:.1f}%), "
         f"aliases={len(corpus_cfg.get('aliases') or [])}, "

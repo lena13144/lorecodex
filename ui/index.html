@@ -20,7 +20,10 @@
     </div>
 
     <div class="toolbar">
-      <button id="importBtn" class="btn-sm btn-seal desktop-only" title="导入小说、世界书或 .lorepack.json">
+      <button id="workshopBtn" class="btn-sm desktop-only" title="打开 LoreCodex 创意工坊：浏览并一键拉取在线仅索引包 (.loreindex.json)">
+        工坊
+      </button>
+      <button id="importBtn" class="btn-sm btn-seal desktop-only" title="导入小说、世界书、.lorepack.json 或 .loreindex.json">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
         导入
       </button>
@@ -73,6 +76,7 @@
       <div class="mobile-menu-wrap">
         <button id="mobileMoreBtn" class="btn-sm" title="更多功能与调试选项">⋯</button>
         <div id="mobileMenuPopover" class="mobile-menu-popover">
+          <button type="button" data-mobile-action="workshop" class="mobile-only-inline">创意工坊（在线索引库）</button>
           <button type="button" data-mobile-action="import" class="mobile-only-inline">导入典籍（小说/世界书/.lorepack）</button>
           <button type="button" data-mobile-action="settings" class="mobile-only-inline">模型与 API 配置</button>
           <button type="button" id="cmdPaletteBtn">快速搜索 (Ctrl+K)</button>

@@ -5,8 +5,8 @@
  *  - `engine/core_utils.js`       : Pure cross-platform text/order/JSON/config helpers
  *  - `engine/llm_stream.js`       : Pure cross-platform SSE/chat streaming client
  *  - `engine/librarian_memory.js` : Pure cross-platform librarian memory matching & recording
- *  - `engine/retrieval.js`        : Pure cross-platform Domain-Trie BM25F, Cross-Fire, RRF, Vector & Rerank
- *  - `engine/storage.js`          : Browser IndexedDB + SillyTavern `/api/files` storage & vector index
+ *  - `engine/retrieval.js`        : Pure cross-platform Domain-Trie BM25F, Cross-Fire, RRF, Decision & Rerank
+ *  - `engine/storage.js`          : Browser IndexedDB + SillyTavern `/api/files` storage
  *  - `engine/importer.js`         : Browser EPUB / TXT / Worldbook parser & structure inspector
  *  - `engine/tree_agent.js`       : Browser 3-tier Tree Agent & low-cost Cross-Fire orchestrator
  *  - `engine/llm_upgrader.js`     : Browser concurrent LLM directory builder & build lock
@@ -30,7 +30,6 @@ export {
     partitionArcsIntoPools,
     requestGeminiDecisions,
     requestSceneRerank,
-    requestTocEmbeddings,
     resolveFastEngine,
     runChunkedRerankSearch,
     runDecisionPoolSearch,
@@ -51,9 +50,7 @@ export {
     idbGetLibrarianMemory,
     idbUpdateLibrarianMemory,
     idbDeleteCorpus,
-    idbGetTocVectors,
-    idbSaveTocVectors,
-    buildBrowserTocVectorIndex,
+    idbPurgeAllTocVectors,
 } from './engine/storage.js';
 
 export {
@@ -64,6 +61,8 @@ export {
     buildNovelCorpusInBrowser,
     listWorldbookEntriesInBrowser,
     buildLoreCorpusInBrowser,
+    buildLoreIndexPack,
+    hydrateLoreIndexWithNovel,
     summarizeCleanStats,
     inspectCorpusStructure,
 } from './engine/importer.js';

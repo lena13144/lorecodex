@@ -1999,6 +1999,9 @@ def main():
             )
 
     cfg = {}
+    llm_leaf_failures = 0
+    llm_arc_failures = 0
+    skipped_incomplete_arcs = 0
     if not args.no_llm:
         if not os.path.exists(args.config):
             raise RuntimeError(f"Config file not found: {args.config} (pass --no-llm for offline heuristic build)")
@@ -2185,6 +2188,7 @@ def main():
                         sc["_chars"] = fb["characters"]
                     if done_cnt % 50 == 0 or done_cnt == len(todo_leaves):
                         print(f"[build_novel] leaf progress: {done_cnt}/{len(todo_leaves)}")
+            llm_leaf_failures += leaf_fail
             if leaf_ok == 0 and leaf_fail == len(todo_leaves):
                 raise RuntimeError(f"All {leaf_fail} LLM scene summarizations failed (last error: {last_leaf_err})")
 
@@ -2219,6 +2223,23 @@ def main():
             # Do not mark multi-scene arc done if any child scene fell back to heuristic.
             if not all(s.get("_llm_done") is True for s in scenes):
                 a["_llm_done"] = False
+                skipped_incomplete_arcs += 1
+                fb_chars = []
+                seen_fc = set()
+                for sc in scenes:
+                    for ch in sc.get("_chars") or []:
+                        if ch not in seen_fc:
+                            seen_fc.add(ch)
+                            fb_chars.append(ch)
+                if not str(a.get("description") or "").strip():
+                    a["description"] = "；".join(s.get("summary", "")[:60] for s in scenes[:2] if s.get("summary"))[:140]
+                if not a.get("characters"):
+                    a["characters"] = fb_chars[:8]
+                if not a.get("tone_tags"):
+                    sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
+                    a["tone_tags"] = [k for k, _ in sc_tone_counts.most_common(2)] or ["叙事/剧情"]
+                if not a.get("key_items"):
+                    a["key_items"] = [s["title"] for s in scenes[:8] if s.get("title")]
                 continue
 
             if not args.force and args.upgrade and a.get("_llm_done") and str(a.get("description") or "").strip():
@@ -2335,6 +2356,7 @@ def main():
                             a["key_items"] = [s["title"] for s in a["scenes"][:8] if s.get("title")]
                     if arc_done % 50 == 0 or arc_done == len(todo_arcs):
                         print(f"[build_novel] arc progress: {arc_done}/{len(todo_arcs)}")
+            llm_arc_failures += arc_fail
             if arc_ok == 0 and arc_fail == len(todo_arcs):
                 raise RuntimeError(f"All {arc_fail} LLM arc summarizations failed (last error: {last_arc_err})")
 
@@ -2526,6 +2548,14 @@ def main():
         f"[build_novel] DONE corpus={args.corpus_id}: arcs={len(arcs)}, scenes={total_scenes}, "
         f"llm_scenes={llm_scenes_count}, llm_arcs={llm_arcs_count}, chars={total_chars} -> {out_corpus_dir}"
     )
+    if not args.no_llm and (llm_leaf_failures > 0 or llm_arc_failures > 0 or skipped_incomplete_arcs > 0):
+        print(
+            f"[build_novel] PARTIAL FAILURE: leaf_fail={llm_leaf_failures}, arc_fail={llm_arc_failures}, "
+            f"skipped_incomplete_arcs={skipped_incomplete_arcs}. Completed progress & checkpoint were saved; "
+            f"re-run with --upgrade to finish remaining items.",
+            file=sys.stderr,
+        )
+        sys.exit(2)
 
 
 if __name__ == "__main__":
