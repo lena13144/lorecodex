@@ -19,6 +19,7 @@ export {
 export {
     normalizeCustomHeaders,
     mergeRequestHeaders,
+    resolveMaskedCustomHeaders,
 } from './engine/llm_stream.js';
 
 export {

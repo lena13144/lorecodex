@@ -454,7 +454,11 @@ export async function openSettingsModal() {
             customRetrievalPrompt: patch.customRetrievalPrompt,
             retrievalLimits: patch.retrievalLimits,
           };
-          if ('customHeaders' in patch) stSync.customHeaders = patch.customHeaders;
+          if ('customHeaders' in patch) {
+            stSync.customHeaders = patch.customHeaders;
+          } else if (patch.chatBase !== String(cfg.chatBase || '').trim()) {
+            stSync.customHeaders = {};
+          }
           if (newRerankKey) stSync.rerankKey = newRerankKey;
           if (newDecisionKeys) stSync.decisionKeys = newDecisionKeys;
           await requestStParent('lorecodex:st-save-settings', { patch: stSync }, 'lorecodex:st-settings-saved', 4000).catch(() => {});

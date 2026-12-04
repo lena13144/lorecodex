@@ -56,6 +56,23 @@ function mergeRequestHeaders(baseHeaders, customHeaders) {
   return out;
 }
 
+function resolveMaskedCustomHeaders(submitted, existing, sameBase = true) {
+  const next = normalizeCustomHeaders(submitted);
+  const prev = normalizeCustomHeaders(existing);
+  const prevByLower = new Map(Object.entries(prev).map(([k, v]) => [k.toLowerCase(), v]));
+  const out = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (/^\*+$/.test(v)) {
+      if (sameBase && prevByLower.has(k.toLowerCase())) {
+        out[k] = prevByLower.get(k.toLowerCase());
+      }
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 /** Delegate async /chat/completions streaming & fallback to shared ESM engine. */
 async function postChatCompletion(opts) {
   const { llmStream } = await loadSharedEngine();
@@ -66,4 +83,5 @@ module.exports = {
   postChatCompletion,
   normalizeCustomHeaders,
   mergeRequestHeaders,
+  resolveMaskedCustomHeaders,
 };

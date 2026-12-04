@@ -1176,16 +1176,52 @@ class _RateLimitCoordinator:
 _HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
 
 
-def _merge_headers(base_headers, custom_headers):
-    out = dict(base_headers or {})
-    if not isinstance(custom_headers, dict):
-        return out
-    keys_by_lower = {k.lower(): k for k in out}
-    for k, v in custom_headers.items():
+def _normalize_custom_headers(raw):
+    if not raw:
+        return {}
+    obj = raw
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return {}
+        if s.startswith("{"):
+            try:
+                obj = json.loads(s)
+            except Exception:
+                return {}
+        else:
+            obj = {}
+            for line in s.splitlines():
+                ln = line.strip()
+                if not ln or ln.startswith("#") or ":" not in ln:
+                    continue
+                k, v = ln.split(":", 1)
+                if k.strip():
+                    obj[k.strip()] = v.strip()
+    if not isinstance(obj, dict):
+        return {}
+    out = {}
+    seen = {}
+    for k, v in obj.items():
         name = str(k or "").strip()
         if not name or not _HEADER_NAME_RE.match(name) or v is None:
             continue
         val = re.sub(r"[\r\n]+", " ", str(v)).strip()
+        lower = name.lower()
+        if lower in seen:
+            del out[seen[lower]]
+        seen[lower] = name
+        out[name] = val
+    return out
+
+
+def _merge_headers(base_headers, custom_headers):
+    out = dict(base_headers or {})
+    extra = _normalize_custom_headers(custom_headers)
+    if not extra:
+        return out
+    keys_by_lower = {k.lower(): k for k in out}
+    for name, val in extra.items():
         lower = name.lower()
         if lower in keys_by_lower:
             del out[keys_by_lower[lower]]
@@ -1331,7 +1367,7 @@ def llm_json(cfg, prompt, retries=5, rate_limiter=None):
                 stream=use_stream,
                 idle_timeout=idle_timeout,
                 total_timeout=total_timeout,
-                custom_headers=cfg.get("customHeaders"),
+                custom_headers=cfg.get("customHeaders") if cfg.get("customHeaders") is not None else os.environ.get("CHAT_HEADERS"),
             )
             if not txt or not str(txt).strip():
                 # An empty content body is almost always the model spending the whole

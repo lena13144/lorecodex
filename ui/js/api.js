@@ -380,6 +380,21 @@ export async function runTreeSearch(payload, { onProgress = null } = {}) {
   return { ...out, run_id: run.id };
 }
 
+function maskHeadersForUi(headers) {
+  if (!headers || typeof headers !== 'object') return {};
+  const out = {};
+  for (const k of Object.keys(headers)) out[k] = '***';
+  return out;
+}
+
+function normalizeLocalBaseUrl(u) {
+  return String(u || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|models)$/i, '')
+    .replace(/\/+$/, '');
+}
+
 export async function fetchConfig() {
   if (!forceLocalMode) {
     return reqJson('/config');
@@ -389,6 +404,7 @@ export async function fetchConfig() {
   return {
     ...cfg,
     chatKey: cfg.chatKey ? '***' : '',
+    customHeaders: maskHeadersForUi(cfg.customHeaders),
   };
 }
 
@@ -402,13 +418,17 @@ export async function saveConfig(patch) {
   }
   const be = await getBrowserEngine();
   const cur = await getLocalApiConfig(be);
+  const nextChatBase = patch.chatBase !== undefined ? String(patch.chatBase).trim() : cur.chatBase;
+  const sameChatBase = normalizeLocalBaseUrl(nextChatBase) === normalizeLocalBaseUrl(cur.chatBase);
   const next = {
     defaultCorpus: patch.defaultCorpus || cur.defaultCorpus,
-    chatBase: patch.chatBase !== undefined ? String(patch.chatBase).trim() : cur.chatBase,
+    chatBase: nextChatBase,
     chatKey:
       patch.chatKey !== undefined && String(patch.chatKey).trim() && !/^\*+$/.test(String(patch.chatKey).trim())
         ? String(patch.chatKey).trim()
-        : cur.chatKey,
+        : sameChatBase
+          ? cur.chatKey
+          : '',
     chatModel: patch.chatModel !== undefined ? String(patch.chatModel).trim() : cur.chatModel,
     maxTokens:
       patch.maxTokens !== undefined
@@ -422,8 +442,10 @@ export async function saveConfig(patch) {
     llmStream: patch.llmStream !== undefined ? patch.llmStream !== false : cur.llmStream,
     customHeaders:
       patch.customHeaders !== undefined
-        ? (be.normalizeCustomHeaders ? be.normalizeCustomHeaders(patch.customHeaders) : {})
-        : (cur.customHeaders || {}),
+        ? (be.resolveMaskedCustomHeaders ? be.resolveMaskedCustomHeaders(patch.customHeaders, cur.customHeaders, sameChatBase) : {})
+        : sameChatBase
+          ? (cur.customHeaders || {})
+          : {},
     retrievalMode:
       patch.retrievalMode !== undefined
         ? patch.retrievalMode === 'low-cost'
@@ -451,7 +473,13 @@ export async function saveConfig(patch) {
   await be.idbSetMeta('local_api_config', next);
   return {
     ok: true,
-    config: { ...next, chatKey: next.chatKey ? '***' : '', rerankKey: next.rerankKey ? '***' : '', decisionKeys: next.decisionKeys ? '***' : '' },
+    config: {
+      ...next,
+      chatKey: next.chatKey ? '***' : '',
+      rerankKey: next.rerankKey ? '***' : '',
+      decisionKeys: next.decisionKeys ? '***' : '',
+      customHeaders: maskHeadersForUi(next.customHeaders),
+    },
   };
 }
 
@@ -469,24 +497,17 @@ export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   }
   const be = await getBrowserEngine();
   const cur = await getLocalApiConfig(be);
-  const cleanBase = String(baseUrl || cur.chatBase || '')
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/\/(?:chat\/completions|models)$/i, '')
-    .replace(/\/+$/, '');
+  const cleanBase = normalizeLocalBaseUrl(baseUrl || cur.chatBase || '');
   const key = apiKey && !/^\*+$/.test(String(apiKey).trim()) ? String(apiKey).trim() : cur.chatKey;
   if (!cleanBase || !key) {
     throw new Error('请先填写 API Base URL 与 API Key');
   }
-  const curCleanBase = String(cur.chatBase || '')
-    .trim()
-    .replace(/\/+$/, '')
-    .replace(/\/(?:chat\/completions|models)$/i, '')
-    .replace(/\/+$/, '');
+  const curCleanBase = normalizeLocalBaseUrl(cur.chatBase || '');
+  const sameBase = cleanBase === curCleanBase;
   const effHeaders =
     customHeaders !== undefined
-      ? customHeaders
-      : cleanBase === curCleanBase
+      ? (be.resolveMaskedCustomHeaders ? be.resolveMaskedCustomHeaders(customHeaders, cur.customHeaders, sameBase) : customHeaders)
+      : sameBase
         ? cur.customHeaders
         : {};
   const mergedHeaders = be.mergeRequestHeaders

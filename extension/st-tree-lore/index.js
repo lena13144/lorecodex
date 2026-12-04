@@ -45,6 +45,7 @@ const {
     setBrowserStorageMode,
     normalizeBrowserStorageMode,
     normalizeCustomHeaders,
+    resolveMaskedCustomHeaders,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
@@ -533,18 +534,7 @@ function applySharedApiConfig(cfg, src, {
         }
     }
     if (overwrite && src.customHeaders !== undefined) {
-        const prev = normalizeCustomHeaders(cfg.customHeaders);
-        const prevByLower = new Map(Object.entries(prev).map(([k, v]) => [k.toLowerCase(), v]));
-        const next = normalizeCustomHeaders(src.customHeaders);
-        const merged = {};
-        for (const [k, v] of Object.entries(next)) {
-            if (/^\*+$/.test(v)) {
-                if (prevByLower.has(k.toLowerCase())) merged[k] = prevByLower.get(k.toLowerCase());
-                continue;
-            }
-            merged[k] = v;
-        }
-        cfg.customHeaders = merged;
+        cfg.customHeaders = resolveMaskedCustomHeaders(src.customHeaders, cfg.customHeaders, true);
     }
 }
 

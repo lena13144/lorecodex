@@ -6,7 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
-const { normalizeCustomHeaders, mergeRequestHeaders } = require('./llm_stream');
+const { normalizeCustomHeaders, mergeRequestHeaders, resolveMaskedCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -240,23 +240,6 @@ const ENDPOINT_KEY_PAIRS = [
   { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
   { baseField: 'decisionBase', keyField: 'decisionKeys', allowClearBase: true },
 ];
-
-function resolveMaskedCustomHeaders(submitted, existing, sameBase) {
-  const next = normalizeCustomHeaders(submitted);
-  const prev = normalizeCustomHeaders(existing);
-  const prevByLower = new Map(Object.entries(prev).map(([k, v]) => [k.toLowerCase(), v]));
-  const out = {};
-  for (const [k, v] of Object.entries(next)) {
-    if (/^\*+$/.test(v)) {
-      if (sameBase && prevByLower.has(k.toLowerCase())) {
-        out[k] = prevByLower.get(k.toLowerCase());
-      }
-      continue;
-    }
-    out[k] = v;
-  }
-  return out;
-}
 
 function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;

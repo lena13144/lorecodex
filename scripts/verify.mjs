@@ -3825,6 +3825,21 @@ async function testCustomHeaders() {
     normFnSrc(browserLlm.mergeRequestHeaders),
     'mergeRequestHeaders implementation must stay identical between Node and browser ESM'
   );
+  assert.strictEqual(
+    normFnSrc(nodeLlm.resolveMaskedCustomHeaders),
+    normFnSrc(browserLlm.resolveMaskedCustomHeaders),
+    'resolveMaskedCustomHeaders implementation must stay identical between Node and browser ESM'
+  );
+  assert.deepStrictEqual(
+    nodeLlm.resolveMaskedCustomHeaders({ 'X-Keep': '***', 'X-New': '2' }, { 'x-keep': 'real' }, true),
+    { 'X-Keep': 'real', 'X-New': '2' },
+    'resolveMaskedCustomHeaders must preserve masked values on same base'
+  );
+  assert.deepStrictEqual(
+    nodeLlm.resolveMaskedCustomHeaders({ 'X-Keep': '***', 'X-New': '2' }, { 'x-keep': 'real' }, false),
+    { 'X-New': '2' },
+    'resolveMaskedCustomHeaders must drop masked values when base changed'
+  );
 
   for (const [label, mod] of [['node', nodeLlm], ['browser', browserLlm]]) {
     const fromLines = mod.normalizeCustomHeaders('X-Title: LoreCodex\n# comment\nHTTP-Referer: https://example.com\nBad Name: nope\nx-title: LoreCodex2');
@@ -3955,6 +3970,120 @@ async function testCustomHeaders() {
     await new Promise((resolve) => mockSrv.close(resolve));
   }
   console.log('  PASS: customHeaders verified across Node, browser ESM, /config, and /models');
+
+  // Engine v3.4.0 regression guards: spoiler-gate blocked receipt, Node vs browser prose guide fallback, and 3-tier list_story_arcs folding
+  {
+    const { createTreeAgent } = require(path.join(ROOT, 'src', 'tree_agent.js'));
+    const browserEngine = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'browser_engine.js').replace(/\\/g, '/')}`);
+    const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
+    const demoCfg = JSON.parse(fs.readFileSync(path.join(demoDir, 'corpus.json'), 'utf8'));
+    const demoIdx = JSON.parse(fs.readFileSync(path.join(demoDir, 'tree_index.json'), 'utf8'));
+    const demoTxt = JSON.parse(fs.readFileSync(path.join(demoDir, 'tree_texts.json'), 'utf8'));
+    const gatedNode = (demoIdx.arcs || []).flatMap((a) => (a.scenes || []).map((s) => ({ ...s, eff: s.order ?? a.order }))).find((s) => Number(s.eff) > 3);
+    assert(gatedNode, 'demo-chronicles must have a scene with order > 3');
+
+    const foldCfg = { ...demoCfg, hierarchy: { ...(demoCfg.hierarchy || {}), auto_series_threshold: 20 } };
+    const nodeAgent = createTreeAgent({ corpusId: 'demo-chronicles', corpusDir: demoDir, corpusConfig: foldCfg });
+    const synthArcs = Array.from({ length: 22 }, (_, i) => ({
+      arc_id: `a${i}`,
+      title: `卷${i}`,
+      series: i < 11 ? '分部A' : '分部B',
+      category: '主线',
+      order: i + 1,
+      scenes: [{ node_id: `n${i}`, title: `幕${i}`, chars: 10, summary: 's', order: i + 1 }],
+    }));
+    const synthTexts = Object.fromEntries(synthArcs.map((a) => [a.scenes[0].node_id, { text: '正文' }]));
+    const foldAgent = browserEngine.createBrowserTreeAgent({
+      id: 'fold-test',
+      config: foldCfg,
+      indexData: { arcs: synthArcs },
+      textsData: synthTexts,
+      librarianMemory: [],
+    });
+    const browserAgent = browserEngine.createBrowserTreeAgent({
+      id: 'demo-chronicles',
+      config: foldCfg,
+      indexData: demoIdx,
+      textsData: demoTxt,
+      librarianMemory: [],
+    });
+
+    const toolResults = [];
+    const origFetch = globalThis.fetch;
+    let mode = 'tools_then_prose';
+    let step = 0;
+    globalThis.fetch = async (_url, init) => {
+      const body = JSON.parse(init?.body || '{}');
+      for (const m of body.messages || []) {
+        if (m.role === 'tool') toolResults.push(String(m.content || ''));
+      }
+      step += 1;
+      let msg;
+      if (mode === 'tools_then_prose' && step === 1) {
+        msg = {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 't_read', type: 'function', function: { name: 'read_scene', arguments: JSON.stringify({ scene_node_ids: [gatedNode.node_id] }) } },
+          ],
+        };
+      } else if (mode === 'fold_list' && step === 1) {
+        msg = {
+          role: 'assistant',
+          content: '',
+          tool_calls: [
+            { id: 't_list', type: 'function', function: { name: 'list_story_arcs', arguments: '{}' } },
+          ],
+        };
+      } else {
+        msg = { role: 'assistant', content: '这是一段没有 JSON 的纯散文导读内容。' };
+      }
+      return {
+        ok: true,
+        status: 200,
+        headers: { get: () => 'application/json' },
+        json: async () => ({ choices: [{ message: msg }], usage: { prompt_tokens: 5, completion_tokens: 5 } }),
+        text: async () => JSON.stringify({ choices: [{ message: msg }] }),
+      };
+    };
+    try {
+      const nodeRes = await nodeAgent.search(
+        { query: '测试回归', maxOrder: 3 },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert(toolResults.some((t) => t.includes('blocked by spoiler gate')), 'read_scene must return blocked by spoiler gate receipt');
+      assert(nodeRes.guide.includes('纯散文导读内容'), 'Node adapter must preserve prose guide fallback when LLM omits JSON');
+
+      mode = 'fold_list';
+      step = 0;
+      await foldAgent.search(
+        { query: '测试折叠' },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert(toolResults.some((t) => t.includes('已自动折叠为 Level-0 分部概览')), 'list_story_arcs must fold when visibleArcs > auto_series_threshold');
+
+      mode = 'prose_only';
+      step = 0;
+      const browserRes = await browserAgent.search(
+        { query: '测试回归', maxOrder: 3 },
+        { chatBase: 'http://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false }
+      );
+      assert.strictEqual(browserRes.guide, '', 'Browser mode must keep guide empty when LLM omits JSON');
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+
+    // Python build_novel.py _merge_headers string & dict parity
+    const pyCheck = spawnSync(detectPythonBin(), [
+      '-c',
+      `import sys; sys.path.insert(0, r'${path.join(ROOT, 'builders')}'); import build_novel as bn; ` +
+      `h1 = bn._merge_headers({'Authorization': 'Bearer old'}, 'X-Title: Lore\\n# c\\nauthorization: Custom tok'); ` +
+      `assert h1.get('authorization') == 'Custom tok' and h1.get('X-Title') == 'Lore', h1; ` +
+      `h2 = bn._merge_headers({}, '{"X-Json":"ok"}'); assert h2.get('X-Json') == 'ok', h2`,
+    ], { encoding: 'utf8' });
+    assert.strictEqual(pyCheck.status, 0, `build_novel.py _merge_headers check failed: ${pyCheck.stderr}`);
+    console.log('  PASS: v3.4.0 engine regression guards (fold, blocked receipt, prose guide, Python CHAT_HEADERS) verified');
+  }
 }
 
     await testCustomHeaders();
