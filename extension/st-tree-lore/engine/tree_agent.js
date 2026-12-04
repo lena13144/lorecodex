@@ -216,12 +216,19 @@ export function createBrowserTreeAgent(pack) {
     }
 
     function resolveMaxOrder(rawMaxOrder) {
+        const hardCap = normalizeOrder(corpusConfig.spoiler_gate?.hard_cap);
+        let requested = null;
         if (rawMaxOrder === undefined || rawMaxOrder === null || rawMaxOrder === '') {
-            return corpusConfig.spoiler_gate?.enabled
+            requested = corpusConfig.spoiler_gate?.enabled
                 ? normalizeOrder(corpusConfig.spoiler_gate.default_max_order)
                 : null;
+        } else {
+            requested = normalizeOrder(rawMaxOrder);
         }
-        return normalizeOrder(rawMaxOrder);
+        if (hardCap !== null) {
+            return requested !== null ? Math.min(requested, hardCap) : hardCap;
+        }
+        return requested;
     }
 
     function seriesHasHiddenArcs(serKey, maxOrder) {

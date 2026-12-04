@@ -791,22 +791,35 @@ export async function importCorpus(payload) {
       job.status = 'done';
       job.finishedAt = new Date().toISOString();
     } catch (e) {
+      let saveErr = null;
       if (pack) {
-        await be.idbSaveCorpus(pack).catch(() => {});
+        try {
+          await be.idbSaveCorpus(pack);
+        } catch (se) {
+          saveErr = se;
+        }
         clearLocalCaches();
       }
       const aborted = abortCtrl.signal.aborted;
-      job.error = e?.message || String(e);
+      job.error = saveErr
+        ? `${e?.message || String(e)}（断点保存失败: ${saveErr?.message || String(saveErr)}）`
+        : (e?.message || String(e));
       job.progress = {
         ...job.progress,
         phase: aborted ? 'aborted' : 'error',
         elapsedMs: Date.now() - (job.progress?.startedAtMs || startedAtMs),
         updatedAtMs: Date.now(),
-        currentLabel: aborted ? '已暂停，断点已保存' : `出错中断: ${job.error}`,
+        currentLabel: aborted
+          ? (saveErr ? `已暂停，但断点保存失败: ${saveErr?.message || String(saveErr)}` : '已暂停，断点已保存')
+          : `出错中断: ${job.error}`,
       };
       if (aborted) {
-        job.status = 'aborted';
-        job.logs.push(`[paused] 用户已暂停，当前已完成章节已写入 ${getStorageDisplayName()}，可在「语料配置 -> LLM 目录补全」断点续传`);
+        job.status = saveErr ? 'error' : 'aborted';
+        job.logs.push(
+          saveErr
+            ? `[error] 用户已暂停，但写入 ${getStorageDisplayName()} 失败（${saveErr?.message || String(saveErr)}）；请先导出 .lorepack 备份或稍后重试`
+            : `[paused] 用户已暂停，当前已完成章节已写入 ${getStorageDisplayName()}，可在「语料配置 -> LLM 目录补全」断点续传`
+        );
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);
@@ -949,20 +962,33 @@ export async function upgradeCorpus(id, payload = {}) {
       job.status = 'done';
       job.finishedAt = new Date().toISOString();
     } catch (e) {
-      await be.idbSaveCorpus(pack).catch(() => {});
+      let saveErr = null;
+      try {
+        await be.idbSaveCorpus(pack);
+      } catch (se) {
+        saveErr = se;
+      }
       clearLocalCaches();
       const aborted = abortCtrl.signal.aborted;
-      job.error = e?.message || String(e);
+      job.error = saveErr
+        ? `${e?.message || String(e)}（断点保存失败: ${saveErr?.message || String(saveErr)}）`
+        : (e?.message || String(e));
       job.progress = {
         ...job.progress,
         phase: aborted ? 'aborted' : 'error',
         elapsedMs: Date.now() - (job.progress?.startedAtMs || startedAtMs),
         updatedAtMs: Date.now(),
-        currentLabel: aborted ? '已暂停，断点已保存' : `出错中断: ${job.error}`,
+        currentLabel: aborted
+          ? (saveErr ? `已暂停，但断点保存失败: ${saveErr?.message || String(saveErr)}` : '已暂停，断点已保存')
+          : `出错中断: ${job.error}`,
       };
       if (aborted) {
-        job.status = 'aborted';
-        job.logs.push(`[paused] 用户已暂停，已完成章节已写入 ${getStorageDisplayName()}，可随时点击开始继续断点续传`);
+        job.status = saveErr ? 'error' : 'aborted';
+        job.logs.push(
+          saveErr
+            ? `[error] 用户已暂停，但写入 ${getStorageDisplayName()} 失败（${saveErr?.message || String(saveErr)}）；请先导出 .lorepack 备份或稍后重试`
+            : `[paused] 用户已暂停，已完成章节已写入 ${getStorageDisplayName()}，可随时点击开始继续断点续传`
+        );
       } else {
         job.status = 'error';
         job.logs.push(`[error] ${job.error}`);

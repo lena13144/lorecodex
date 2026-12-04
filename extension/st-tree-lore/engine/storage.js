@@ -547,10 +547,11 @@ async function stReadManifest() {
     };
 }
 
-async function stWriteManifest(manifest) {
+async function stWriteManifest(manifest, manifestNonce = '') {
     const payload = {
         version: 1,
         updatedAt: new Date().toISOString(),
+        ...(manifestNonce ? { manifestNonce } : {}),
         corpora: manifest.corpora || {},
     };
     await stUploadJsonFile(ST_MANIFEST_NAME, payload);
@@ -558,7 +559,7 @@ async function stWriteManifest(manifest) {
 }
 
 // Re-reads latest manifest, applies only `cid`'s mutation, writes back, and verifies via read-back
-// so cross-device concurrent writes converge instead of silently dropping entries.
+// so cross-device concurrent writes converge instead of silently dropping other corpora's entries.
 async function stCommitManifestEntry(cid, mutator) {
     const writeNonce = `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
     const verifyDelayMs = Number.isFinite(stStorageConfig.verifyDelayMs)
@@ -575,22 +576,33 @@ async function stCommitManifestEntry(cid, mutator) {
                 }
             }
         }
+        const otherSnapshot = new Map();
+        for (const [k, v] of Object.entries(manifest.corpora)) {
+            if (k !== cid) otherSnapshot.set(k, JSON.stringify(v));
+        }
         const prev = manifest.corpora[cid] || null;
         const next = mutator(prev, manifest);
         if (next === null) return { manifest, entry: prev, written: false };
         const nextEntry = { ...next, writeNonce };
         manifest.corpora[cid] = nextEntry;
-        await stWriteManifest(manifest);
+        await stWriteManifest(manifest, writeNonce);
 
         if (verifyDelayMs > 0) {
             await new Promise((r) => setTimeout(r, verifyDelayMs));
         }
         const verifiedManifest = await stReadManifest().catch(() => null);
-        const verified = verifiedManifest?.corpora?.[cid];
-        if (!verifiedManifest || verified?.writeNonce === writeNonce) {
-            return { manifest: verifiedManifest || manifest, entry: nextEntry, written: true };
+        if (verifiedManifest) {
+            const verified = verifiedManifest.corpora?.[cid];
+            const ownOk = verified?.writeNonce === writeNonce;
+            const otherKeys = Object.keys(verifiedManifest.corpora || {}).filter((k) => k !== cid);
+            const othersMatch =
+                otherKeys.length === otherSnapshot.size &&
+                otherKeys.every((k) => otherSnapshot.get(k) === JSON.stringify(verifiedManifest.corpora[k]));
+            if (ownOk && othersMatch) {
+                return { manifest: verifiedManifest, entry: nextEntry, written: true };
+            }
         }
-        // Another device overwrote manifest concurrently; jitter before retrying merge on latest state.
+        // Another device concurrently updated this or another corpus (or read-back failed); jitter before retrying merge on latest state.
         const backoff = verifyDelayMs > 0 ? 60 + Math.floor(Math.random() * 120) : 0;
         if (backoff > 0) await new Promise((r) => setTimeout(r, backoff));
     }

@@ -1026,12 +1026,16 @@ export async function runDecisionPoolSearch(
         : null;
     let pools;
     if (userBatchSize !== null) {
-        if (!Number.isFinite(userBatchSize) || visibleArcs.length <= userBatchSize) {
+        // Decision API enforces a protocol hard cap (SYSTEMONE_MAX_QUESTIONS=120) per call even when user sets 0 (unlimited)
+        const effectiveBatch = isSystemOne
+            ? (Number.isFinite(userBatchSize) ? Math.min(userBatchSize, SYSTEMONE_MAX_QUESTIONS) : SYSTEMONE_MAX_QUESTIONS)
+            : userBatchSize;
+        if (!Number.isFinite(effectiveBatch) || visibleArcs.length <= effectiveBatch) {
             pools = [{ name: 'pool1_all', entries: visibleArcs }];
         } else {
             pools = [];
-            for (let i = 0; i < visibleArcs.length; i += userBatchSize) {
-                pools.push({ name: `batch_${pools.length + 1}`, entries: visibleArcs.slice(i, i + userBatchSize) });
+            for (let i = 0; i < visibleArcs.length; i += effectiveBatch) {
+                pools.push({ name: `batch_${pools.length + 1}`, entries: visibleArcs.slice(i, i + effectiveBatch) });
             }
         }
     } else if (isSystemOne) {
@@ -1751,7 +1755,7 @@ export function buildCharacterTimeline(
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(28);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(0);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderArcSummary();
-    if (text.length > maxChars) text = text.slice(0, maxChars) + `\n...(共 ${totalArcs} 卷)`;
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = text.slice(0, effectiveMaxChars) + `\n...(共 ${totalArcs} 卷)`;
 
     return {
         text,

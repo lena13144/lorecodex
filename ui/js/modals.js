@@ -2564,7 +2564,7 @@ export async function openWorkshopModal() {
               <span class="lib-badge" style="font-size:11px;">LLM ${cov}%</span>
             </div>
             <div class="pane-sub" style="margin:0;">
-              ${p.arcs_count || 0} 章 / ${p.scenes_count || 0} 幕 · ${charsStr} · 索引 ${gzKb} KB · ${p.downloads || 0} 下载
+              ${Number(p.arcs_count) || 0} 章 / ${Number(p.scenes_count) || 0} 幕 · ${charsStr} · 索引 ${gzKb} KB · ${Number(p.downloads) || 0} 下载
             </div>
             ${p.source_hint ? `<div class="pane-sub" style="margin:0;color:var(--ink-soft);">推荐原著：${esc(p.source_hint)}</div>` : ''}
           </div>
@@ -2602,13 +2602,18 @@ export async function openWorkshopModal() {
       if (jobId && finalJob?.status === 'running') {
         for (let i = 0; i < 60; i++) {
           await new Promise((r) => setTimeout(r, 300));
-          const poll = await fetchJob(jobId);
-          finalJob = poll?.job || finalJob;
+          try {
+            const poll = await fetchJob(jobId);
+            finalJob = poll?.job || finalJob;
+          } catch (_) {}
           if (finalJob.status === 'done' || finalJob.status === 'error') break;
         }
       }
       if (finalJob?.status === 'error') {
         throw new Error(finalJob.error || '缝合失败');
+      }
+      if (finalJob && finalJob.status !== 'done') {
+        throw new Error('缝合任务仍在后台运行（轮询超时），请稍后刷新书库列表查看');
       }
       const hr = finalJob?.hydrationReport;
       const rateStr = hr ? `（对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchRate}%）` : '';

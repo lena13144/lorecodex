@@ -269,15 +269,22 @@ function applyCfgPatch(target, patch) {
     }
   }
   if (patch.retrievalLimits && typeof patch.retrievalLimits === 'object' && !Array.isArray(patch.retrievalLimits)) {
-    const clean = {};
+    const prev = target.retrievalLimits && typeof target.retrievalLimits === 'object' ? { ...target.retrievalLimits } : {};
     for (const k of ['decisionBatchSize', 'shot2Budget', 'maxPerArc', 'maxReadScenes', 'maxExpandArcs', 'timelineMaxChars', 'rerankDocMaxChars']) {
-      if (patch.retrievalLimits[k] !== undefined && patch.retrievalLimits[k] !== '' && patch.retrievalLimits[k] !== null) {
-        const n = Number(patch.retrievalLimits[k]);
-        if (Number.isFinite(n) && n >= 0) clean[k] = Math.floor(n);
+      if (k in patch.retrievalLimits) {
+        if (patch.retrievalLimits[k] === '' || patch.retrievalLimits[k] === null || patch.retrievalLimits[k] === undefined) {
+          delete prev[k];
+        } else {
+          const n = Number(patch.retrievalLimits[k]);
+          if (Number.isFinite(n) && n >= 0) prev[k] = Math.floor(n);
+        }
       }
     }
-    if (patch.retrievalLimits.lowCostFullText) clean.lowCostFullText = true;
-    target.retrievalLimits = clean;
+    if ('lowCostFullText' in patch.retrievalLimits) {
+      if (patch.retrievalLimits.lowCostFullText) prev.lowCostFullText = true;
+      else delete prev.lowCostFullText;
+    }
+    target.retrievalLimits = prev;
   }
   if (typeof patch.decisionKeys === 'string') {
     const dk = patch.decisionKeys.trim();
@@ -800,48 +807,56 @@ const server = http.createServer(async (req, res) => {
         if (!srcB64) {
           return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
         }
-        const srcBuf = Buffer.from(srcB64, 'base64');
-        const srcName = String(payload.sourceFilename || 'novel.txt');
-        const { pathToFileURL } = require('url');
-        const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
-        const indexJson = JSON.parse(fileBuffer.toString('utf8'));
-        const rawText = srcName.toLowerCase().endsWith('.epub')
-          ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
-          : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
-        const hydrated = importerMod.hydrateLoreIndexWithNovel({
-          indexPack: indexJson,
-          rawText,
-          corpusId,
-          name: String(payload.name || '').trim() || corpusId,
-          cleanAds: payload.cleanAds !== false,
-          stripBlocks: String(payload.stripBlocks || ''),
-        });
-        const outDir = path.join(CORPORA_DIR, corpusId);
-        fs.mkdirSync(outDir, { recursive: true });
-        fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
-        fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
-        corpusManager.reload();
-        const hr = hydrated.hydrationReport;
-        const job = {
-          id: `job_hydrate_${Date.now()}`,
-          status: 'done',
-          kind: 'loreindex',
-          corpusId,
-          filename: payload.filename || `${corpusId}.loreindex.json`,
-          startedAt: new Date().toISOString(),
-          finishedAt: new Date().toISOString(),
-          hydrationReport: hr,
-          logs: [
-            `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
-            ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
-          ],
-          error: '',
-        };
-        importJobs.unshift(job);
-        importJobMap.set(job.id, job);
-        return send({ ok: true, job }, 200);
+        const jobId = `job_hydrate_${Date.now()}`;
+        activeCorpusJobs.set(targetId, jobId);
+        try {
+          const srcBuf = Buffer.from(srcB64, 'base64');
+          const srcName = String(payload.sourceFilename || 'novel.txt');
+          const { pathToFileURL } = require('url');
+          const importerMod = await import(pathToFileURL(path.join(ROOT_DIR, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+          const indexJson = JSON.parse(fileBuffer.toString('utf8'));
+          const rawText = srcName.toLowerCase().endsWith('.epub')
+            ? await importerMod.extractEpubTextInBrowser(new Uint8Array(srcBuf))
+            : importerMod.decodeTextBufferAuto(new Uint8Array(srcBuf));
+          const hydrated = importerMod.hydrateLoreIndexWithNovel({
+            indexPack: indexJson,
+            rawText,
+            corpusId,
+            name: String(payload.name || '').trim() || corpusId,
+            cleanAds: payload.cleanAds !== false,
+            stripBlocks: String(payload.stripBlocks || ''),
+          });
+          const outDir = path.join(CORPORA_DIR, corpusId);
+          fs.mkdirSync(outDir, { recursive: true });
+          fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
+          fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
+          fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
+          fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
+          corpusManager.reload();
+          const hr = hydrated.hydrationReport;
+          const job = {
+            id: jobId,
+            status: 'done',
+            kind: 'loreindex',
+            corpusId,
+            filename: payload.filename || `${corpusId}.loreindex.json`,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            hydrationReport: hr,
+            logs: [
+              `[loreindex] 锚点缝合完成：对齐 ${hr.matchedArcs}/${hr.totalArcs} 章，${hr.matchedScenes}/${hr.totalScenes} 幕 (${hr.matchRate}%)，锚点精确命中 ${hr.anchorHits} 幕`,
+              ...(hr.missingArcsCount ? [`[loreindex] 未匹配 ${hr.missingArcsCount} 章：${hr.missingArcsSample.join('、')}`] : []),
+            ],
+            error: '',
+          };
+          importJobs.unshift(job);
+          importJobMap.set(job.id, job);
+          return send({ ok: true, job }, 200);
+        } finally {
+          if (activeCorpusJobs.get(targetId) === jobId) {
+            activeCorpusJobs.delete(targetId);
+          }
+        }
       }
 
       const job = startImportJob({
@@ -973,7 +988,7 @@ const server = http.createServer(async (req, res) => {
     let downloadName;
     if (isIndexOnly) {
       const { pathToFileURL } = require('url');
-      const importerMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
+      const importerMod = await import(pathToFileURL(path.join(ROOT_DIR, 'extension', 'st-tree-lore', 'engine', 'importer.js')).href);
       pack = importerMod.buildLoreIndexPack({
         id: cid,
         config: meta?.config || {},
