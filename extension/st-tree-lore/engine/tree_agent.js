@@ -1723,7 +1723,7 @@ export function createBrowserTreeAgent(pack) {
             if (turn === maxTurns && turn > 1) {
                 messages.push({
                     role: 'user',
-                    content: '已到达最后一轮，请立即停止调用工具，基于已读原文直接输出单个严格 JSON 对象（包含 selected_nodes 与完整 guide，字符串内换行请用 \\n 转义）。',
+                    content: '已到达最后一轮，请立即停止调用工具，基于已读原文先输出短 JSON（含 selected_nodes），再在 <guide>...</guide> 标签中写出完整导读。',
                 });
             }
             const tReq = Date.now();
@@ -1800,7 +1800,7 @@ export function createBrowserTreeAgent(pack) {
             messages.push({
                 role: 'user',
                 content:
-                    '已达到最大工具轮次，请立即停止调用工具，直接输出最终严格 JSON 对象（若未查到匹配原文请输出 {"skip":true,"reason":"..."}）。',
+                    '已达到最大工具轮次，请立即停止调用工具，先输出最终短 JSON 对象（含 selected_nodes，未查到则 {"skip":true,"reason":"..."}），再在 <guide>...</guide> 标签中写出完整导读。',
             });
             const tFinal = Date.now();
             const finalResp = await callChat({

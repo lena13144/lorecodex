@@ -253,15 +253,17 @@ ${eventRouting}${fallbackLine}
 - 精读铁律：定位后尽量将同卷或多幕合并为一次批量 \`read_scene\`（单次 ${readCapText}），避免逐幕串行单发或对同一幕先窗口读再全文重读；为全面核查可跨轮读超过 ${maxScenes} 幕，核心证据齐备即停搜。\`selected_nodes\` 必须经 \`read_scene\` 实际读过，严禁编造。
 3. 选幕与导读（原文注入上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：紧扣当前焦点，从全部已读幕中精选最核心、最具代表性的幕填入 \`selected_nodes\`（定点查证 1~3 幕并注意连读相邻幕；宏观/群像跨阶段覆盖）；**已读但未入选 \`selected_nodes\` 的相关幕，须在 \`guide\` 中精炼概括其关键事实并标注 \`[node_id]\`**，让正文模型不丢失次要脉络；宏观背景可填 \`selected_arcs\`${toneRoutingExtra}。
 4. 原作未载：若翻目录与扫描均无结果即停搜，最多再 \`read_scene\` 一次补原作背景（无背景则 skip）；\`guide\` 只写“此事原作未载”及原作能对上的部分，不编造、不纠正用户。
-5. 停止调工具后仅输出单个严格 JSON：
+5. 停止调工具后按「短 JSON + <guide> 标签」格式输出（把长导读写在 JSON 外的 <guide> 中，无需转义引号与换行；skip=true 时省略 <guide>）：
 {
   "skip": false,
   "selected_nodes": ["经 read_scene 核实的 node_id"],
   "selected_arcs": ["可选宏观 arc_id，否则 []"],${fallbackFieldLine}
   "timeline_note": "时间线阶段或跨度",
-  "guide": "结构化导读并标注 [node_id]",
   "memory_note": {"topic": "可选：8~24字主题（仅核实有复用价值的原文时填）", "triggers": ["3~6个角色+场景线索词"], "summary": "1句话路标"}
-}${customBlock}`;
+}
+<guide>
+结构化导读并标注 [node_id]（自由分段与引用原句，无需 JSON 转义）
+</guide>${customBlock}`;
 }
 
 export function buildLowCostSystemPrompt({
@@ -304,8 +306,8 @@ export function buildLowCostSystemPrompt({
 
     return (
         `你是《${name}》的单轮典籍终审员。下面已由「${prefilterDesc}」初筛出${materialLabel}。${premiseBlock}${glossaryBlock}` +
-        `请通览全部候选内容，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并严格输出 JSON（不要 Markdown 多余废话）：\n` +
-        `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"],"guide":"${guideRule}"}\n` +
+        `请通览全部候选内容，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并按「短 JSON + <guide> 标签」输出（skip=true 时省略 <guide>）：\n` +
+        `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"]}\n<guide>\n${guideRule}\n</guide>\n` +
         `规则：\n` +
         `1) 仅当对话属于纯日常闲聊或原作未载的同人/原创设定时，设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
         `2) 优先采信多路交叉命中（如[决策+正文]、[精排+正文]、[词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最多 ${Math.max(1, Number(maxScenes) || 5)} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（只注入精炼脉络大纲不塞原文）。\n` +

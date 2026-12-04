@@ -3092,11 +3092,43 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(repairedNode?.skip, false, 'Node extractJsonObject must repair raw newline/tab inside string literals');
         assert(repairedNode?.guide?.includes('第一段\n\t第二段带制表符'), 'Node extractJsonObject must preserve repaired newline and tab content');
 
+        // 5k-2) Unescaped ASCII double quotes inside guide text (e.g. verbatim original quotes)
+        const quotedGuideJson = '{\n  "skip": false,\n  "selected_nodes": ["0593", "0419"],\n  "guide": "最重要的是"重逢"本身，以及『"观测"失效了』。",\n  "memory_note": {"topic": "测试", "triggers": ["重逢"], "summary": "含"引号"摘要"}\n}';
+        const repairedQuotedNode = nodeExtractJson(quotedGuideJson);
+        assert.strictEqual(repairedQuotedNode?.skip, false, 'Node extractJsonObject must repair unescaped inner double quotes');
+        assert.deepStrictEqual(repairedQuotedNode?.selected_nodes, ['0593', '0419']);
+        assert(repairedQuotedNode?.guide?.includes('"重逢"') && repairedQuotedNode?.guide?.includes('"观测"'), 'Node extractJsonObject must preserve inner quotes in guide');
+        assert(repairedQuotedNode?.memory_note?.summary?.includes('"引号"'), 'Node extractJsonObject must preserve inner quotes in nested fields');
+
+        // 5k-3) Out-of-band <guide> tag (including truncated closing tag), non-string guide flattening, and truncated JSON salvage
+        const tagGuidePayload = '```json\n{"skip": false, "selected_nodes": ["1176", "0593"], "timeline_note": "十年后"}\n```\n<guide>\n最重要是"重逢"本身，以及『"观测"失效了』。\n支持任意换行与引号\n</guide>';
+        const parsedTagNode = nodeExtractJson(tagGuidePayload);
+        assert.deepStrictEqual(parsedTagNode?.selected_nodes, ['1176', '0593']);
+        assert(parsedTagNode?.guide?.includes('"重逢"') && parsedTagNode?.guide?.includes('支持任意换行与引号'), 'Node extractJsonObject must extract <guide> tag cleanly');
+
+        const truncatedTagPayload = '{"skip": false, "selected_nodes": ["0525"]}\n<guide>\n被截断的导读仍应保留"引号"';
+        assert(nodeExtractJson(truncatedTagPayload)?.guide?.includes('被截断的导读仍应保留"引号"'), 'Node extractJsonObject must salvage unclosed <guide> tag');
+
+        const objGuidePayload = '{"skip": false, "selected_nodes": ["0099"], "guide": {"十年前": ["旧伤 [3051]"], "十年后": "重逢 [0099]"}}';
+        const flattenedGuide = nodeExtractJson(objGuidePayload)?.guide || '';
+        assert(flattenedGuide.includes('【十年前】') && flattenedGuide.includes('旧伤 [3051]') && flattenedGuide.includes('重逢 [0099]'), 'Node extractJsonObject must flatten object/array guide');
+
+        const truncatedJsonPayload = '{"skip": false, "selected_nodes": ["1176", "1175"], "guide": "前半段"重逢"正常，后半段被截断';
+        const salvagedNode = nodeExtractJson(truncatedJsonPayload);
+        assert.deepStrictEqual(salvagedNode?.selected_nodes, ['1176', '1175']);
+        assert(salvagedNode?.guide?.includes('前半段"重逢"正常'), 'Node extractJsonObject must salvage truncated JSON guide');
+
         // 5l) Phase 2 Node shared ESM retrieval core: engine_bridge + Node low-cost + Node crossfire_search + spoiler gate
         const { loadSharedEngine } = require(path.join(ROOT, 'src', 'engine_bridge.js'));
         const shared = await loadSharedEngine();
         assert.strictEqual(typeof shared.retrieval?.createBm25fIndex, 'function', 'engine_bridge must load retrieval.createBm25fIndex');
         assert.strictEqual(typeof shared.coreUtils?.extractJsonObject, 'function', 'engine_bridge must load core_utils.extractJsonObject');
+        const repairedQuotedBrowser = shared.coreUtils.extractJsonObject(quotedGuideJson);
+        assert.strictEqual(repairedQuotedBrowser?.skip, false, 'Browser core_utils.extractJsonObject must repair unescaped inner double quotes');
+        assert(repairedQuotedBrowser?.guide?.includes('"重逢"') && repairedQuotedBrowser?.guide?.includes('"观测"'), 'Browser core_utils.extractJsonObject must preserve inner quotes in guide');
+        assert(shared.coreUtils.extractJsonObject(tagGuidePayload)?.guide?.includes('"重逢"'), 'Browser core_utils.extractJsonObject must extract <guide> tag');
+        assert(shared.coreUtils.extractJsonObject(objGuidePayload)?.guide?.includes('【十年前】'), 'Browser core_utils.extractJsonObject must flatten non-string guide');
+        assert(shared.coreUtils.extractJsonObject(truncatedJsonPayload)?.guide?.includes('前半段"重逢"正常'), 'Browser core_utils.extractJsonObject must salvage truncated JSON');
 
         const { createTreeAgent: createNodeTreeAgent } = require(path.join(ROOT, 'src', 'tree_agent.js'));
         const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
