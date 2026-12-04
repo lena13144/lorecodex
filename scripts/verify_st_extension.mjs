@@ -51,6 +51,7 @@ export const acquireCorpusBuildLock = () => ({ ok: true, release: noop });
 export const formatDurationZh = (ms) => ms + 'ms';
 export const normalizeBrowserStorageMode = (m) => (String(m || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb');
 export const setBrowserStorageMode = (m, opts = {}) => { globalThis.__lc.storageMode = normalizeBrowserStorageMode(m); globalThis.__lc.storageOpts = opts; return globalThis.__lc.storageMode; };
+export const normalizeCustomHeaders = (h) => (h && typeof h === 'object' && !Array.isArray(h) ? h : {});
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id,

@@ -8,6 +8,7 @@ const { promisify } = require('util');
 const { execFile } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
 const { resolveCorpusFiles } = require('./tree_agent');
+const { normalizeCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, formatCharCount, writeJsonAtomic } = require('./utils');
 
 const execFileAsync = promisify(execFile);
@@ -52,6 +53,7 @@ function loadRuntimeConfig() {
     maxTokens: null,
     temperature: null,
     reasoningEffort: null,
+    customHeaders: {},
   };
   if (fs.existsSync(CONFIG_PATH)) {
     try {
@@ -82,6 +84,9 @@ function loadRuntimeConfig() {
   const envEffort = String(process.env.CHAT_REASONING_EFFORT || '').trim();
   base.reasoningEffort = (envEffort || String(base.reasoningEffort ?? base.reasoning_effort ?? '').trim()).toLowerCase() || null;
   base.llmStream = base.llmStream !== false && !/^(0|false|no|off)$/i.test(String(process.env.CHAT_STREAM || '').trim());
+  base.customHeaders = normalizeCustomHeaders(
+    process.env.CHAT_HEADERS !== undefined ? process.env.CHAT_HEADERS : base.customHeaders
+  );
   if (cli.defaultCorpus) base.defaultCorpus = cli.defaultCorpus;
   if (process.env.DEFAULT_CORPUS) base.defaultCorpus = process.env.DEFAULT_CORPUS;
   return base;

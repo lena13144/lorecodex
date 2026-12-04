@@ -44,6 +44,7 @@ const {
     formatDurationZh,
     setBrowserStorageMode,
     normalizeBrowserStorageMode,
+    normalizeCustomHeaders,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
@@ -78,6 +79,7 @@ const defaultSettings = {
     temperature: '',
     reasoningEffort: '',
     llmStream: true,
+    customHeaders: {},
     reuseOnReroll: true,
     customXmlTag: '',
     customHeader: '',
@@ -368,6 +370,8 @@ function buildApiConfig(cfg) {
     const re = normalizeReasoningEffort(cfg.reasoningEffort);
     if (re) out.reasoningEffort = re;
     out.llmStream = cfg.llmStream !== false;
+    const ch = normalizeCustomHeaders(cfg.customHeaders);
+    if (Object.keys(ch).length) out.customHeaders = ch;
     return out;
 }
 
@@ -459,6 +463,7 @@ function buildLocalApiConfigPayload(cfg) {
         temperature: optionalTempOrNull(cfg.temperature),
         reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
         llmStream: cfg.llmStream !== false,
+        customHeaders: normalizeCustomHeaders(cfg.customHeaders),
     };
 }
 
@@ -526,6 +531,20 @@ function applySharedApiConfig(cfg, src, {
             applyMaskedKey(cfg, 'rerankKey', src.rerankKey, false);
             if (!cfg.rerankModel && src.rerankModel) cfg.rerankModel = String(src.rerankModel).trim();
         }
+    }
+    if (overwrite && src.customHeaders !== undefined) {
+        const prev = normalizeCustomHeaders(cfg.customHeaders);
+        const prevByLower = new Map(Object.entries(prev).map(([k, v]) => [k.toLowerCase(), v]));
+        const next = normalizeCustomHeaders(src.customHeaders);
+        const merged = {};
+        for (const [k, v] of Object.entries(next)) {
+            if (/^\*+$/.test(v)) {
+                if (prevByLower.has(k.toLowerCase())) merged[k] = prevByLower.get(k.toLowerCase());
+                continue;
+            }
+            merged[k] = v;
+        }
+        cfg.customHeaders = merged;
     }
 }
 

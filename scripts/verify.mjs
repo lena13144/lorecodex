@@ -3810,43 +3810,154 @@ async function main() {
 
     await testStExtension();
 
-async function testAuditGuards() {
-  console.log('\n[8.5/9] Testing audit regression guards (decisionBase key clear & corpusManager mtime invalidation)...');
-  const prevCfg = (await getJson('/config')).data || {};
-  const setDecRes = await postJson('/config', { decisionBase: 'https://dec-a.example/v1', decisionKeys: 'dk-secret-1' });
-  assert.strictEqual(setDecRes.status, 200);
-  assert.strictEqual(setDecRes.data.config?.decisionKeys, '***');
-  const switchDecRes = await postJson('/config', { decisionBase: 'https://dec-b.example/v1' });
-  assert.strictEqual(switchDecRes.status, 200);
-  assert.strictEqual(switchDecRes.data.config?.decisionKeys, '', 'switching decisionBase without new decisionKeys must clear old key');
-  await postJson('/config', { decisionBase: prevCfg.decisionBase || '' });
+async function testCustomHeaders() {
+  console.log('\n[8.5/9] Testing customHeaders normalization, merging, postChatCompletion, /config, and /models...');
+  const nodeLlm = require(path.join(ROOT, 'src', 'llm_stream.js'));
+  const browserLlm = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'llm_stream.js').replace(/\\/g, '/')}`);
+  const normFnSrc = (fn) => fn.toString().replace(/^\s+/gm, '').replace(/\r\n/g, '\n');
+  assert.strictEqual(
+    normFnSrc(nodeLlm.normalizeCustomHeaders),
+    normFnSrc(browserLlm.normalizeCustomHeaders),
+    'normalizeCustomHeaders implementation must stay identical between Node and browser ESM'
+  );
+  assert.strictEqual(
+    normFnSrc(nodeLlm.mergeRequestHeaders),
+    normFnSrc(browserLlm.mergeRequestHeaders),
+    'mergeRequestHeaders implementation must stay identical between Node and browser ESM'
+  );
 
-  // Guard #1: corpusManager.getAgent() must invalidate stale agentCache when disk files change
-  {
-    const { createCorpusManager } = require(path.join(ROOT, 'src', 'corpus_manager.js'));
-    const tmpC = path.join(ROOT, '.tmp-mtime-test');
-    fs.rmSync(tmpC, { recursive: true, force: true });
-    const cDir = path.join(tmpC, 'mtest');
-    fs.mkdirSync(cDir, { recursive: true });
-    fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'Before' }));
-    fs.writeFileSync(path.join(cDir, 'tree_index.json'), JSON.stringify({ arcs: [] }));
-    fs.writeFileSync(path.join(cDir, 'tree_texts.json'), JSON.stringify({}));
-    try {
-      const cm = createCorpusManager(tmpC);
-      const a1 = cm.getAgent('mtest');
-      assert.strictEqual(a1.getTreeIndex().corpus_name, 'Before');
-      fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'AfterUpdate' }));
-      const a2 = cm.getAgent('mtest');
-      assert.notStrictEqual(a2, a1, 'getAgent must replace stale cached agent after disk update');
-      assert.strictEqual(a2.getTreeIndex().corpus_name, 'AfterUpdate');
-    } finally {
-      fs.rmSync(tmpC, { recursive: true, force: true });
-    }
+  for (const [label, mod] of [['node', nodeLlm], ['browser', browserLlm]]) {
+    const fromLines = mod.normalizeCustomHeaders('X-Title: LoreCodex\n# comment\nHTTP-Referer: https://example.com\nBad Name: nope\nx-title: LoreCodex2');
+    assert.deepStrictEqual(fromLines, {
+      'HTTP-Referer': 'https://example.com',
+      'x-title': 'LoreCodex2',
+    }, `${label}: normalizeCustomHeaders should parse lines, drop invalid names, and dedupe case-insensitively`);
+    assert.deepStrictEqual(mod.normalizeCustomHeaders({ 'X-Injected': 'a\r\nb', 'Bad Header': 'nope' }), {
+      'X-Injected': 'a b',
+    }, `${label}: normalizeCustomHeaders should sanitize CRLF and drop invalid names in objects`);
+
+    const fromJson = mod.normalizeCustomHeaders('{"X-Test":"123","Authorization":"Custom tok"}');
+    const merged = mod.mergeRequestHeaders({ 'Content-Type': 'application/json', Authorization: 'Bearer old' }, fromJson);
+    assert.strictEqual(merged.Authorization, 'Custom tok', `${label}: custom header should override default case-insensitively`);
+    assert.strictEqual(merged['X-Test'], '123', `${label}: custom header should be appended`);
+    assert.strictEqual(merged['Content-Type'], 'application/json', `${label}: untouched base headers preserved`);
   }
-  console.log('  PASS: audit regression guards verified');
+
+  const seenReqs = [];
+  const mockSrv = http.createServer((req, res) => {
+    seenReqs.push({ url: req.url, headers: { ...req.headers } });
+    if (req.url === '/v1/models') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'mock-model-1' }] }));
+      return;
+    }
+    let raw = '';
+    req.on('data', (c) => { raw += c; });
+    req.on('end', () => {
+      const body = JSON.parse(raw || '{}');
+      replyChat(res, body, { role: 'assistant', content: 'ok' });
+    });
+  });
+  await new Promise((resolve) => mockSrv.listen(0, '127.0.0.1', resolve));
+  const mockPort = mockSrv.address().port;
+  const mockBase = `http://127.0.0.1:${mockPort}/v1`;
+  try {
+    await nodeLlm.postChatCompletion({
+      url: `${mockBase}/chat/completions`,
+      key: 'sk-default',
+      body: { model: 'm', messages: [{ role: 'user', content: 'hi' }] },
+      headers: { 'X-Custom-Header': 'hello-lore', 'HTTP-Referer': 'https://lore.test' },
+      stream: false,
+    });
+    assert.strictEqual(seenReqs[0].headers['x-custom-header'], 'hello-lore');
+    assert.strictEqual(seenReqs[0].headers['http-referer'], 'https://lore.test');
+    assert.strictEqual(seenReqs[0].headers.authorization, 'Bearer sk-default');
+
+    const prevCfg = (await getJson('/config')).data || {};
+    const saveRes = await postJson('/config', { chatBase: mockBase, customHeaders: { 'X-Saved-Header': 'persisted' } });
+    assert.strictEqual(saveRes.status, 200);
+    assert.deepStrictEqual(saveRes.data.config?.customHeaders, { 'X-Saved-Header': '***' }, '/config must mask customHeaders values');
+
+    // Preserving masked header values on same chatBase while adding a new header
+    const partialRes = await postJson('/config', { customHeaders: { 'X-Saved-Header': '***', 'X-Extra': 'kept-2' } });
+    assert.strictEqual(partialRes.status, 200);
+    assert.deepStrictEqual(partialRes.data.config?.customHeaders, { 'X-Saved-Header': '***', 'X-Extra': '***' });
+
+    const modelsSavedRes = await postJson('/models', {
+      baseUrl: mockBase,
+      apiKey: 'sk-models-test',
+    });
+    assert.strictEqual(modelsSavedRes.status, 200);
+    const savedModelReq = seenReqs[seenReqs.length - 1];
+    assert.strictEqual(savedModelReq.headers['x-saved-header'], 'persisted', 'masked header must preserve real value on same chatBase');
+    assert.strictEqual(savedModelReq.headers['x-extra'], 'kept-2');
+
+    const modelsRes = await postJson('/models', {
+      baseUrl: mockBase,
+      apiKey: 'sk-models-test',
+      customHeaders: { 'X-Model-Probe': 'yes' },
+    });
+    assert.strictEqual(modelsRes.status, 200, `POST /models failed: ${JSON.stringify(modelsRes.data)}`);
+    assert.deepStrictEqual(modelsRes.data.models, ['mock-model-1']);
+    const modelReq = seenReqs[seenReqs.length - 1];
+    assert(modelReq && modelReq.url === '/v1/models', 'mock /v1/models should have been called');
+    assert.strictEqual(modelReq.headers['x-model-probe'], 'yes');
+    assert.strictEqual(modelReq.headers['x-saved-header'], undefined, 'explicit customHeaders should not leak saved headers to another host');
+
+    // Guard #2: switching decisionBase clears old decisionKeys; switching chatBase without customHeaders clears old customHeaders
+    const setDecRes = await postJson('/config', { decisionBase: 'https://dec-a.example/v1', decisionKeys: 'dk-secret-1' });
+    assert.strictEqual(setDecRes.status, 200);
+    assert.strictEqual(setDecRes.data.config?.decisionKeys, '***');
+    const switchDecRes = await postJson('/config', { decisionBase: 'https://dec-b.example/v1' });
+    assert.strictEqual(switchDecRes.status, 200);
+    assert.strictEqual(switchDecRes.data.config?.decisionKeys, '', 'switching decisionBase without new decisionKeys must clear old key');
+
+    const switchChatRes = await postJson('/config', { chatBase: 'https://chat-b.example/v1' });
+    assert.strictEqual(switchChatRes.status, 200);
+    assert.deepStrictEqual(switchChatRes.data.config?.customHeaders, {}, 'switching chatBase without customHeaders must clear old customHeaders');
+
+    // Switching chatBase while submitting masked *** must drop masked entries rather than leaking old values
+    await postJson('/config', { chatBase: mockBase, customHeaders: { 'X-Secret': 'topsecret' } });
+    const switchMaskedRes = await postJson('/config', { chatBase: 'https://chat-c.example/v1', customHeaders: { 'X-Secret': '***' } });
+    assert.strictEqual(switchMaskedRes.status, 200);
+    assert.deepStrictEqual(switchMaskedRes.data.config?.customHeaders, {}, 'switching chatBase with masked *** must not leak old customHeaders');
+
+    // Restore original config on running server
+    await postJson('/config', {
+      chatBase: prevCfg.chatBase || 'https://api.openai.com/v1',
+      decisionBase: prevCfg.decisionBase || '',
+      customHeaders: prevCfg.customHeaders || {},
+    });
+
+    // Guard #1: corpusManager.getAgent() must invalidate stale agentCache when disk files change
+    {
+      const { createCorpusManager } = require(path.join(ROOT, 'src', 'corpus_manager.js'));
+      const tmpC = path.join(ROOT, '.tmp-mtime-test');
+      fs.rmSync(tmpC, { recursive: true, force: true });
+      const cDir = path.join(tmpC, 'mtest');
+      fs.mkdirSync(cDir, { recursive: true });
+      fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'Before' }));
+      fs.writeFileSync(path.join(cDir, 'tree_index.json'), JSON.stringify({ arcs: [] }));
+      fs.writeFileSync(path.join(cDir, 'tree_texts.json'), JSON.stringify({}));
+      try {
+        const cm = createCorpusManager(tmpC);
+        const a1 = cm.getAgent('mtest');
+        assert.strictEqual(a1.getTreeIndex().corpus_name, 'Before');
+        fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'AfterUpdate' }));
+        const a2 = cm.getAgent('mtest');
+        assert.notStrictEqual(a2, a1, 'getAgent must replace stale cached agent after disk update');
+        assert.strictEqual(a2.getTreeIndex().corpus_name, 'AfterUpdate');
+      } finally {
+        fs.rmSync(tmpC, { recursive: true, force: true });
+      }
+    }
+  } finally {
+    await new Promise((resolve) => mockSrv.close(resolve));
+  }
+  console.log('  PASS: customHeaders verified across Node, browser ESM, /config, and /models');
 }
 
-    await testAuditGuards();
+    await testCustomHeaders();
     testHygieneAndSyntax();
 
     console.log('\n[9/9] Checking live LLM regression eligibility (demo-chronicles)...');

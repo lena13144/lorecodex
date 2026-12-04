@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
+const { normalizeCustomHeaders, mergeRequestHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
@@ -83,6 +84,7 @@ const defaultCfg = {
   temperature: null,
   reasoningEffort: null,
   llmStream: true,
+  customHeaders: {},
 };
 
 let runtimeCfg = { ...defaultCfg };
@@ -98,6 +100,7 @@ runtimeCfg.maxTokens = parseOptionalMaxTokens(runtimeCfg.maxTokens ?? runtimeCfg
 runtimeCfg.temperature = parseOptionalTemperature(runtimeCfg.temperature);
 runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(runtimeCfg.reasoningEffort ?? runtimeCfg.reasoning_effort);
 runtimeCfg.llmStream = runtimeCfg.llmStream !== false;
+runtimeCfg.customHeaders = normalizeCustomHeaders(runtimeCfg.customHeaders);
 
 if (process.env.PORT) runtimeCfg.port = Number(process.env.PORT) || runtimeCfg.port;
 if (process.env.RETRIEVAL_MODE) runtimeCfg.retrievalMode = normalizeRetrievalMode(process.env.RETRIEVAL_MODE);
@@ -115,6 +118,7 @@ if (process.env.CHAT_MAX_TOKENS !== undefined) runtimeCfg.maxTokens = parseOptio
 if (process.env.CHAT_TEMPERATURE !== undefined) runtimeCfg.temperature = parseOptionalTemperature(process.env.CHAT_TEMPERATURE);
 if (process.env.CHAT_REASONING_EFFORT !== undefined) runtimeCfg.reasoningEffort = parseOptionalReasoningEffort(process.env.CHAT_REASONING_EFFORT);
 if (process.env.CHAT_STREAM !== undefined) runtimeCfg.llmStream = !/^(0|false|no|off)$/i.test(String(process.env.CHAT_STREAM).trim());
+if (process.env.CHAT_HEADERS !== undefined) runtimeCfg.customHeaders = normalizeCustomHeaders(process.env.CHAT_HEADERS);
 if (process.env.DEFAULT_CORPUS) runtimeCfg.defaultCorpus = process.env.DEFAULT_CORPUS;
 if (cli.port && Number.isFinite(cli.port)) runtimeCfg.port = cli.port;
 if (cli.defaultCorpus) runtimeCfg.defaultCorpus = cli.defaultCorpus;
@@ -237,6 +241,23 @@ const ENDPOINT_KEY_PAIRS = [
   { baseField: 'decisionBase', keyField: 'decisionKeys', allowClearBase: true },
 ];
 
+function resolveMaskedCustomHeaders(submitted, existing, sameBase) {
+  const next = normalizeCustomHeaders(submitted);
+  const prev = normalizeCustomHeaders(existing);
+  const prevByLower = new Map(Object.entries(prev).map(([k, v]) => [k.toLowerCase(), v]));
+  const out = {};
+  for (const [k, v] of Object.entries(next)) {
+    if (/^\*+$/.test(v)) {
+      if (sameBase && prevByLower.has(k.toLowerCase())) {
+        out[k] = prevByLower.get(k.toLowerCase());
+      }
+      continue;
+    }
+    out[k] = v;
+  }
+  return out;
+}
+
 function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;
   const prevChatBase = normalizeBaseUrl(target.chatBase);
@@ -308,6 +329,12 @@ function applyCfgPatch(target, patch) {
   if ('llmStream' in patch) {
     target.llmStream = patch.llmStream !== false;
   }
+  const sameChatBase = normalizeBaseUrl(target.chatBase) === prevChatBase;
+  if ('customHeaders' in patch) {
+    target.customHeaders = resolveMaskedCustomHeaders(patch.customHeaders, target.customHeaders, sameChatBase);
+  } else if (!sameChatBase) {
+    target.customHeaders = {};
+  }
 }
 
 function saveCfg(patch) {
@@ -340,6 +367,11 @@ function safeCfg() {
   if (out.chatKey) out.chatKey = '***';
   if (out.rerankKey) out.rerankKey = '***';
   if (out.decisionKeys) out.decisionKeys = '***';
+  if (out.customHeaders && typeof out.customHeaders === 'object') {
+    const masked = {};
+    for (const k of Object.keys(out.customHeaders)) masked[k] = '***';
+    out.customHeaders = masked;
+  }
   return out;
 }
 
@@ -1209,7 +1241,7 @@ const server = http.createServer(async (req, res) => {
       return send({ ok: false, error: 'origin not allowed' }, 403);
     }
     try {
-      const { baseUrl, apiKey } = await readJsonBody(req);
+      const { baseUrl, apiKey, customHeaders } = await readJsonBody(req);
       const b = cleanApiBaseUrl(baseUrl || runtimeCfg.chatBase || '');
       const hasExplicitKey =
         typeof apiKey === 'string' && Boolean(apiKey.trim()) && !/^\*+$/.test(apiKey.trim());
@@ -1219,6 +1251,13 @@ const server = http.createServer(async (req, res) => {
         return send({ ok: false, error: '修改 API Base URL 时请同时输入对应的 API Key（防止旧密钥发送至新地址）' }, 400);
       }
       const k = hasExplicitKey ? apiKey.trim() : runtimeCfg.chatKey;
+      const sameBase = !reqBase || reqBase === curBase;
+      const effHeaders =
+        customHeaders !== undefined
+          ? resolveMaskedCustomHeaders(customHeaders, runtimeCfg.customHeaders, sameBase)
+          : sameBase
+            ? runtimeCfg.customHeaders
+            : {};
       if (!b || !k) return send({ ok: false, error: '请先填写 API Base URL 与 API Key' }, 400);
       let parsedBase;
       try {
@@ -1230,7 +1269,7 @@ const server = http.createServer(async (req, res) => {
         return send({ ok: false, error: 'API Base URL 仅支持 http: 或 https: 协议' }, 400);
       }
       const r = await fetch(b + '/models', {
-        headers: { Authorization: 'Bearer ' + k },
+        headers: mergeRequestHeaders({ Authorization: 'Bearer ' + k }, effHeaders),
         signal: AbortSignal.timeout(15000),
       });
       if (!r.ok) {

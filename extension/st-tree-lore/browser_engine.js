@@ -17,6 +17,11 @@ export {
 } from './engine/core_utils.js';
 
 export {
+    normalizeCustomHeaders,
+    mergeRequestHeaders,
+} from './engine/llm_stream.js';
+
+export {
     normalizeLibrarianMemoryInBrowser,
     matchLibrarianNotesInBrowser,
     applyLibrarianMemoryActionInBrowser,

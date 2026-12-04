@@ -97,6 +97,10 @@ export async function openSettingsModal() {
     const corpusOptions = state.corpora
       .map((c) => `<option value="${esc(c.id)}" ${c.id === cfg.defaultCorpus ? 'selected' : ''}>${esc(c.name)} (${esc(c.id)})</option>`)
       .join('');
+    const initialCustomHeadersRaw =
+      cfg.customHeaders && typeof cfg.customHeaders === 'object' && Object.keys(cfg.customHeaders).length
+        ? JSON.stringify(cfg.customHeaders, null, 2)
+        : '';
 
     $('#modalDialog').innerHTML = `
       <div class="modal-head">
@@ -150,6 +154,10 @@ export async function openSettingsModal() {
           <input id="cfgStream" type="checkbox" ${cfg.llmStream !== false ? 'checked' : ''} />
           <span>流式请求（推荐）：长时间思考不会被超时或中转站掐断。若接口不支持流式，关掉即可。</span>
         </label>
+        <div class="fld-group" style="margin-top:8px;">
+          <label class="fld">自定义请求头 Custom Headers（可选 · 值已脱敏为 ***，未改动则保留原值；支持 JSON 或每行 Header-Name: Value）</label>
+          <textarea id="cfgCustomHeaders" rows="3" placeholder='如：{"HTTP-Referer":"https://example.com","X-Title":"LoreCodex"} 或每行一条 X-Custom: value'>${esc(initialCustomHeadersRaw)}</textarea>
+        </div>
         <details style="margin-top:10px;border:1px solid var(--rule);border-radius:8px;padding:8px 10px;" ${vecOpen ? 'open' : ''}>
           <summary style="cursor:pointer;font-size:12px;font-weight:600;color:var(--ink);">检索模式与零向量高速引擎（Decision / Rerank，可选）</summary>
           <div style="margin-top:8px;display:flex;flex-direction:column;gap:8px;">
@@ -312,12 +320,51 @@ export async function openSettingsModal() {
       }
     });
 
+    const parseCustomHeadersInput = () => {
+      const raw = ($('#cfgCustomHeaders')?.value || '').trim();
+      if (!raw) return {};
+      const nameRe = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+      let obj;
+      if (raw.startsWith('{')) {
+        try {
+          obj = JSON.parse(raw);
+        } catch (e) {
+          throw new Error('自定义请求头 JSON 格式无效：' + e.message);
+        }
+        if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
+          throw new Error('自定义请求头必须是 JSON 对象，例如 {"X-Custom":"value"}');
+        }
+      } else {
+        obj = {};
+        for (const line of raw.split(/\r?\n/)) {
+          const s = line.trim();
+          if (!s || s.startsWith('#')) continue;
+          const idx = s.indexOf(':');
+          if (idx <= 0) throw new Error(`自定义请求头格式无效（缺少冒号）：${s.slice(0, 40)}`);
+          obj[s.slice(0, idx).trim()] = s.slice(idx + 1).trim();
+        }
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(obj)) {
+        const name = String(k || '').trim();
+        if (!name || !nameRe.test(name)) {
+          throw new Error(`自定义请求头名称不合法：${name || '(空)'}`);
+        }
+        if (v === null || v === undefined) continue;
+        out[name] = String(v).replace(/[\r\n]+/g, ' ').trim();
+      }
+      return out;
+    };
+
+    const isCustomHeadersDirty = () => ($('#cfgCustomHeaders')?.value || '').trim() !== initialCustomHeadersRaw.trim();
+
     $('#cfgFetchModels').addEventListener('click', async () => {
       const btn = $('#cfgFetchModels');
       btn.disabled = true;
       $('#cfgStatus').textContent = '正在拉取模型列表...';
       try {
-        const j = await fetchModels($('#cfgBase').value.trim(), $('#cfgKey').value.trim());
+        const customHeaders = isCustomHeadersDirty() ? parseCustomHeadersInput() : undefined;
+        const j = await fetchModels($('#cfgBase').value.trim(), $('#cfgKey').value.trim(), customHeaders);
         if (seq !== getModalSeq()) return;
         if (j?.ok === false) throw new Error(j.error || '拉取失败');
         const models = j.models || [];
@@ -388,6 +435,7 @@ export async function openSettingsModal() {
             return out;
           })(),
         };
+        if (isCustomHeadersDirty()) patch.customHeaders = parseCustomHeadersInput();
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
         const newRerankKey = ($('#cfgRerankKey')?.value || '').trim();
@@ -406,6 +454,7 @@ export async function openSettingsModal() {
             customRetrievalPrompt: patch.customRetrievalPrompt,
             retrievalLimits: patch.retrievalLimits,
           };
+          if ('customHeaders' in patch) stSync.customHeaders = patch.customHeaders;
           if (newRerankKey) stSync.rerankKey = newRerankKey;
           if (newDecisionKeys) stSync.decisionKeys = newDecisionKeys;
           await requestStParent('lorecodex:st-save-settings', { patch: stSync }, 'lorecodex:st-settings-saved', 4000).catch(() => {});

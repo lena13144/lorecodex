@@ -1,4 +1,5 @@
 // ---- Directory-level Obi Vector Index (zero-chunking) + CJK BM25 + RRF ----
+import { mergeRequestHeaders } from './llm_stream.js';
 
 export function buildSceneObiText(arc, scene) {
     const parts = [];
@@ -653,10 +654,13 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     try {
         const res = await fetch(endpoint, {
             method: 'POST',
-            headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${apiKey}`,
-            },
+            headers: mergeRequestHeaders(
+                {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${apiKey}`,
+                },
+                sameAsChat ? rerankCfg.customHeaders : null
+            ),
             body: safeJsonStringify({ model, query: q, documents: docs, return_documents: false }),
             signal: controller.signal,
         });

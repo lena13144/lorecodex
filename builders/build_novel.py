@@ -1173,7 +1173,28 @@ class _RateLimitCoordinator:
             )
 
 
-def _post_chat(url, key, payload, stream=True, idle_timeout=90, total_timeout=180):
+_HEADER_NAME_RE = re.compile(r"^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$")
+
+
+def _merge_headers(base_headers, custom_headers):
+    out = dict(base_headers or {})
+    if not isinstance(custom_headers, dict):
+        return out
+    keys_by_lower = {k.lower(): k for k in out}
+    for k, v in custom_headers.items():
+        name = str(k or "").strip()
+        if not name or not _HEADER_NAME_RE.match(name) or v is None:
+            continue
+        val = re.sub(r"[\r\n]+", " ", str(v)).strip()
+        lower = name.lower()
+        if lower in keys_by_lower:
+            del out[keys_by_lower[lower]]
+        keys_by_lower[lower] = name
+        out[name] = val
+    return out
+
+
+def _post_chat(url, key, payload, stream=True, idle_timeout=90, total_timeout=180, custom_headers=None):
     """POST /chat/completions; returns (content, finish_reason, usage).
 
     stream=True sends ``stream: true`` and assembles the SSE deltas. The socket
@@ -1188,11 +1209,14 @@ def _post_chat(url, key, payload, stream=True, idle_timeout=90, total_timeout=18
     req = urllib.request.Request(
         url,
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "Accept": "text/event-stream, application/json" if stream else "application/json",
-            "Authorization": f"Bearer {key}",
-        },
+        headers=_merge_headers(
+            {
+                "Content-Type": "application/json",
+                "Accept": "text/event-stream, application/json" if stream else "application/json",
+                "Authorization": f"Bearer {key}",
+            },
+            custom_headers,
+        ),
         method="POST",
     )
     try:
@@ -1200,7 +1224,15 @@ def _post_chat(url, key, payload, stream=True, idle_timeout=90, total_timeout=18
     except urllib.error.HTTPError as e:
         err_body = e.read().decode("utf-8", errors="replace")
         if stream and e.code in (400, 404, 415, 422):
-            return _post_chat(url, key, payload, stream=False, idle_timeout=idle_timeout, total_timeout=total_timeout)
+            return _post_chat(
+                url,
+                key,
+                payload,
+                stream=False,
+                idle_timeout=idle_timeout,
+                total_timeout=total_timeout,
+                custom_headers=custom_headers,
+            )
         retry_after = None
         if e.headers:
             retry_after = e.headers.get("Retry-After") or e.headers.get("retry-after")
@@ -1299,6 +1331,7 @@ def llm_json(cfg, prompt, retries=5, rate_limiter=None):
                 stream=use_stream,
                 idle_timeout=idle_timeout,
                 total_timeout=total_timeout,
+                custom_headers=cfg.get("customHeaders"),
             )
             if not txt or not str(txt).strip():
                 # An empty content body is almost always the model spending the whole

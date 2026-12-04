@@ -539,7 +539,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
-    async function callChat({ base, key, model, messages, tools, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, onDelta = null, signal = null }) {
+    async function callChat({ base, key, model, messages, tools, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, customHeaders = null, onDelta = null, signal = null }) {
         const cleanBase = String(base || '')
             .trim()
             .replace(/\/+$/, '')
@@ -562,7 +562,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             if (signal?.aborted) throw new Error('检索请求已中止');
             try {
-                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta });
+                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta });
             } catch (err) {
                 if (signal?.aborted) throw err;
                 const status = Number(err?.status) || 0;
@@ -925,6 +925,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     rerankModel,
                     chatBase: apiCfg.chatBase || '',
                     chatKey: apiCfg.chatKey || '',
+                    customHeaders: apiCfg.customHeaders,
                 }, { signal });
                 if (rrRes.length) {
                     const rrMap = new Map(rrRes.map((r) => [r.index, r.relevanceScore]));
@@ -1095,6 +1096,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             temperature: apiCfg.temperature,
             reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
             stream: apiCfg.llmStream !== false,
+            customHeaders: apiCfg.customHeaders,
             onDelta: typeof onProgress === 'function' ? (d) => onProgress({ turn: 1, ...d }) : null,
             signal,
         });
@@ -1416,6 +1418,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     rerankModel,
                     chatBase: apiCfg.chatBase || '',
                     chatKey: apiCfg.chatKey || '',
+                    customHeaders: apiCfg.customHeaders,
                 }, { signal });
                 if (rrRes.length) {
                     const rrMap = new Map(rrRes.map((r) => [r.index, r.relevanceScore]));
@@ -1914,6 +1917,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 temperature: apiCfg.temperature,
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
                 stream: apiCfg.llmStream !== false,
+                customHeaders: apiCfg.customHeaders,
                 onDelta: onProgress ? (d) => onProgress({ turn, ...d }) : null,
                 signal,
             });
@@ -1992,6 +1996,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 temperature: apiCfg.temperature,
                 reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
                 stream: apiCfg.llmStream !== false,
+                customHeaders: apiCfg.customHeaders,
                 onDelta: onProgress ? (d) => onProgress({ turn: maxTurns + 1, ...d }) : null,
                 signal,
             });

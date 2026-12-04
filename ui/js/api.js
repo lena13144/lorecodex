@@ -146,6 +146,7 @@ async function getLocalApiConfig(be) {
     temperature: parseOptionalTemp(cfg.temperature),
     reasoningEffort: parseOptionalReasoningEffort(cfg.reasoningEffort),
     llmStream: cfg.llmStream !== false,
+    customHeaders: be.normalizeCustomHeaders ? be.normalizeCustomHeaders(cfg.customHeaders) : (cfg.customHeaders && typeof cfg.customHeaders === 'object' ? cfg.customHeaders : {}),
   };
 }
 
@@ -419,6 +420,10 @@ export async function saveConfig(patch) {
     reasoningEffort:
       patch.reasoningEffort !== undefined ? parseOptionalReasoningEffort(patch.reasoningEffort) : cur.reasoningEffort,
     llmStream: patch.llmStream !== undefined ? patch.llmStream !== false : cur.llmStream,
+    customHeaders:
+      patch.customHeaders !== undefined
+        ? (be.normalizeCustomHeaders ? be.normalizeCustomHeaders(patch.customHeaders) : {})
+        : (cur.customHeaders || {}),
     retrievalMode:
       patch.retrievalMode !== undefined
         ? patch.retrievalMode === 'low-cost'
@@ -450,12 +455,14 @@ export async function saveConfig(patch) {
   };
 }
 
-export async function fetchModels(baseUrl, apiKey) {
+export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   if (!forceLocalMode) {
+    const body = { baseUrl, apiKey };
+    if (customHeaders !== undefined) body.customHeaders = customHeaders;
     const j = await reqJson('/models', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ baseUrl, apiKey }),
+      body: JSON.stringify(body),
     });
     if (j?.ok === false) throw new Error(j.error || '拉取失败');
     return j;
@@ -471,8 +478,22 @@ export async function fetchModels(baseUrl, apiKey) {
   if (!cleanBase || !key) {
     throw new Error('请先填写 API Base URL 与 API Key');
   }
+  const curCleanBase = String(cur.chatBase || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|models)$/i, '')
+    .replace(/\/+$/, '');
+  const effHeaders =
+    customHeaders !== undefined
+      ? customHeaders
+      : cleanBase === curCleanBase
+        ? cur.customHeaders
+        : {};
+  const mergedHeaders = be.mergeRequestHeaders
+    ? be.mergeRequestHeaders({ Authorization: `Bearer ${key}` }, effHeaders)
+    : { Authorization: `Bearer ${key}` };
   const r = await fetch(`${cleanBase}/models`, {
-    headers: { Authorization: `Bearer ${key}` },
+    headers: mergedHeaders,
   });
   if (!r.ok) {
     const txt = await r.text().catch(() => '');

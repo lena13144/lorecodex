@@ -4,5 +4,6 @@
   "chatBase": "https://api.openai.com/v1",
   "chatKey": "",
   "chatModel": "deepseek-chat",
-  "maxTokens": null
+  "maxTokens": null,
+  "customHeaders": {}
 }

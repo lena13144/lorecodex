@@ -376,6 +376,7 @@ async function callLlmJsonInBrowser(apiCfg, prompt, signal, retries = 3, rateGat
                     url: `${cleanBase}/chat/completions`,
                     key: apiCfg.chatKey,
                     body,
+                    headers: apiCfg.customHeaders,
                     stream: apiCfg.llmStream !== false,
                     idleMs: 90000,
                     signal,
