@@ -439,28 +439,99 @@ function buildWorkbenchUrls(cfg, { runId = '', corpusId = '', action = '' } = {}
     };
 }
 
+function buildLocalApiConfigPayload(cfg) {
+    return {
+        defaultCorpus: cfg.corpus || '',
+        chatBase: cfg.chatBase || '',
+        chatKey: cfg.chatKey || '',
+        chatModel: cfg.chatModel || 'deepseek-chat',
+        rerankBase: cfg.rerankBase || '',
+        rerankKey: cfg.rerankKey || '',
+        rerankModel: cfg.rerankModel || '',
+        decisionKeys: cfg.decisionKeys || '',
+        decisionBase: cfg.decisionBase || '',
+        decisionModel: cfg.decisionModel || 'gemini-decision-1',
+        fastEngine: cfg.fastEngine || 'auto',
+        customRetrievalPrompt: cfg.customRetrievalPrompt || '',
+        retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
+        retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+        maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
+        temperature: optionalTempOrNull(cfg.temperature),
+        reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
+        llmStream: cfg.llmStream !== false,
+    };
+}
+
+function applyMaskedKey(cfg, field, rawVal, overwrite) {
+    if (rawVal === undefined) return;
+    const val = String(rawVal || '').trim();
+    if (overwrite) {
+        if (!val) cfg[field] = '';
+        else if (!/^\*+$/.test(val)) cfg[field] = val;
+    } else if (!cfg[field] && val && !/^\*+$/.test(val)) {
+        cfg[field] = val;
+    }
+}
+
+function applySharedApiConfig(cfg, src, {
+    overwrite = true,
+    includeChat = true,
+    overwriteChatKey = true,
+    includeTuning = true,
+    includeRetrieval = true,
+} = {}) {
+    if (!src || typeof src !== 'object') return;
+    if (includeChat) {
+        if ((overwrite || !cfg.chatBase) && src.chatBase) cfg.chatBase = src.chatBase;
+        if ((overwrite && overwriteChatKey ? true : !cfg.chatKey) && src.chatKey && !/^\*+$/.test(src.chatKey)) {
+            cfg.chatKey = src.chatKey;
+        }
+        if ((overwrite || !cfg.chatModel) && src.chatModel) cfg.chatModel = src.chatModel;
+    }
+    if (includeTuning) {
+        if (overwrite) {
+            cfg.maxTokens = Number(src.maxTokens) > 0 ? Number(src.maxTokens) : '';
+            cfg.temperature = normalizeTemperature(src.temperature);
+            cfg.reasoningEffort = normalizeReasoningEffort(src.reasoningEffort);
+            cfg.llmStream = src.llmStream !== false;
+        } else {
+            if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(src.maxTokens) > 0) {
+                cfg.maxTokens = Number(src.maxTokens);
+            }
+            if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(src.temperature) !== '') {
+                cfg.temperature = normalizeTemperature(src.temperature);
+            }
+            if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(src.reasoningEffort)) {
+                cfg.reasoningEffort = normalizeReasoningEffort(src.reasoningEffort);
+            }
+        }
+    }
+    if (includeRetrieval) {
+        if (overwrite) {
+            if (src.retrievalMode !== undefined) cfg.retrievalMode = src.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
+            if (src.rerankBase !== undefined) cfg.rerankBase = String(src.rerankBase || '').trim();
+            applyMaskedKey(cfg, 'rerankKey', src.rerankKey, true);
+            if (src.rerankModel !== undefined) cfg.rerankModel = String(src.rerankModel || '').trim();
+            applyMaskedKey(cfg, 'decisionKeys', src.decisionKeys, true);
+            if (src.decisionBase !== undefined) cfg.decisionBase = String(src.decisionBase || '').trim();
+            if (src.decisionModel !== undefined) cfg.decisionModel = String(src.decisionModel || '').trim() || 'gemini-decision-1';
+            if (src.fastEngine !== undefined) cfg.fastEngine = String(src.fastEngine || 'auto').trim();
+            if (src.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(src.customRetrievalPrompt || '').trim();
+            if (src.retrievalLimits !== undefined) cfg.retrievalLimits = src.retrievalLimits && typeof src.retrievalLimits === 'object' ? src.retrievalLimits : {};
+        } else {
+            if (!cfg.retrievalMode && (src.retrievalMode === 'low-cost' || src.retrievalMode === 'agent')) {
+                cfg.retrievalMode = src.retrievalMode;
+            }
+            if (!cfg.rerankBase && src.rerankBase) cfg.rerankBase = String(src.rerankBase).trim();
+            applyMaskedKey(cfg, 'rerankKey', src.rerankKey, false);
+            if (!cfg.rerankModel && src.rerankModel) cfg.rerankModel = String(src.rerankModel).trim();
+        }
+    }
+}
+
 function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}) {
     if (cfg.chatBase || cfg.chatKey || cfg.chatModel) {
-        idbSetMeta('local_api_config', {
-            defaultCorpus: cfg.corpus || '',
-            chatBase: cfg.chatBase || '',
-            chatKey: cfg.chatKey || '',
-            chatModel: cfg.chatModel || 'deepseek-chat',
-            rerankBase: cfg.rerankBase || '',
-            rerankKey: cfg.rerankKey || '',
-            rerankModel: cfg.rerankModel || '',
-            decisionKeys: cfg.decisionKeys || '',
-            decisionBase: cfg.decisionBase || '',
-            decisionModel: cfg.decisionModel || 'gemini-decision-1',
-            fastEngine: cfg.fastEngine || 'auto',
-            customRetrievalPrompt: cfg.customRetrievalPrompt || '',
-            retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
-            retrievalMode: cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
-            maxTokens: Number(cfg.maxTokens) > 0 ? Math.floor(Number(cfg.maxTokens)) : null,
-            temperature: optionalTempOrNull(cfg.temperature),
-            reasoningEffort: optionalReasoningOrNull(cfg.reasoningEffort),
-            llmStream: cfg.llmStream !== false,
-        }).catch(() => {});
+        idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg)).catch(() => {});
     }
     const { embedUrl, standaloneUrl } = buildWorkbenchUrls(cfg, { runId, corpusId, action });
     const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
@@ -1352,76 +1423,18 @@ jQuery(async () => {
     const syncConfigFromServer = async ({ overwriteExisting = false } = {}) => {
         if (cfg.localMode) {
             const localCfg = await idbGetMeta('local_api_config', null);
-            if (localCfg && typeof localCfg === 'object') {
-                if ((overwriteExisting || !cfg.chatBase) && localCfg.chatBase) cfg.chatBase = localCfg.chatBase;
-                if ((overwriteExisting || !cfg.chatKey) && localCfg.chatKey && !/^\*+$/.test(localCfg.chatKey)) cfg.chatKey = localCfg.chatKey;
-                if ((overwriteExisting || !cfg.chatModel) && localCfg.chatModel) cfg.chatModel = localCfg.chatModel;
-                if (overwriteExisting) {
-                    cfg.maxTokens = Number(localCfg.maxTokens) > 0 ? Number(localCfg.maxTokens) : '';
-                    cfg.temperature = normalizeTemperature(localCfg.temperature);
-                    cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                    cfg.llmStream = localCfg.llmStream !== false;
-                    if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                    if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
-                    if (localCfg.rerankKey !== undefined) {
-                        const rk = String(localCfg.rerankKey || '').trim();
-                        if (!rk) cfg.rerankKey = '';
-                        else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
-                    }
-                    if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
-                    if (localCfg.decisionKeys !== undefined) {
-                        const dk = String(localCfg.decisionKeys || '').trim();
-                        if (!dk) cfg.decisionKeys = '';
-                        else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-                    }
-                    if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
-                    if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
-                    if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
-                    if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
-                if (localCfg.retrievalLimits !== undefined) cfg.retrievalLimits = localCfg.retrievalLimits && typeof localCfg.retrievalLimits === 'object' ? localCfg.retrievalLimits : {};
-                } else {
-                    if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(localCfg.maxTokens) > 0) {
-                        cfg.maxTokens = Number(localCfg.maxTokens);
-                    }
-                    if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(localCfg.temperature) !== '') {
-                        cfg.temperature = normalizeTemperature(localCfg.temperature);
-                    }
-                    if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(localCfg.reasoningEffort)) {
-                        cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                    }
-                    if (!cfg.retrievalMode && (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent')) {
-                        cfg.retrievalMode = localCfg.retrievalMode;
-                    }
-                    if (!cfg.rerankBase && localCfg.rerankBase) cfg.rerankBase = String(localCfg.rerankBase).trim();
-                    if (!cfg.rerankKey && localCfg.rerankKey && !/^\*+$/.test(localCfg.rerankKey)) cfg.rerankKey = String(localCfg.rerankKey).trim();
-                    if (!cfg.rerankModel && localCfg.rerankModel) cfg.rerankModel = String(localCfg.rerankModel).trim();
-                }
-            }
+            applySharedApiConfig(cfg, localCfg, { overwrite: overwriteExisting });
             return;
         }
         try {
             const r = await fetch(`${getServerBase(cfg)}/config`);
             if (!r.ok) return;
             const srvCfg = await r.json();
-            if (!cfg.chatKey && srvCfg.chatKey && !/^\*+$/.test(srvCfg.chatKey)) cfg.chatKey = srvCfg.chatKey;
-            if ((overwriteExisting || !cfg.chatBase) && srvCfg.chatBase) cfg.chatBase = srvCfg.chatBase;
-            if ((overwriteExisting || !cfg.chatModel) && srvCfg.chatModel) cfg.chatModel = srvCfg.chatModel;
-            if (overwriteExisting) {
-                cfg.maxTokens = Number(srvCfg.maxTokens) > 0 ? Number(srvCfg.maxTokens) : '';
-                cfg.temperature = normalizeTemperature(srvCfg.temperature);
-                cfg.reasoningEffort = normalizeReasoningEffort(srvCfg.reasoningEffort);
-                cfg.llmStream = srvCfg.llmStream !== false;
-            } else {
-                if ((cfg.maxTokens === '' || cfg.maxTokens === undefined || cfg.maxTokens === null) && Number(srvCfg.maxTokens) > 0) {
-                    cfg.maxTokens = Number(srvCfg.maxTokens);
-                }
-                if (normalizeTemperature(cfg.temperature) === '' && normalizeTemperature(srvCfg.temperature) !== '') {
-                    cfg.temperature = normalizeTemperature(srvCfg.temperature);
-                }
-                if (!normalizeReasoningEffort(cfg.reasoningEffort) && normalizeReasoningEffort(srvCfg.reasoningEffort)) {
-                    cfg.reasoningEffort = normalizeReasoningEffort(srvCfg.reasoningEffort);
-                }
-            }
+            applySharedApiConfig(cfg, srvCfg, {
+                overwrite: overwriteExisting,
+                overwriteChatKey: false,
+                includeRetrieval: false,
+            });
         } catch (_) {}
     };
 
@@ -1687,32 +1700,8 @@ jQuery(async () => {
         } else {
             const localCfg = await idbGetMeta('local_api_config', null);
             if (localCfg && typeof localCfg === 'object') {
-                if (localCfg.chatBase) cfg.chatBase = localCfg.chatBase;
-                if (localCfg.chatKey && !/^\*+$/.test(localCfg.chatKey)) cfg.chatKey = localCfg.chatKey;
-                if (localCfg.chatModel) cfg.chatModel = localCfg.chatModel;
+                applySharedApiConfig(cfg, localCfg, { overwrite: true });
                 if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
-                cfg.maxTokens = Number(localCfg.maxTokens) > 0 ? Number(localCfg.maxTokens) : '';
-                cfg.temperature = normalizeTemperature(localCfg.temperature);
-                cfg.reasoningEffort = normalizeReasoningEffort(localCfg.reasoningEffort);
-                cfg.llmStream = localCfg.llmStream !== false;
-                if (localCfg.retrievalMode === 'low-cost' || localCfg.retrievalMode === 'agent') cfg.retrievalMode = localCfg.retrievalMode;
-                if (localCfg.rerankBase !== undefined) cfg.rerankBase = String(localCfg.rerankBase || '').trim();
-                if (localCfg.rerankKey !== undefined) {
-                    const rk = String(localCfg.rerankKey || '').trim();
-                    if (!rk) cfg.rerankKey = '';
-                    else if (!/^\*+$/.test(rk)) cfg.rerankKey = rk;
-                }
-                if (localCfg.rerankModel !== undefined) cfg.rerankModel = String(localCfg.rerankModel || '').trim();
-                if (localCfg.decisionKeys !== undefined) {
-                    const dk = String(localCfg.decisionKeys || '').trim();
-                    if (!dk) cfg.decisionKeys = '';
-                    else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-                }
-                if (localCfg.decisionBase !== undefined) cfg.decisionBase = String(localCfg.decisionBase || '').trim();
-                if (localCfg.decisionModel !== undefined) cfg.decisionModel = String(localCfg.decisionModel || '').trim() || 'gemini-decision-1';
-                if (localCfg.fastEngine !== undefined) cfg.fastEngine = String(localCfg.fastEngine || 'auto').trim();
-                if (localCfg.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(localCfg.customRetrievalPrompt || '').trim();
-                if (localCfg.retrievalLimits !== undefined) cfg.retrievalLimits = localCfg.retrievalLimits && typeof localCfg.retrievalLimits === 'object' ? localCfg.retrievalLimits : {};
             }
         }
         lastRetrievalCache = null;
@@ -1739,24 +1728,11 @@ jQuery(async () => {
             if (p.enabled !== undefined) cfg.enabled = Boolean(p.enabled);
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
-            if (p.retrievalMode !== undefined) cfg.retrievalMode = p.retrievalMode === 'low-cost' ? 'low-cost' : 'agent';
-            if (p.rerankBase !== undefined) cfg.rerankBase = String(p.rerankBase || '').trim();
-            if (p.rerankKey !== undefined) {
-                const k = String(p.rerankKey || '').trim();
-                if (!k) cfg.rerankKey = '';
-                else if (!/^\*+$/.test(k)) cfg.rerankKey = k;
-            }
-            if (p.rerankModel !== undefined) cfg.rerankModel = String(p.rerankModel || '').trim();
-            if (p.decisionKeys !== undefined) {
-                const dk = String(p.decisionKeys || '').trim();
-                if (!dk) cfg.decisionKeys = '';
-                else if (!/^\*+$/.test(dk)) cfg.decisionKeys = dk;
-            }
-            if (p.decisionBase !== undefined) cfg.decisionBase = String(p.decisionBase || '').trim();
-            if (p.decisionModel !== undefined) cfg.decisionModel = String(p.decisionModel || '').trim() || 'gemini-decision-1';
-            if (p.fastEngine !== undefined) cfg.fastEngine = String(p.fastEngine || 'auto').trim();
-            if (p.customRetrievalPrompt !== undefined) cfg.customRetrievalPrompt = String(p.customRetrievalPrompt || '').trim();
-            if (p.retrievalLimits !== undefined) cfg.retrievalLimits = p.retrievalLimits && typeof p.retrievalLimits === 'object' ? p.retrievalLimits : {};
+            applySharedApiConfig(cfg, p, {
+                overwrite: true,
+                includeChat: false,
+                includeTuning: false,
+            });
             if (p.ragServer !== undefined) cfg.ragServer = String(p.ragServer || '').trim() || 'http://127.0.0.1:5240';
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);

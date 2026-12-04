@@ -10,6 +10,7 @@ const CORE_MODULES = [
   ['librarianMemory', 'librarian_memory.js'],
   ['retrieval', 'retrieval.js'],
   ['prompts', 'prompts.js'],
+  ['treeAgent', 'tree_agent.js'],
 ];
 
 function resolveCoreModulePath(fileName) {

@@ -183,6 +183,8 @@ function createCorpusManager(corporaDir, { fallbackSearchFn = null } = {}) {
     if (!desc) return null;
     const curStamp = getCorpusFilesStamp(desc.dir);
     if (agentCache.has(key) && agentMtimeCache.get(key) !== curStamp) {
+      agentCache.delete(key);
+      agentMtimeCache.delete(key);
       scan();
       desc = descriptors.get(key);
       if (!desc) return null;

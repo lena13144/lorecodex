@@ -159,7 +159,7 @@ function main() {
   ]) {
     fs.copyFileSync(path.join(ROOT, 'src', f), path.join(agentStage, 'src', f));
   }
-  for (const f of ['core_utils.js', 'llm_stream.js', 'librarian_memory.js', 'retrieval.js', 'prompts.js']) {
+  for (const f of ['core_utils.js', 'llm_stream.js', 'librarian_memory.js', 'retrieval.js', 'prompts.js', 'tree_agent.js']) {
     fs.copyFileSync(
       path.join(ROOT, 'extension', 'st-tree-lore', 'engine', f),
       path.join(agentStage, 'src', 'core', f)

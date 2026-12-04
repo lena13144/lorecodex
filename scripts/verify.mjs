@@ -1409,6 +1409,11 @@ async function testLibrarianMemory() {
     );
     assert.strictEqual(res1.librarian_memory.saved.action, 'created');
     assert.strictEqual(browserAgent.getLibrarianMemory().length, 1);
+    assert(res1.scenes.length >= 1, 'read_scene primary path must return at least 1 scene');
+    assert.strictEqual(typeof res1.scenes[0].series, 'string', 'read_scene primary path must include series');
+    assert(Object.prototype.hasOwnProperty.call(res1.scenes[0], 'group'), 'read_scene primary path must include group');
+    assert(Array.isArray(res1.scenes[0].tone_tags), 'read_scene primary path must include tone_tags');
+    assert(Array.isArray(res1.scenes[0].characters), 'read_scene primary path must include characters');
 
     const res2 = await browserAgent.search(
       { query: '再查一下灰烬星港 Zero-7 初遇' },
@@ -1577,8 +1582,13 @@ function testHygieneAndSyntax() {
   );
 
   // v2.5 smoke: UI visual aliases/glossary editor & locked_* passthrough
-  const modalsSrc = fs.readFileSync(path.join(ROOT, 'ui', 'js', 'modals.js'), 'utf8');
-  const apiSrc = fs.readFileSync(path.join(ROOT, 'ui', 'js', 'api.js'), 'utf8');
+  const uiJsDir = path.join(ROOT, 'ui', 'js');
+  const modalsSrc = fs
+    .readdirSync(uiJsDir)
+    .filter((f) => /^modal.*\.js$/.test(f))
+    .map((f) => fs.readFileSync(path.join(uiJsDir, f), 'utf8'))
+    .join('\n');
+  const apiSrc = fs.readFileSync(path.join(uiJsDir, 'api.js'), 'utf8');
   assert(
     modalsSrc.includes('ccAliasesList') && modalsSrc.includes('ccGlossaryList') && modalsSrc.includes('locked_aliases') && modalsSrc.includes('locked_glossary'),
     'ui/js/modals.js must include visual aliases/glossary editor and locked_* fields'
@@ -1622,16 +1632,31 @@ function testHygieneAndSyntax() {
     execFileSync('node', ['--check', path.join(engineDir, f)], { stdio: 'inherit' });
   }
   assert(fs.existsSync(path.join(ROOT, 'skills', 'lorecodex', 'SKILL.md')), 'skills/lorecodex/SKILL.md must exist');
-  // engine/llm_stream.js is the ESM counterpart of src/llm_stream.js: keep them identical.
+  // src/llm_stream.js delegates async streaming to the single-source engine/llm_stream.js via engine_bridge.
   {
-    const nodeSrc = fs.readFileSync(path.join(ROOT, 'src', 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
-    const brSrc = fs.readFileSync(path.join(engineDir, 'llm_stream.js'), 'utf8').replace(/\r\n/g, '\n');
-    const fnBody = (src, sig) => {
-      const i = src.indexOf(sig);
-      return i < 0 ? null : src.slice(i, src.indexOf('\n}\n', i) + 2);
+    const nodeSrc = fs.readFileSync(path.join(ROOT, 'src', 'llm_stream.js'), 'utf8');
+    assert(/loadSharedEngine/.test(nodeSrc), 'src/llm_stream.js must delegate postChatCompletion via loadSharedEngine');
+  }
+  // Guard #4: ui/ and extension/st-tree-lore/ui/ must stay byte-identical (run `npm run sync:ui` after UI edits).
+  {
+    const uiRoot = path.join(ROOT, 'ui');
+    const extUiRoot = path.join(extDir, 'ui');
+    const walkFiles = (dir, base = '') => {
+      const out = [];
+      for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+        const rel = base ? `${base}/${e.name}` : e.name;
+        if (e.isDirectory()) out.push(...walkFiles(path.join(dir, e.name), rel));
+        else out.push(rel);
+      }
+      return out.sort();
     };
-    for (const sig of ['async function postChatCompletion(', 'function parseChatPayloadText(', 'function createChatStreamAccumulator(']) {
-      assert(fnBody(nodeSrc, sig) && fnBody(nodeSrc, sig) === fnBody(brSrc, sig), `${sig} differs between src/llm_stream.js and engine/llm_stream.js`);
+    const uiFiles = walkFiles(uiRoot);
+    const extUiFiles = walkFiles(extUiRoot).filter((f) => f !== 'demo-chronicles.lorepack.json');
+    assert.deepStrictEqual(extUiFiles, uiFiles, 'extension/st-tree-lore/ui/ file list drifted from ui/ — run `npm run sync:ui`');
+    for (const rel of uiFiles) {
+      const a = fs.readFileSync(path.join(uiRoot, rel));
+      const b = fs.readFileSync(path.join(extUiRoot, rel));
+      assert(a.equals(b), `extension/st-tree-lore/ui/${rel} drifted from ui/${rel} — run \`npm run sync:ui\``);
     }
   }
   console.log('  PASS: zero leaked secrets/private paths & all JS modules syntax-verified');
@@ -3785,6 +3810,43 @@ async function main() {
 
     await testStExtension();
 
+async function testAuditGuards() {
+  console.log('\n[8.5/9] Testing audit regression guards (decisionBase key clear & corpusManager mtime invalidation)...');
+  const prevCfg = (await getJson('/config')).data || {};
+  const setDecRes = await postJson('/config', { decisionBase: 'https://dec-a.example/v1', decisionKeys: 'dk-secret-1' });
+  assert.strictEqual(setDecRes.status, 200);
+  assert.strictEqual(setDecRes.data.config?.decisionKeys, '***');
+  const switchDecRes = await postJson('/config', { decisionBase: 'https://dec-b.example/v1' });
+  assert.strictEqual(switchDecRes.status, 200);
+  assert.strictEqual(switchDecRes.data.config?.decisionKeys, '', 'switching decisionBase without new decisionKeys must clear old key');
+  await postJson('/config', { decisionBase: prevCfg.decisionBase || '' });
+
+  // Guard #1: corpusManager.getAgent() must invalidate stale agentCache when disk files change
+  {
+    const { createCorpusManager } = require(path.join(ROOT, 'src', 'corpus_manager.js'));
+    const tmpC = path.join(ROOT, '.tmp-mtime-test');
+    fs.rmSync(tmpC, { recursive: true, force: true });
+    const cDir = path.join(tmpC, 'mtest');
+    fs.mkdirSync(cDir, { recursive: true });
+    fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'Before' }));
+    fs.writeFileSync(path.join(cDir, 'tree_index.json'), JSON.stringify({ arcs: [] }));
+    fs.writeFileSync(path.join(cDir, 'tree_texts.json'), JSON.stringify({}));
+    try {
+      const cm = createCorpusManager(tmpC);
+      const a1 = cm.getAgent('mtest');
+      assert.strictEqual(a1.getTreeIndex().corpus_name, 'Before');
+      fs.writeFileSync(path.join(cDir, 'corpus.json'), JSON.stringify({ name: 'AfterUpdate' }));
+      const a2 = cm.getAgent('mtest');
+      assert.notStrictEqual(a2, a1, 'getAgent must replace stale cached agent after disk update');
+      assert.strictEqual(a2.getTreeIndex().corpus_name, 'AfterUpdate');
+    } finally {
+      fs.rmSync(tmpC, { recursive: true, force: true });
+    }
+  }
+  console.log('  PASS: audit regression guards verified');
+}
+
+    await testAuditGuards();
     testHygieneAndSyntax();
 
     console.log('\n[9/9] Checking live LLM regression eligibility (demo-chronicles)...');

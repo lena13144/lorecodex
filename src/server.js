@@ -234,10 +234,12 @@ function getCorsHeaders(req) {
 const ENDPOINT_KEY_PAIRS = [
   { baseField: 'chatBase', keyField: 'chatKey', allowClearBase: false },
   { baseField: 'rerankBase', keyField: 'rerankKey', allowClearBase: true },
+  { baseField: 'decisionBase', keyField: 'decisionKeys', allowClearBase: true },
 ];
 
 function applyCfgPatch(target, patch) {
   if (!patch || typeof patch !== 'object') return;
+  const prevChatBase = normalizeBaseUrl(target.chatBase);
   for (const { baseField, keyField, allowClearBase } of ENDPOINT_KEY_PAIRS) {
     const prevBase = normalizeBaseUrl(target[baseField]);
     const rawKey = typeof patch[keyField] === 'string' ? patch[keyField].trim() : '';
@@ -263,7 +265,7 @@ function applyCfgPatch(target, patch) {
       if (v && !/^\*+$/.test(v)) target[k] = v;
     }
   }
-  for (const k of ['rerankModel', 'decisionModel', 'decisionBase', 'fastEngine', 'customRetrievalPrompt']) {
+  for (const k of ['rerankModel', 'decisionModel', 'fastEngine', 'customRetrievalPrompt']) {
     if (typeof patch[k] === 'string') {
       target[k] = patch[k].trim();
     }
@@ -394,6 +396,15 @@ const importJobs = [];
 const importJobMap = new Map();
 const activeCorpusJobs = new Map();
 
+function recordImportJob(job) {
+  importJobs.unshift(job);
+  while (importJobs.length > 20) {
+    const removed = importJobs.pop();
+    if (removed) importJobMap.delete(removed.id);
+  }
+  importJobMap.set(job.id, job);
+}
+
 function pushJobLogs(job, chunk) {
   const lines = String(chunk || '')
     .split(/\r?\n/)
@@ -420,12 +431,7 @@ function runBuilderJob({ kind, corpusId, filename, bytes = 0, initLog, scriptArg
     error: '',
   };
 
-  importJobs.unshift(job);
-  if (importJobs.length > 20) {
-    const removed = importJobs.pop();
-    if (removed) importJobMap.delete(removed.id);
-  }
-  importJobMap.set(jobId, job);
+  recordImportJob(job);
   activeCorpusJobs.set(corpusId, job);
 
   const doCleanup = () => {
@@ -828,10 +834,10 @@ const server = http.createServer(async (req, res) => {
           });
           const outDir = path.join(CORPORA_DIR, corpusId);
           fs.mkdirSync(outDir, { recursive: true });
-          fs.writeFileSync(path.join(outDir, 'corpus.json'), JSON.stringify(hydrated.config, null, 2), 'utf8');
-          fs.writeFileSync(path.join(outDir, 'tree_index.json'), JSON.stringify(hydrated.indexData, null, 2), 'utf8');
-          fs.writeFileSync(path.join(outDir, 'tree_texts.json'), JSON.stringify(hydrated.textsData, null, 2), 'utf8');
-          fs.writeFileSync(path.join(outDir, 'graph.json'), JSON.stringify(hydrated.graphData || [], null, 2), 'utf8');
+          writeJsonAtomic(path.join(outDir, 'corpus.json'), hydrated.config);
+          writeJsonAtomic(path.join(outDir, 'tree_index.json'), hydrated.indexData);
+          writeJsonAtomic(path.join(outDir, 'tree_texts.json'), hydrated.textsData);
+          writeJsonAtomic(path.join(outDir, 'graph.json'), hydrated.graphData || []);
           corpusManager.reload();
           const hr = hydrated.hydrationReport;
           const job = {
@@ -849,8 +855,7 @@ const server = http.createServer(async (req, res) => {
             ],
             error: '',
           };
-          importJobs.unshift(job);
-          importJobMap.set(job.id, job);
+          recordImportJob(job);
           return send({ ok: true, job }, 200);
         } finally {
           if (activeCorpusJobs.get(targetId) === jobId) {

@@ -3,7 +3,14 @@ import { postChatCompletion } from './llm_stream.js';
 import { normalizeLibrarianMemoryInBrowser, matchLibrarianNotesInBrowser, formatLibrarianHintsInBrowser, deriveLibrarianNoteInBrowser, recordLibrarianNoteInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
 import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, rrfFuseLists, requestSceneRerank, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch, runHybridRerankDecisionSearch, formatMultidimTag } from './retrieval.js';
 import { buildAgentTools, buildAgentSystemPrompt, buildLowCostSystemPrompt } from './prompts.js';
-import { idbGetLibrarianMemory, persistLibrarianMemory } from './storage.js';
+
+let browserStoragePromise = null;
+async function getBrowserStorage() {
+    if (!browserStoragePromise) {
+        browserStoragePromise = import('./storage.js');
+    }
+    return browserStoragePromise;
+}
 
 // In-Browser Tree Agent & Grep Runtime
 /** 本局记忆召回：数据库插件附在用户消息里的「编号(摘要)」条目，由扩展端提取后传入。 */
@@ -35,8 +42,12 @@ function cleanRecentMessageText(raw) {
 }
 
 export function createBrowserTreeAgent(pack) {
+    return createTreeAgentCore(pack);
+}
+
+export function createTreeAgentCore(pack, adapters = {}) {
     const corpusId = pack.id;
-    const corpusConfig = normalizeCorpusConfig(pack.config, corpusId);
+    const corpusConfig = adapters.corpusConfig || normalizeCorpusConfig(pack.config, corpusId);
     const indexData = pack.indexData || { arcs: [] };
     const textsData = pack.textsData || {};
     const seriesSummaries = indexData.series_summaries || {};
@@ -47,7 +58,9 @@ export function createBrowserTreeAgent(pack) {
     const arcBaseHayMap = new Map();
     const arcFullHayMap = new Map();
     const sceneSearchHayMap = new Map();
+    const customGrep = adapters.grepEngine || null;
     const searchableScenes = [];
+    let countedChars = 0;
     const categorySet = new Set();
     const toneCounts = new Map();
     const bumpTone = (t) => {
@@ -66,11 +79,12 @@ export function createBrowserTreeAgent(pack) {
             aliasMap.set(low, [...new Set([...(aliasMap.get(low) || []), ...clean])]);
         }
     }
-    const expandAliases = (term) => {
+    const defaultExpandAliases = (term) => {
         const t = String(term || '').trim();
         if (!t) return [];
         return aliasMap.get(t.toLowerCase()) || [t];
     };
+    const expandAliases = typeof customGrep?.expandAliases === 'function' ? customGrep.expandAliases : defaultExpandAliases;
 
     const effectiveSceneOrder = (sc, arc) => {
         if (sc && sc.order !== undefined && sc.order !== null && sc.order !== '') return Number(sc.order);
@@ -147,29 +161,33 @@ export function createBrowserTreeAgent(pack) {
                 effective_order: scOrder,
                 effective_tones: scTones,
             });
-            const rawItem = textsData[sc.node_id];
-            if (rawItem && rawItem.text) {
+            const rawItem = Object.prototype.hasOwnProperty.call(textsData, sc.node_id) ? textsData[sc.node_id] : null;
+            if (rawItem && typeof rawItem.text === 'string') {
                 const cleanText = stripMarkup(rawItem.text);
-                const lines = cleanText
-                    .split(/\n+/)
-                    .map((l) => l.trim())
-                    .filter(Boolean);
-                searchableScenes.push({
-                    node_id: sc.node_id,
-                    arc_id: arc.arc_id,
-                    arc_title: arc.title,
-                    series: arcSeries,
-                    category: arcCat,
-                    title: sc.title || sc.group_title || '',
-                    order: scOrder,
-                    tone_tags: scTones,
-                    chars: sc.chars || cleanText.length,
-                    metaHay: `${arcMetaHay} ${sc.title || ''} ${sc.summary || ''}`.toLowerCase(),
-                    lowerTitle: `${arc.title || ''} ${sc.title || ''}`.toLowerCase(),
-                    cleanText,
-                    lowerText: cleanText.toLowerCase(),
-                    lines,
-                });
+                const charLen = sc.chars || cleanText.length;
+                countedChars += charLen;
+                if (!customGrep) {
+                    const lines = cleanText
+                        .split(/\r?\n+/)
+                        .map((l) => l.trim())
+                        .filter(Boolean);
+                    searchableScenes.push({
+                        node_id: sc.node_id,
+                        arc_id: arc.arc_id,
+                        arc_title: arc.title,
+                        series: arcSeries,
+                        category: arcCat,
+                        title: sc.title || sc.group_title || '',
+                        order: scOrder,
+                        tone_tags: scTones,
+                        chars: charLen,
+                        metaHay: `${arcMetaHay} ${sc.title || ''} ${sc.summary || ''}`.toLowerCase(),
+                        lowerTitle: `${arc.title || ''} ${sc.title || ''}`.toLowerCase(),
+                        cleanText,
+                        lowerText: cleanText.toLowerCase(),
+                        lines,
+                    });
+                }
             }
         }
         if (arc._llm_done === true || (arc._llm_done !== false && arcAllScenesDone && arcScenes.length > 0)) {
@@ -190,7 +208,7 @@ export function createBrowserTreeAgent(pack) {
     const stats = {
         arcs: indexData.stats?.arcs || (indexData.arcs || []).length,
         scenes: indexData.stats?.scenes || sceneMetaMap.size,
-        total_chars: indexData.stats?.total_chars || searchableScenes.reduce((a, s) => a + s.chars, 0),
+        total_chars: indexData.stats?.total_chars || countedChars,
         max_order: maxOrderAvailable,
         llm_scenes: resolvedLlmScenes,
         llm_arcs: resolvedLlmArcs,
@@ -216,7 +234,12 @@ export function createBrowserTreeAgent(pack) {
     }
 
     function resolveMaxOrder(rawMaxOrder) {
-        const hardCap = normalizeOrder(corpusConfig.spoiler_gate?.hard_cap);
+        const cfgHardCap = normalizeOrder(corpusConfig.spoiler_gate?.hard_cap);
+        const adapterHardCap = typeof adapters.getHardCap === 'function' ? normalizeOrder(adapters.getHardCap()) : null;
+        let hardCap = cfgHardCap;
+        if (adapterHardCap !== null) {
+            hardCap = hardCap === null ? adapterHardCap : Math.min(hardCap, adapterHardCap);
+        }
         let requested = null;
         if (rawMaxOrder === undefined || rawMaxOrder === null || rawMaxOrder === '') {
             requested = corpusConfig.spoiler_gate?.enabled
@@ -364,6 +387,11 @@ export function createBrowserTreeAgent(pack) {
     }
 
     function grepScenes(rawQuery, opts = {}) {
+        if (typeof customGrep?.grepScenes === 'function') {
+            const normalizedOpts = typeof opts === 'number' ? { limit: opts } : { ...(opts || {}) };
+            normalizedOpts.maxOrder = resolveMaxOrder(normalizedOpts.maxOrder);
+            return customGrep.grepScenes(rawQuery, normalizedOpts);
+        }
         const limit = Math.min(Math.max(Number(opts.limit) || 20, 1), 60);
         const offset = Math.max(0, Math.floor(Number(opts.offset) || 0));
         const rawSortBy = String(opts.sort_by || opts.sortBy || 'relevance').trim().toLowerCase();
@@ -534,7 +562,7 @@ export function createBrowserTreeAgent(pack) {
         for (let attempt = 0; attempt < maxAttempts; attempt++) {
             if (signal?.aborted) throw new Error('检索请求已中止');
             try {
-                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, stream: stream !== false, idleMs: 90000, signal, onDelta });
+                return await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta });
             } catch (err) {
                 if (signal?.aborted) throw err;
                 const status = Number(err?.status) || 0;
@@ -543,7 +571,12 @@ export function createBrowserTreeAgent(pack) {
                     delete body.tool_choice;
                     continue;
                 }
-                const isTransient = [429, 502, 503, 504].includes(status);
+                const isTransient =
+                    [429, 502, 503, 504].includes(status) ||
+                    (!status &&
+                        (err?.name === 'TimeoutError' ||
+                            err?.name === 'AbortError' ||
+                            /timeout|aborted|fetch failed|terminated|ECONNRESET|ETIMEDOUT/i.test(String(err?.message || ''))));
                 if (isTransient && attempt + 1 < maxAttempts) {
                     const waitMs = err.retryAfterMs ? Math.min(5000, Math.max(500, err.retryAfterMs)) : 1500;
                     await new Promise((resolve, reject) => {
@@ -556,6 +589,63 @@ export function createBrowserTreeAgent(pack) {
                 }
                 throw err && err.status ? new Error(`LLM ${err.message.slice(0, 170)}`) : err;
             }
+        }
+    }
+
+    async function refreshLibrarianNotes({ tolerateError = false } = {}) {
+        if (typeof adapters.memoryStore?.load === 'function') {
+            try {
+                librarianNotes = normalizeLibrarianMemoryInBrowser(await adapters.memoryStore.load());
+                pack.librarianMemory = librarianNotes;
+            } catch (err) {
+                if (!tolerateError) throw err;
+            }
+            return librarianNotes;
+        }
+        if (typeof indexedDB !== 'undefined') {
+            try {
+                const { idbGetLibrarianMemory } = await getBrowserStorage();
+                librarianNotes = await idbGetLibrarianMemory(corpusId);
+                pack.librarianMemory = librarianNotes;
+            } catch (err) {
+                if (!tolerateError) throw err;
+                librarianNotes = Array.isArray(pack.librarianMemory) ? pack.librarianMemory : librarianNotes;
+            }
+        }
+        return librarianNotes;
+    }
+
+    async function persistMemoryAfterSearch({ parsedMemoryNote, guide, scenes, outlines = [], matchedNotes = [], usedNodeIds = null, forcedFinal = false, disableMemoryWrite = false }) {
+        if (!scenes.length || disableMemoryWrite) return null;
+        try {
+            const candidate = deriveLibrarianNoteInBrowser({
+                parsedMemoryNote,
+                guide,
+                scenes,
+                outlines: outlines.map((o) => ({ ...o, order: o.order ?? arcMap.get(o.arc_id)?.order ?? null })),
+                forcedFinal,
+            });
+            if (!candidate) return null;
+            const refSet = usedNodeIds || new Set(scenes.map((s) => s.node_id));
+            const usedMatchedIds = matchedNotes
+                .filter((n) => (n.refs || []).some((r) => refSet.has(r.node_id)))
+                .map((n) => n.id);
+            const baseNotes = typeof adapters.memoryStore?.load === 'function'
+                ? normalizeLibrarianMemoryInBrowser(await adapters.memoryStore.load())
+                : librarianNotes;
+            const memRes = recordLibrarianNoteInBrowser(baseNotes, candidate, { matchedIds: usedMatchedIds });
+            if (typeof adapters.memoryStore?.save === 'function') {
+                const savedList = await adapters.memoryStore.save(memRes.notes);
+                librarianNotes = Array.isArray(savedList) ? savedList : memRes.notes;
+                pack.librarianMemory = librarianNotes;
+            } else {
+                librarianNotes = memRes.notes;
+                pack.librarianMemory = librarianNotes;
+                getBrowserStorage().then((s) => s.persistLibrarianMemory(corpusId, librarianNotes)).catch(() => {});
+            }
+            return memRes.saved;
+        } catch (_) {
+            return null;
         }
     }
 
@@ -598,12 +688,7 @@ export function createBrowserTreeAgent(pack) {
         }
 
         // Load librarian memory & match hints (update outer closure variable, never shadow)
-        try {
-            librarianNotes = await idbGetLibrarianMemory(corpusId);
-            pack.librarianMemory = librarianNotes;
-        } catch (_) {
-            librarianNotes = Array.isArray(pack.librarianMemory) ? pack.librarianMemory : librarianNotes;
-        }
+        await refreshLibrarianNotes({ tolerateError: true });
         const primaryQuery = onDemand || query;
         const recentSnippet = recentChat
             .slice(-3)
@@ -924,13 +1009,14 @@ export function createBrowserTreeAgent(pack) {
                 corpus_name: corpusConfig.name,
                 retrieval_mode: 'low-cost',
                 max_order: maxOrder,
+                used_fallback: false,
                 skip: true,
                 reason: '无匹配候选目录',
                 took_ms: Date.now() - t0,
                 turns: 0,
                 trace,
                 steps,
-                traversal: { series_listed: false, listed_arcs: [], expanded_arcs: [], read_scenes: [], selected_nodes: [], greps: [] },
+                traversal: { series_listed: false, listed_arcs: [], expanded_arcs: [], read_scenes: [], raw_selected_nodes: [], selected_nodes: [], selected_arcs: [], fallback_hits: [], greps: [] },
                 prompts: { system: '', user: '' },
                 raw_answer: '',
                 usage: { prompt: 0, completion: 0 },
@@ -938,6 +1024,8 @@ export function createBrowserTreeAgent(pack) {
                 guide: '',
                 scenes: [],
                 outlines: [],
+                chunks: [],
+                profiles: [],
                 relations: [],
                 librarian_memory: { matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })), saved: null },
             };
@@ -993,6 +1081,7 @@ export function createBrowserTreeAgent(pack) {
             `【本轮用户输入】\n${query || onDemand}\n\n` +
             `【${feedFullText ? '候选完整原文' : '候选目录书腰'}（仅可从中挑选 node_id）】\n${candBlock}`;
 
+        const tReq = Date.now();
         const res = await callChat({
             base: apiCfg.chatBase,
             key: apiCfg.chatKey,
@@ -1004,15 +1093,27 @@ export function createBrowserTreeAgent(pack) {
             tools: null,
             maxTokens: apiCfg.maxTokens,
             temperature: apiCfg.temperature,
-            reasoningEffort: apiCfg.reasoningEffort,
+            reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
             stream: apiCfg.llmStream !== false,
             onDelta: typeof onProgress === 'function' ? (d) => onProgress({ turn: 1, ...d }) : null,
             signal,
         });
+        const reqMs = Date.now() - tReq;
 
-        const rawAnswer = String(res?.choices?.[0]?.message?.content || res?.message?.content || '').trim();
+        const msg = res?.choices?.[0]?.message || res?.message || {};
+        const rawAnswer = String(msg.content || '').trim();
+        const reasoning = String(msg.reasoning_content || msg.reasoning || '').trim();
         const promptTokens = Number(res?.usage?.prompt_tokens) || 0;
         const completionTokens = Number(res?.usage?.completion_tokens) || 0;
+        steps.push({
+            turn: 1,
+            kind: 'final',
+            llm_ms: reqMs,
+            tool_ms: 0,
+            usage: { prompt: promptTokens, completion: completionTokens },
+            reasoning,
+            calls: [],
+        });
         const parsed = extractJsonObject(rawAnswer) || {};
         const allowedIds = new Set(candidates.map((c) => c.node_id));
         const pickedIds = Array.isArray(parsed.scene_node_ids)
@@ -1048,6 +1149,7 @@ export function createBrowserTreeAgent(pack) {
                         arc_id: rec.arc_id || key,
                         title: rec.arc_title || arcObj.title || rec.title,
                         category: rec.series || arcObj.series || arcObj.category || '',
+                        order: arcObj.order ?? null,
                         description: String(arcObj.description || arcObj.summary || '').slice(0, 140),
                         lines: [],
                     });
@@ -1058,7 +1160,9 @@ export function createBrowserTreeAgent(pack) {
                 finalOutlines.push({
                     arc_id: o.arc_id,
                     title: o.title,
+                    series: o.category,
                     category: o.category,
+                    order: o.order,
                     scene_count: o.lines.length,
                     description: o.description,
                     outline_text: o.lines.join('\n'),
@@ -1068,27 +1172,15 @@ export function createBrowserTreeAgent(pack) {
         const guide = shouldSkip ? '' : String(parsed.guide || '').trim();
         const reason = shouldSkip ? String(parsed.reason || '本轮无需翻查原著').trim() : '';
 
-        let savedMemory = null;
-        if (finalScenes.length > 0) {
-            try {
-                const candidate = deriveLibrarianNoteInBrowser(
-                    { query: onDemand || query, sceneAnchor: payload.sceneAnchor },
-                    { guide, scenes: finalScenes },
-                    corpusConfig
-                );
-                if (candidate) {
-                    const readSet = new Set(finalScenes.map((s) => s.node_id));
-                    const usedMatchedIds = matchedNotes
-                        .filter((n) => (n.refs || []).some((r) => readSet.has(r.node_id)))
-                        .map((n) => n.id);
-                    const memRes = recordLibrarianNoteInBrowser(librarianNotes, candidate, { matchedIds: usedMatchedIds });
-                    librarianNotes = memRes.notes;
-                    pack.librarianMemory = librarianNotes;
-                    savedMemory = memRes.saved;
-                    persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
-                }
-            } catch (_) {}
-        }
+        const savedMemory = await persistMemoryAfterSearch({
+            parsedMemoryNote: parsed?.memory_note,
+            guide,
+            scenes: finalScenes,
+            outlines: finalOutlines,
+            matchedNotes,
+            forcedFinal: false,
+            disableMemoryWrite: Boolean(payload.disableMemoryWrite),
+        });
 
         return {
             ok: true,
@@ -1096,6 +1188,7 @@ export function createBrowserTreeAgent(pack) {
             corpus_name: corpusConfig.name,
             retrieval_mode: 'low-cost',
             max_order: maxOrder,
+            used_fallback: false,
             skip: !finalScenes.length && !finalOutlines.length && !guide,
             reason: !finalScenes.length && !finalOutlines.length && !guide ? (reason || '无命中片段') : '',
             took_ms: Date.now() - t0,
@@ -1107,7 +1200,10 @@ export function createBrowserTreeAgent(pack) {
                 listed_arcs: [...new Set(candidates.map((c) => c.arc_id).filter(Boolean))],
                 expanded_arcs: [...new Set([...finalScenes, ...finalOutlines].map((s) => s.arc_id).filter(Boolean))],
                 read_scenes: finalScenes.map((s) => s.node_id),
-                selected_nodes: [...new Set([...finalScenes.map((s) => s.node_id), ...finalOutlines.map((o) => o.node_id)])],
+                raw_selected_nodes: [...pickedIds, ...outlineIds],
+                selected_nodes: [...new Set([...finalScenes.map((s) => s.node_id), ...outlineIds])],
+                selected_arcs: finalOutlines.map((o) => o.arc_id),
+                fallback_hits: [],
                 greps: grepQueryTerms ? [grepQueryTerms] : [],
             },
             prompts: { system: sysPrompt, user: userPrompt },
@@ -1117,6 +1213,8 @@ export function createBrowserTreeAgent(pack) {
             guide,
             scenes: finalScenes,
             outlines: finalOutlines,
+            chunks: [],
+            profiles: [],
             relations: [],
             librarian_memory: {
                 matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits })),
@@ -1167,7 +1265,7 @@ export function createBrowserTreeAgent(pack) {
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
-                const g = grepScenes(gq, { maxOrder, limit: 15, sortBy: 'relevance' });
+                const g = grepScenes(gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
                     fastGrepMap.set(h.node_id, h);
@@ -1357,14 +1455,22 @@ export function createBrowserTreeAgent(pack) {
 
     async function search(payload, apiCfg, { onProgress = null, signal = null } = {}) {
         const t0 = Date.now();
+        if (typeof adapters.validateSearchPayload === 'function') {
+            adapters.validateSearchPayload(payload);
+        }
+        const query = String(payload.query || '').trim();
+        const onDemand = String(payload.onDemand || '').trim();
+        const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
         const maxOrder = resolveMaxOrder(payload.maxOrder);
         const maxTurns = Math.min(Math.max(Number(payload.maxTurns) || 8, 2), 12);
         const rawMaxScenes = Number(payload.maxScenes);
         const maxScenes = rawMaxScenes > 0 ? Math.min(rawMaxScenes, 12) : 10;
+        const rawMaxChars = Number(payload.maxChars);
+        const maxChars = Number.isFinite(rawMaxChars) && rawMaxChars > 0 ? Math.round(rawMaxChars) : null;
         const pov = String(payload.sceneAnchor?.pov || payload.pov || '').trim();
 
         if (!apiCfg?.chatBase || !apiCfg?.chatKey) {
-            throw new Error('内置免服务端模式需要先在下方「旁路推理 Agent 模型配置」填写 API Base URL 与 API Key');
+            throw new Error(adapters.missingAuthError || '内置免服务端模式需要先在下方「旁路推理 Agent 模型配置」填写 API Base URL 与 API Key');
         }
 
         const visibleArcs = (indexData.arcs || [])
@@ -1382,6 +1488,8 @@ export function createBrowserTreeAgent(pack) {
         const visibleSeriesList = buildSeriesListFromVisible(visibleArcs, maxOrder);
 
         const hasSeriesTool = visibleSeriesList.length >= 2;
+        const fallbackSearchFn = typeof adapters.fallbackSearchFn === 'function' ? adapters.fallbackSearchFn : null;
+        const hasFallback = Boolean(fallbackSearchFn);
         const activeFastEngine = resolveFastEngine(apiCfg);
         const visibleCats = [...new Set(visibleArcs.map((x) => x.arc.category).filter(Boolean))];
         const visibleTones = [...new Set(visibleArcs.flatMap((x) => x.arc.tone_tags || []).filter(Boolean))];
@@ -1391,15 +1499,16 @@ export function createBrowserTreeAgent(pack) {
             seriesList: visibleSeriesList,
             toneTags: visibleTones,
             hasSeriesTool,
-            hasFallback: false,
+            hasFallback,
             fastEngine: activeFastEngine,
             retrievalLimits: apiCfg.retrievalLimits,
         });
 
         const queryCtx = [
-            payload.query,
-            payload.onDemand,
-            ...(Array.isArray(payload.recentChat) ? payload.recentChat.map((m) => m?.text) : []),
+            query,
+            onDemand,
+            pov,
+            ...recentChat.map((m) => m?.text),
             ...(Array.isArray(payload.messages) ? payload.messages.map((m) => m?.content) : []),
         ].filter(Boolean).join('\n');
 
@@ -1408,12 +1517,12 @@ export function createBrowserTreeAgent(pack) {
             stats,
             categories: visibleCats,
             toneTags: visibleTones,
-            onDemand: Boolean(payload.onDemand),
+            onDemand: Boolean(onDemand),
             maxScenes,
-            maxChars: payload.maxChars || null,
+            maxChars,
             maxOrder,
             hasSeriesTool,
-            hasFallback: false,
+            hasFallback,
             visibleArcsCount: visibleArcs.length,
             queryContext: queryCtx,
             fastEngine: activeFastEngine,
@@ -1421,13 +1530,11 @@ export function createBrowserTreeAgent(pack) {
             customRetrievalPrompt: apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
         });
 
-        if (typeof indexedDB !== 'undefined') {
-            librarianNotes = await idbGetLibrarianMemory(corpusId);
-        }
+        await refreshLibrarianNotes({ tolerateError: true });
         const memoryQueryCtx = [
-            payload.query,
-            payload.onDemand,
-            ...(Array.isArray(payload.recentChat) ? payload.recentChat.slice(-2).map((m) => m?.text) : []),
+            query,
+            onDemand,
+            ...recentChat.slice(-2).map((m) => m?.text),
         ].filter(Boolean).join('\n');
         const matchedNotes = matchLibrarianNotesInBrowser(librarianNotes, memoryQueryCtx, {
             expandAliases,
@@ -1436,35 +1543,49 @@ export function createBrowserTreeAgent(pack) {
         });
         const librarianHints = formatLibrarianHintsInBrowser(matchedNotes);
 
-        const userParts = [];
-        const anchorBits = [];
-        if (payload.sceneAnchor?.charName) anchorBits.push(`当前角色：${payload.sceneAnchor.charName} | 用户：${payload.sceneAnchor.userName || '旅人'}`);
-        if (pov) anchorBits.push(`检索视角(POV)：${pov}`);
-        if (anchorBits.length) userParts.push(anchorBits.join(' | '));
-        const sessionRecall = normalizeSessionRecall(payload.sessionRecall);
-        if (sessionRecall.length) userParts.push(`【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解对话里的指代，不要据此去原作里找本局独有的事件）\n${sessionRecall.join('\n')}`);
-        if (librarianHints) userParts.push(librarianHints);
-        if (Array.isArray(payload.recentChat) && payload.recentChat.length) {
-            const cleanLines = payload.recentChat
-                .map((m) => {
-                    const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '');
-                    return txt ? `[${m.name || m.role}]: ${txt}` : '';
-                })
-                .filter(Boolean);
-            if (cleanLines.length) {
-                userParts.push(`【最近对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n` + cleanLines.join('\n'));
+        let userPromptText;
+        if (typeof adapters.buildUserMessage === 'function') {
+            userPromptText = adapters.buildUserMessage({
+                query,
+                recentChat,
+                sceneAnchor: { ...(payload.sceneAnchor || {}), pov },
+                sessionRecall: payload.sessionRecall,
+                librarianHints,
+                onDemand,
+                corpusConfig,
+                maxOrder,
+            });
+        } else {
+            const userParts = [];
+            const anchorBits = [];
+            if (payload.sceneAnchor?.charName) anchorBits.push(`当前角色：${payload.sceneAnchor.charName} | 用户：${payload.sceneAnchor.userName || '旅人'}`);
+            if (pov) anchorBits.push(`检索视角(POV)：${pov}`);
+            if (anchorBits.length) userParts.push(anchorBits.join(' | '));
+            const sessionRecall = normalizeSessionRecall(payload.sessionRecall);
+            if (sessionRecall.length) userParts.push(`【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解对话里的指代，不要据此去原作里找本局独有的事件）\n${sessionRecall.join('\n')}`);
+            if (librarianHints) userParts.push(librarianHints);
+            if (recentChat.length) {
+                const cleanLines = recentChat
+                    .map((m) => {
+                        const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '');
+                        return txt ? `[${m.name || m.role}]: ${txt}` : '';
+                    })
+                    .filter(Boolean);
+                if (cleanLines.length) {
+                    userParts.push(`【最近对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n` + cleanLines.join('\n'));
+                }
             }
+            if (onDemand) userParts.push(`【显式检索】\n${onDemand}`);
+            if (query) userParts.push(`【当前输入】\n${query}`);
+            userPromptText = userParts.join('\n\n');
         }
-        if (payload.onDemand) userParts.push(`【显式检索】\n${payload.onDemand}`);
-        if (payload.query) userParts.push(`【当前输入】\n${payload.query}`);
-
-        const userPromptText = userParts.join('\n\n');
         const messages = [
             { role: 'system', content: sysPrompt },
             { role: 'user', content: userPromptText },
         ];
 
         const readScenesMap = new Map();
+        const fallbackHitsMap = new Map();
         const trace = [];
         const steps = [];
         const listedArcsSet = new Set();
@@ -1491,6 +1612,22 @@ export function createBrowserTreeAgent(pack) {
                 const ch = String(args?.character || '').toLowerCase();
                 const kw = String(args?.keyword || '').toLowerCase();
                 const tone = String(args?.tone || '').trim().toLowerCase();
+                const autoThreshold = corpusConfig.hierarchy?.auto_series_threshold || 250;
+                if (!ser && !cat && !ch && !kw && !tone && visibleArcs.length > autoThreshold && visibleSeriesList.length >= 2) {
+                    const lines = [
+                        `[目录规模提示] 当前可见篇章共 ${visibleArcs.length} 卷，超过首轮直铺阈值 (${autoThreshold})，已自动折叠为 Level-0 分部概览。请传 series、character、keyword 或 tone 参数调用 list_story_arcs 细查，或直接调用 grep_scenes：`,
+                        ...visibleSeriesList.map((s) => {
+                            const range = s.min_order !== null && s.min_order !== undefined ? ` | 序:${s.min_order}~${s.max_order}` : '';
+                            const sumStr = s.summary ? ` | 简介:${s.summary}` : '';
+                            return `- [${s.series}] ${s.arcs}卷 ${s.scenes}幕 (${formatCharCount(s.total_chars)})${range}${sumStr}`;
+                        }),
+                    ];
+                    return {
+                        text: lines.join('\n'),
+                        summary: `篇章数 ${visibleArcs.length} > ${autoThreshold}，折叠为 ${visibleSeriesList.length} 个分部概览`,
+                        meta: { folded: true, count: visibleSeriesList.length },
+                    };
+                }
                 const chTerms = ch ? expandAliases(ch).map((x) => x.toLowerCase()) : [];
                 const kwTerms = kw ? expandAliases(kw).map((x) => x.toLowerCase()) : [];
                 const arcMatchesTerms = (arc, scenes, terms) => {
@@ -1600,6 +1737,7 @@ export function createBrowserTreeAgent(pack) {
                 const nodeIds = [];
                 const arcIds = [];
                 const seenReadIds = new Set();
+                let blockedCount = 0;
                 for (const sid of ids) {
                     let realId = sid;
                     let sm = sceneMetaMap.get(realId);
@@ -1620,8 +1758,19 @@ export function createBrowserTreeAgent(pack) {
                             continue;
                         }
                     }
-                    if (!sm || !raw || !isOrderAllowed(sm.effective_order, maxOrder)) continue;
-                    if (seenReadIds.has(realId)) continue;
+                    if (!raw || seenReadIds.has(realId)) continue;
+                    if (!sm) {
+                        if (maxOrder !== null) {
+                            blockedCount += 1;
+                            out.push({ node_id: realId, error: 'blocked by spoiler gate' });
+                        }
+                        continue;
+                    }
+                    if (!isOrderAllowed(sm.effective_order, maxOrder)) {
+                        blockedCount += 1;
+                        out.push({ node_id: realId, error: 'blocked by spoiler gate' });
+                        continue;
+                    }
                     seenReadIds.add(realId);
                     const cleanText = stripMarkup(raw.text);
                     const { text: bodyText, focused } = extractFocus(cleanText);
@@ -1629,10 +1778,14 @@ export function createBrowserTreeAgent(pack) {
                         node_id: realId,
                         arc_id: sm.arc_id,
                         arc_title: sm.arc_title,
+                        series: sm.arc_series || '',
                         category: sm.arc_category,
+                        group: raw.group,
                         title: sm.title || sm.group_title,
                         order: sm.effective_order,
+                        tone_tags: sm.effective_tones || [],
                         chars: cleanText.length,
+                        characters: sm.arc_characters || [],
                         ...(focused ? { focused: true } : {}),
                         text: bodyText,
                     };
@@ -1644,14 +1797,15 @@ export function createBrowserTreeAgent(pack) {
                 }
                 return {
                     text: JSON.stringify(out),
-                    summary: `精读 ${out.length} 幕原文`,
-                    meta: { arc_ids: arcIds, node_ids: nodeIds },
+                    summary: `精读 ${nodeIds.length} 幕原文${blockedCount ? `（拦截 ${blockedCount} 幕超进度片段）` : ''}`,
+                    meta: { arc_ids: arcIds, node_ids: nodeIds, ...(blockedCount ? { blocked: blockedCount } : {}) },
                 };
             }
             if (fnName === 'grep_scenes') {
                 const sortBy = String(args?.sort_by || 'relevance').trim().toLowerCase();
                 const offset = Math.max(0, Math.floor(Number(args?.offset) || 0));
-                const res = grepScenes(args?.query || '', { limit: 20, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
+                const limit = args?.limit ? Math.min(Math.max(Number(args.limit) || 20, 1), 100) : 20;
+                const res = grepScenes(args?.query || '', { limit, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
                 const nodeIds = res.hits.map((h) => h.node_id);
                 const arcIds = [...new Set(res.hits.map((h) => h.arc_id))];
                 arcIds.forEach((id) => listedArcsSet.add(id));
@@ -1720,6 +1874,21 @@ export function createBrowserTreeAgent(pack) {
                     meta: { arc_ids: arcIds, node_ids: nodeIds },
                 };
             }
+            if (fnName === 'fallback_search') {
+                const q = String(args?.query || '').trim();
+                if (!q || !fallbackSearchFn) {
+                    return { text: '[]', summary: '跳过（未启用混合检索通道）', meta: { count: 0, chunk_ids: [] } };
+                }
+                const hits = await fallbackSearchFn(q, apiCfg);
+                for (const h of hits) {
+                    fallbackHitsMap.set(String(h.id), h);
+                }
+                return {
+                    text: JSON.stringify(hits),
+                    summary: `混合检索 "${q}" 命中 ${hits.length} 条`,
+                    meta: { count: hits.length, chunk_ids: hits.map((h) => String(h.id)) },
+                };
+            }
             return { text: '[]', summary: '无输出', meta: {} };
         };
 
@@ -1749,10 +1918,10 @@ export function createBrowserTreeAgent(pack) {
                 signal,
             });
             const reqMs = Date.now() - tReq;
-            if (resp?.usage) {
-                promptTokens += Number(resp.usage.prompt_tokens) || 0;
-                completionTokens += Number(resp.usage.completion_tokens) || 0;
-            }
+            const turnPrompt = Number(resp?.usage?.prompt_tokens) || 0;
+            const turnCompletion = Number(resp?.usage?.completion_tokens) || 0;
+            promptTokens += turnPrompt;
+            completionTokens += turnCompletion;
             const msg = resp?.choices?.[0]?.message;
             if (!msg) throw new Error('模型返回为空');
             const reasoning = String(msg.reasoning_content || msg.reasoning || '').trim();
@@ -1765,6 +1934,7 @@ export function createBrowserTreeAgent(pack) {
                     kind: 'final',
                     llm_ms: reqMs,
                     tool_ms: 0,
+                    usage: { prompt: turnPrompt, completion: turnCompletion },
                     reasoning,
                     calls: [],
                 });
@@ -1797,6 +1967,7 @@ export function createBrowserTreeAgent(pack) {
                 kind: 'tools',
                 llm_ms: reqMs,
                 tool_ms: toolMs,
+                usage: { prompt: turnPrompt, completion: turnCompletion },
                 reasoning,
                 calls: stepCalls,
             });
@@ -1825,10 +1996,10 @@ export function createBrowserTreeAgent(pack) {
                 signal,
             });
             const finalMs = Date.now() - tFinal;
-            if (finalResp?.usage) {
-                promptTokens += Number(finalResp.usage.prompt_tokens) || 0;
-                completionTokens += Number(finalResp.usage.completion_tokens) || 0;
-            }
+            const fuPrompt = Number(finalResp?.usage?.prompt_tokens) || 0;
+            const fuCompletion = Number(finalResp?.usage?.completion_tokens) || 0;
+            promptTokens += fuPrompt;
+            completionTokens += fuCompletion;
             const fMsg = finalResp?.choices?.[0]?.message;
             const fReasoning = String(fMsg?.reasoning_content || fMsg?.reasoning || '').trim();
             rawAnswer = fMsg?.content || '';
@@ -1838,6 +2009,7 @@ export function createBrowserTreeAgent(pack) {
                 kind: 'final_forced',
                 llm_ms: finalMs,
                 tool_ms: 0,
+                usage: { prompt: fuPrompt, completion: fuCompletion },
                 reasoning: fReasoning,
                 calls: [],
             });
@@ -1849,20 +2021,27 @@ export function createBrowserTreeAgent(pack) {
             listed_arcs: [...listedArcsSet],
             expanded_arcs: [...expandedArcsSet],
             read_scenes: [...readNodesSet],
+            raw_selected_nodes: [],
             selected_nodes: [],
+            selected_arcs: [],
+            fallback_hits: [...fallbackHitsMap.keys()],
         };
         const basePrompts = {
             system: sysPrompt,
             user: userPromptText,
         };
-        if (parsed?.skip === true) {
+        const explicitlySkipped =
+            parsed?.skip === true ||
+            (trace.length === 0 && /^\s*NO_RECALL\s*$/i.test(String(rawAnswer || '').trim()));
+        if (explicitlySkipped) {
             return {
                 ok: true,
                 corpus_id: corpusId,
                 corpus_name: corpusConfig.name,
                 max_order: maxOrder,
+                used_fallback: false,
                 skip: true,
-                reason: parsed.reason || '无需检索',
+                reason: parsed?.reason || '无需检索',
                 took_ms,
                 turns: finalTurn,
                 trace,
@@ -1871,9 +2050,12 @@ export function createBrowserTreeAgent(pack) {
                 prompts: basePrompts,
                 raw_answer: rawAnswer,
                 usage: { prompt: promptTokens, completion: completionTokens },
+                timeline_note: '',
                 guide: '',
                 scenes: [],
                 outlines: [],
+                chunks: [],
+                profiles: [],
                 relations: [],
             };
         }
@@ -1881,7 +2063,8 @@ export function createBrowserTreeAgent(pack) {
         const wantedIds = Array.isArray(parsed?.selected_nodes)
             ? parsed.selected_nodes.map((rawId) => String(rawId || '').replace(/^(?:node_id=|node:)/i, '').split('|')[0].trim()).filter(Boolean)
             : [];
-        const finalScenes = [];
+        baseTraversal.raw_selected_nodes = wantedIds;
+        const orderedScenes = [];
         const pickedIds = new Set();
         const povTerms = pov ? expandAliases(pov) : [];
         const withPresent = (sc) => {
@@ -1905,33 +2088,74 @@ export function createBrowserTreeAgent(pack) {
                 node_id: id,
                 arc_id: sm.arc_id,
                 arc_title: sm.arc_title,
+                series: sm.arc_series || '',
                 category: sm.arc_category,
+                group: raw.group,
                 title: sm.title || sm.group_title,
                 order: sm.effective_order,
+                tone_tags: sm.effective_tones || [],
                 chars: cleanText.length,
+                characters: sm.arc_characters || [],
                 text: cleanText,
             };
         };
         for (const id of wantedIds) {
-            if (pickedIds.has(id) || finalScenes.length >= maxScenes) continue;
+            if (pickedIds.has(id) || orderedScenes.length >= maxScenes) continue;
             const sc = readScenesMap.get(id) || hydrateScene(id);
             if (sc) {
-                finalScenes.push(withPresent(sc));
+                orderedScenes.push(withPresent(sc));
                 pickedIds.add(id);
             }
         }
-        if (!finalScenes.length && readScenesMap.size > 0) {
+        if (!orderedScenes.length && readScenesMap.size > 0) {
             for (const [id, sc] of readScenesMap.entries()) {
-                if (finalScenes.length >= Math.min(3, maxScenes)) break;
+                if (orderedScenes.length >= Math.min(3, maxScenes)) break;
                 if (pickedIds.has(id)) continue;
-                finalScenes.push(withPresent(sc));
+                orderedScenes.push(withPresent(sc));
                 pickedIds.add(id);
             }
+        }
+        let charBudget = maxChars && Number(maxChars) > 0 ? Number(maxChars) : Infinity;
+        const finalScenes = [];
+        for (const sc of orderedScenes) {
+            if (finalScenes.length > 0 && Number.isFinite(charBudget) && charBudget <= 400) break;
+            let txt = sc.text;
+            if (Number.isFinite(charBudget) && txt.length > charBudget) {
+                const cut = txt.slice(0, charBudget);
+                const lastNl = cut.lastIndexOf('\n');
+                txt = (lastNl > 400 ? cut.slice(0, lastNl) : cut) + '\n…（后文略）';
+            }
+            if (Number.isFinite(charBudget)) charBudget -= txt.length;
+            finalScenes.push(txt === sc.text ? sc : { ...sc, chars: txt.length, text: txt });
         }
         baseTraversal.selected_nodes = finalScenes.map((s) => s.node_id);
 
-        // Do not inject unparsed raw LLM prose as a verified guide when JSON parsing fails.
-        const guide = parsed && typeof parsed.guide === 'string' ? parsed.guide.trim() : '';
+        const wantedChunks = Array.isArray(parsed?.selected_chunks) ? parsed.selected_chunks.map(String) : [];
+        const finalChunks = [];
+        const pickedChunkIds = new Set();
+        if (fallbackSearchFn) {
+            for (const id of wantedChunks) {
+                if (fallbackHitsMap.has(id) && !pickedChunkIds.has(id)) {
+                    finalChunks.push(fallbackHitsMap.get(id));
+                    pickedChunkIds.add(id);
+                }
+            }
+            for (const [id, ch] of fallbackHitsMap.entries()) {
+                if (finalChunks.length >= 4) break;
+                if (!pickedChunkIds.has(id)) {
+                    finalChunks.push(ch);
+                    pickedChunkIds.add(id);
+                }
+            }
+        }
+
+        // Browser mode omits unparsed raw LLM prose; Node adapter preserves legacy 600-char guide fallback.
+        const guide =
+            parsed && typeof parsed.guide === 'string'
+                ? parsed.guide.trim()
+                : adapters.allowProseGuideFallback
+                  ? String(rawAnswer || '').replace(/```[\s\S]*?```/g, '').trim().slice(0, 600)
+                  : '';
 
         // Only pass summaries of scenes actually read/interpreted by the model (not already in finalScenes), never dump unrelated arc filler
         const interpretedIds = new Set();
@@ -1976,44 +2200,37 @@ export function createBrowserTreeAgent(pack) {
             finalOutlines.push({
                 arc_id: found.arc.arc_id,
                 title: found.arc.title,
+                series: found.arc.series || '',
                 category: found.arc.category || '',
+                order: found.arc.order ?? null,
                 description: found.arc.description || '',
                 scene_count: relevantScenes.length || found.scenes.length,
+                total_chars: found.arc.total_chars || 0,
                 outline_text: outlineText,
             });
         }
-        let savedMemory = null;
+        baseTraversal.selected_arcs = finalOutlines.map((o) => o.arc_id);
+        const usedFallback = finalChunks.length > 0 || fallbackHitsMap.size > 0;
         const forcedFinal = steps.some((s) => s.kind === 'final_forced');
-        if (finalScenes.length > 0 && payload.disableMemoryWrite !== true) {
-            try {
-                const candidate = deriveLibrarianNoteInBrowser({
-                    parsedMemoryNote: parsed?.memory_note,
-                    guide,
-                    scenes: finalScenes,
-                    outlines: finalOutlines.map((o) => ({ ...o, order: arcMap.get(o.arc_id)?.order ?? null })),
-                    forcedFinal,
-                });
-                if (candidate) {
-                    const usedMatchedIds = matchedNotes
-                        .filter((n) => (n.refs || []).some((r) => readNodesSet.has(r.node_id)))
-                        .map((n) => n.id);
-                    const memRes = recordLibrarianNoteInBrowser(librarianNotes, candidate, {
-                        matchedIds: usedMatchedIds,
-                    });
-                    librarianNotes = memRes.notes;
-                    pack.librarianMemory = librarianNotes;
-                    savedMemory = memRes.saved;
-                    persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
-                }
-            } catch (_) {}
-        }
+        const savedMemory = await persistMemoryAfterSearch({
+            parsedMemoryNote: parsed?.memory_note,
+            guide,
+            scenes: finalScenes,
+            outlines: finalOutlines,
+            matchedNotes,
+            usedNodeIds: readNodesSet,
+            forcedFinal,
+            disableMemoryWrite: Boolean(payload.disableMemoryWrite),
+        });
+        const isSkipped = !finalScenes.length && !finalChunks.length && !finalOutlines.length && !guide;
         return {
             ok: true,
             corpus_id: corpusId,
             corpus_name: corpusConfig.name,
             max_order: maxOrder,
-            skip: !finalScenes.length && !finalOutlines.length && !guide,
-            reason: !finalScenes.length && !finalOutlines.length && !guide ? '无命中片段' : '',
+            used_fallback: usedFallback,
+            skip: isSkipped,
+            reason: isSkipped ? '无命中片段' : '',
             took_ms,
             turns: finalTurn,
             trace,
@@ -2026,6 +2243,8 @@ export function createBrowserTreeAgent(pack) {
             guide,
             scenes: finalScenes,
             outlines: finalOutlines,
+            chunks: finalChunks,
+            profiles: [],
             relations: [],
             librarian_memory: {
                 matched: matchedNotes.map((n) => ({ id: n.id, topic: n.topic, hits: n.hits, score: n._score })),
@@ -2050,7 +2269,12 @@ export function createBrowserTreeAgent(pack) {
             const res = applyLibrarianMemoryActionInBrowser(librarianNotes, actionPayload);
             librarianNotes = res.notes;
             pack.librarianMemory = librarianNotes;
-            await persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
+            if (typeof adapters.memoryStore?.save === 'function') {
+                await adapters.memoryStore.save(librarianNotes);
+            } else {
+                const { persistLibrarianMemory } = await getBrowserStorage();
+                await persistLibrarianMemory(corpusId, librarianNotes).catch(() => {});
+            }
             return { ok: true, corpus_id: corpusId, count: librarianNotes.length, changed: res.changed, notes: librarianNotes };
         },
         search,

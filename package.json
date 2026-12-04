@@ -29,6 +29,7 @@
     "test": "node scripts/verify.mjs --offline",
     "build:demo": "node scripts/create_demo_corpus.mjs",
     "build:releases": "node scripts/build_releases.mjs",
+    "sync:ui": "node scripts/sync_ui.mjs",
     "verify": "node scripts/verify.mjs"
   },
   "keywords": [
