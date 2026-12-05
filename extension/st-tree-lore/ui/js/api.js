@@ -1149,14 +1149,37 @@ export function setWorkshopUrl(url) {
   return getWorkshopUrl();
 }
 
-export async function fetchWorkshopRegistry(baseUrl = '') {
+const WORKSHOP_TOKEN_KEY = 'lorecodex_workshop_token';
+
+export function getWorkshopToken() {
+  try { return String(localStorage.getItem(WORKSHOP_TOKEN_KEY) || '').trim(); } catch (_) { return ''; }
+}
+
+export function setWorkshopToken(tok) {
+  const clean = String(tok || '').trim();
+  try {
+    if (!clean) localStorage.removeItem(WORKSHOP_TOKEN_KEY);
+    else localStorage.setItem(WORKSHOP_TOKEN_KEY, clean);
+  } catch (_) {}
+  return getWorkshopToken();
+}
+
+function workshopAuthHeaders(token = '') {
+  const t = String(token || getWorkshopToken()).trim();
+  return t ? { Authorization: `Bearer ${t}` } : {};
+}
+
+export async function fetchWorkshopRegistry(baseUrl = '', token = '') {
   const raw = String(baseUrl || getWorkshopUrl()).trim().replace(/\/+$/, '');
   if (!/^https?:\/\//i.test(raw)) {
     throw new Error('工坊订阅源地址必须以 http:// 或 https:// 开头');
   }
   const regUrl = raw.endsWith('.json') ? raw : `${raw}/registry.json`;
-  const res = await fetch(regUrl, { cache: 'no-store' });
-  if (!res.ok) throw new Error(`拉取工坊索引失败 (HTTP ${res.status})`);
+  const res = await fetch(regUrl, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (res.status === 401) {
+    throw new Error('需要 Discord 服务器成员验证：请先登录工坊网页，点击右上角头像复制「插件访问令牌」填入上方输入框');
+  }
+  if (!res.ok) throw new Error(`拉取工坊目录失败 (HTTP ${res.status})`);
   const data = await res.json();
   if (!data || !Array.isArray(data.packs)) {
     throw new Error('工坊订阅源格式无效（缺少 packs 列表）');
@@ -1173,10 +1196,33 @@ function bytesToBase64(uint8) {
   return btoa(bin);
 }
 
-export async function installWorkshopPackWithLocalSource({ packMeta, sourceFile, corpusId, name }) {
+export async function installWorkshopFullPack({ packMeta, corpusId, name, token = '' }) {
+  if (!packMeta?.download_url) throw new Error('该工坊条目缺少下载地址');
+  const res = await fetch(packMeta.download_url, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (res.status === 401) throw new Error('访问令牌无效或已过期，请重新登录工坊网页复制个人令牌');
+  if (!res.ok) throw new Error(`下载完整书包失败 (HTTP ${res.status})`);
+  const packBytes = new Uint8Array(await res.arrayBuffer());
+  const slug = String(corpusId || packMeta.slug || packMeta.id || 'workshop-book')
+    .replace(/[^a-z0-9_-]+/gi, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48) || 'workshop-book';
+
+  return importCorpus({
+    kind: 'novel',
+    corpusId: slug,
+    name: String(name || packMeta.title || slug).trim(),
+    filename: `${slug}.lorepack.json`,
+    contentBase64: bytesToBase64(packBytes),
+    cleanAds: false,
+    useLlm: false,
+  });
+}
+
+export async function installWorkshopPackWithLocalSource({ packMeta, sourceFile, corpusId, name, token = '' }) {
   if (!packMeta?.download_url) throw new Error('该工坊条目缺少下载地址');
   if (!sourceFile) throw new Error('请选择对应的本地原著文件 (.txt / .md / .epub)');
-  const idxRes = await fetch(packMeta.download_url, { cache: 'no-store' });
+  const idxRes = await fetch(packMeta.download_url, { cache: 'no-store', headers: workshopAuthHeaders(token) });
+  if (idxRes.status === 401) throw new Error('访问令牌无效或已过期，请重新登录工坊网页复制个人令牌');
   if (!idxRes.ok) throw new Error(`下载索引包失败 (HTTP ${idxRes.status})`);
   const idxBytes = new Uint8Array(await idxRes.arrayBuffer());
   const srcBytes = new Uint8Array(await sourceFile.arrayBuffer());

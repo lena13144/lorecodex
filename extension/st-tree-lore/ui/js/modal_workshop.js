@@ -4,7 +4,10 @@ import {
   fetchCorpora,
   getWorkshopUrl,
   setWorkshopUrl,
+  getWorkshopToken,
+  setWorkshopToken,
   fetchWorkshopRegistry,
+  installWorkshopFullPack,
   installWorkshopPackWithLocalSource,
 } from './api.js';
 import { getModalSeq, bindCloseButtons, closeModal, openDialog } from './modal_core.js';
@@ -124,14 +127,15 @@ export async function openWorkshopModal() {
     </div>
     <div class="modal-body" style="display:flex;flex-direction:column;gap:12px;">
       <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-        <input id="wsUrlInput" type="url" value="${esc(getWorkshopUrl())}" placeholder="https://workshop.lena114.cc.cd" style="flex:1;min-width:220px;" />
+        <input id="wsUrlInput" type="url" value="${esc(getWorkshopUrl())}" placeholder="https://workshop.lena114.cc.cd" style="flex:1;min-width:200px;" />
+        <input id="wsTokenInput" type="password" value="${esc(getWorkshopToken())}" placeholder="Discord 个人插件令牌 (lcws_...)" style="flex:1;min-width:190px;" />
         <button id="wsRefreshBtn" type="button" class="btn-sm btn-seal">刷新工坊</button>
-        <a id="wsOpenWebBtn" class="btn-sm" href="${esc(getWorkshopUrl())}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">打开工坊网页 / 上传 ↗</a>
+        <a id="wsOpenWebBtn" class="btn-sm" href="${esc(getWorkshopUrl())}" target="_blank" rel="noopener noreferrer" style="text-decoration:none;">打开工坊网页 / 登录 ↗</a>
       </div>
       <div style="padding:10px 12px;border:1px solid var(--rule);border-radius:var(--radius-sm);background:var(--surface-soft, rgba(128,128,128,0.05));font-size:12.5px;line-height:1.65;">
-        <div style="font-weight:600;margin-bottom:4px;">如何使用创意工坊（零 LLM 建库费）</div>
-        <div>① <b>找书用</b>：在下方选书点「搭配原著安装」，选择您自备的原著 <code>.txt / .md / .epub</code>，3 秒按章节与锚点无损合体；</div>
-        <div>② <b>分享书</b>：点右上角「打开工坊网页 / 上传」，把您已有的 <code>.lorepack.json</code> 或「导出仅索引 (.loreindex)」直接拖入网页即可（浏览器本地自动剥离正文，原著绝不上传）。</div>
+        <div style="font-weight:600;margin-bottom:4px;">如何使用创意工坊</div>
+        <div>① <b>验证登录</b>：点右上角「打开工坊网页 / 登录」通过 Discord 服务器成员验证，点击右上角头像复制个人令牌填入上方输入框；</div>
+        <div>② <b>一键安装</b>：完整包 <code>.lorepack.json</code> 直接点「一键安装」即可开玩；旧版 <code>.loreindex.json</code> 可点「搭配原著安装」。</div>
       </div>
       <input id="wsSearchInput" type="search" placeholder="筛选书名、作者或标签..." />
       <div id="wsListWrap" style="display:flex;flex-direction:column;gap:10px;max-height:54vh;overflow-y:auto;">
@@ -174,6 +178,7 @@ export async function openWorkshopModal() {
       const coverHtml = p.has_cover && p.cover_url
         ? `<img src="${esc(p.cover_url)}" alt="" style="width:50px;height:74px;object-fit:cover;border-radius:4px;flex-shrink:0;border:1px solid var(--rule);" />`
         : `<div style="width:50px;height:74px;border-radius:4px;flex-shrink:0;background:var(--accent-soft, rgba(160,120,60,0.14));display:flex;align-items:center;justify-content:center;font-weight:700;font-size:18px;color:var(--seal);">${esc(String(p.title || '典').slice(0, 1))}</div>`;
+      const isFull = Boolean(p.has_texts) || p.pack_format === 'lorecodex-pack-v1';
       return `
         <div class="lib-card" style="display:flex;gap:12px;align-items:center;padding:10px 12px;border:1px solid var(--rule);border-radius:var(--radius-sm);">
           ${coverHtml}
@@ -181,21 +186,53 @@ export async function openWorkshopModal() {
             <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
               <b style="font-size:13.5px;">${esc(p.title)}</b>
               <span class="pane-sub" style="margin:0;">${esc(p.author || '佚名')} · ${esc(p.category || '典籍')}</span>
+              <span class="lib-badge" style="font-size:11px;">${isFull ? '完整包' : '仅索引'}</span>
               <span class="lib-badge" style="font-size:11px;">LLM ${cov}%</span>
             </div>
             <div class="pane-sub" style="margin:0;">
-              ${Number(p.arcs_count) || 0} 章 / ${Number(p.scenes_count) || 0} 幕 · ${charsStr} · 索引 ${gzKb} KB · ${Number(p.downloads) || 0} 下载
+              ${Number(p.arcs_count) || 0} 章 / ${Number(p.scenes_count) || 0} 幕 · ${charsStr} · ${gzKb} KB · ${Number(p.downloads) || 0} 下载
             </div>
-            ${p.source_hint ? `<div class="pane-sub" style="margin:0;color:var(--ink-soft);">推荐原著：${esc(p.source_hint)}</div>` : ''}
+            ${p.source_hint ? `<div class="pane-sub" style="margin:0;color:var(--ink-soft);">备注：${esc(p.source_hint)}</div>` : ''}
           </div>
-          <button type="button" class="btn-sm btn-seal" data-ws-install="${esc(p.id)}" style="flex-shrink:0;">搭配原著安装</button>
+          <button type="button" class="btn-sm btn-seal" data-ws-install="${esc(p.id)}" data-ws-full="${isFull ? '1' : '0'}" style="flex-shrink:0;">${isFull ? '一键安装' : '搭配原著安装'}</button>
         </div>`;
     }).join('');
 
     wrap.querySelectorAll('[data-ws-install]').forEach((btn) => {
-      btn.addEventListener('click', () => {
+      btn.addEventListener('click', async () => {
         const target = allPacks.find((x) => x.id === btn.dataset.wsInstall);
-        if (!target || !srcInput) return;
+        if (!target) return;
+        if (btn.dataset.wsFull === '1') {
+          const cid = suggestCorpusId(target.slug || target.id, state.corpora.map((c) => c.id));
+          const tok = ($('#wsTokenInput')?.value || '').trim();
+          btn.disabled = true;
+          btn.textContent = '安装中...';
+          showToast(`正在从工坊一键下载并导入《${target.title}》...`, 'ok');
+          try {
+            const res = await installWorkshopFullPack({ packMeta: target, corpusId: cid, name: target.title, token: tok });
+            const jobId = res?.job?.id;
+            let finalJob = res?.job;
+            if (jobId && finalJob?.status === 'running') {
+              for (let i = 0; i < 60; i++) {
+                await new Promise((r) => setTimeout(r, 300));
+                try { const poll = await fetchJob(jobId); finalJob = poll?.job || finalJob; } catch (_) {}
+                if (finalJob.status === 'done' || finalJob.status === 'error') break;
+              }
+            }
+            if (finalJob?.status === 'error') throw new Error(finalJob.error || '导入失败');
+            showToast(`《${target.title}》一键安装入库成功！`, 'ok');
+            const listRes = await fetchCorpora();
+            state.corpora = listRes.corpora || [];
+            await actions.switchCorpus?.(cid);
+            if (seq === getModalSeq()) closeModal();
+          } catch (err) {
+            showToast('一键安装失败: ' + err.message, 'err');
+            btn.disabled = false;
+            btn.textContent = '一键安装';
+          }
+          return;
+        }
+        if (!srcInput) return;
         pendingPack = target;
         srcInput.value = '';
         srcInput.click();
@@ -250,12 +287,14 @@ export async function openWorkshopModal() {
   const loadRegistry = async () => {
     const wrap = $('#wsListWrap');
     const urlVal = ($('#wsUrlInput')?.value || '').trim();
+    const tokVal = ($('#wsTokenInput')?.value || '').trim();
     const saved = setWorkshopUrl(urlVal);
+    setWorkshopToken(tokVal);
     const openWeb = $('#wsOpenWebBtn');
     if (openWeb) openWeb.href = saved;
     if (wrap) wrap.innerHTML = '<div class="pane-sub">正在拉取创意工坊目录...</div>';
     try {
-      const reg = await fetchWorkshopRegistry(saved);
+      const reg = await fetchWorkshopRegistry(saved, tokVal);
       if (seq !== getModalSeq()) return;
       allPacks = reg.packs || [];
       renderPacks();
