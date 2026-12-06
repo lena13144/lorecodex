@@ -28,6 +28,12 @@ const STUB_EXTENSIONS = `
 export const extension_settings = globalThis.__lc.extension_settings;
 export function getContext() { return globalThis.__lc.context; }
 `;
+const STUB_WORLD_INFO = `
+export const selected_world_info = ['demo_wb'];
+export async function loadWorldInfo(name) {
+  return globalThis.__lc.worldbooks?.[name] || null;
+}
+`;
 const STUB_SLASH = 'export class SlashCommand { static fromProps(p) { return p; } }';
 const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject() {} }';
 const STUB_ENGINE = `
@@ -52,6 +58,9 @@ export const formatDurationZh = (ms) => ms + 'ms';
 export const normalizeBrowserStorageMode = (m) => (String(m || '').trim().toLowerCase() === 'st-files' ? 'st-files' : 'idb');
 export const setBrowserStorageMode = (m, opts = {}) => { globalThis.__lc.storageMode = normalizeBrowserStorageMode(m); globalThis.__lc.storageOpts = opts; return globalThis.__lc.storageMode; };
 export const normalizeCustomHeaders = (h) => (h && typeof h === 'object' && !Array.isArray(h) ? h : {});
+export { parseWorldbookJson as parseLoreSenseWorldbook } from './engine/loresense/worldbook_adapter.js';
+export { runSemanticWorldbookSearch, clearSwipeCache as clearLoreSenseSwipeCache } from './engine/loresense/retrieval_engine.js';
+export { packWorldbookEntries, formatPromptPayload as formatLoreSensePayload } from './engine/loresense/injector.js';
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id,
@@ -73,9 +82,11 @@ function buildFakeSt() {
   fs.writeFileSync(path.join(stRoot, 'package.json'), '{"type":"module"}');
   fs.writeFileSync(path.join(stRoot, 'script.js'), STUB_SCRIPT);
   fs.writeFileSync(path.join(stRoot, 'scripts', 'extensions.js'), STUB_EXTENSIONS);
+  fs.writeFileSync(path.join(stRoot, 'scripts', 'world-info.js'), STUB_WORLD_INFO);
   fs.writeFileSync(path.join(stRoot, 'scripts', 'slash-commands', 'SlashCommand.js'), STUB_SLASH);
   fs.writeFileSync(path.join(stRoot, 'scripts', 'slash-commands', 'SlashCommandParser.js'), STUB_PARSER);
   fs.copyFileSync(path.join(EXT_SRC, 'index.js'), path.join(extDir, 'index.js'));
+  fs.cpSync(path.join(EXT_SRC, 'engine', 'loresense'), path.join(extDir, 'engine', 'loresense'), { recursive: true });
   fs.writeFileSync(path.join(extDir, 'browser_engine.js'), STUB_ENGINE);
   return { stRoot, extIndex: path.join(extDir, 'index.js') };
 }
@@ -334,7 +345,40 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 1, 'a failed retrieval must not be cached');
     }
 
-    console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll reuses the last retrieval');
+    // 10) Parallel LoreSense semantic worldbook pipeline injects <loresense_worldbook> at Depth 3 and clears when disabled.
+    {
+      lc.worldbooks = {
+        demo_wb: {
+          entries: {
+            '0': { uid: 0, comment: '霜鸣刃', key: ['霜鸣刃'], content: '寒铁锻造的长剑，能斩断以太屏障。', constant: false, disable: false, order: 100 },
+          },
+        },
+      };
+      settings.loreSenseEnabled = true;
+      settings.loreSenseMode = 'local';
+      await run([userMsg('拔出霜鸣刃迎战！')]);
+      const lsPrompt = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(lsPrompt && lsPrompt.text.includes('霜鸣刃') && lsPrompt.depth === 3, 'LoreSense must inject matched worldbook entry at depth 3');
+      const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
+      assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
+      settings.loreSenseEnabled = false;
+      await run([userMsg('关掉世界书语义接管')]);
+      const clearedLs = lc.prompts.find((p) => p.tag === 'loresense_worldbook' && p.text === '');
+      assert(clearedLs, 'disabling loreSenseEnabled must clear previous <loresense_worldbook> injection');
+
+      // Error in LoreSense must clear previous injection rather than leaving stale entries behind.
+      settings.loreSenseEnabled = true;
+      await run([userMsg('再次拔出霜鸣刃！')]);
+      assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')));
+      const savedWb = lc.worldbooks;
+      lc.worldbooks = new Proxy({}, { get() { throw new Error('wb-read-fail'); } });
+      await run([userMsg('触发世界书读取异常')]);
+      lc.worldbooks = savedWb;
+      assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text === ''), 'error in LoreSense must clear stale injection');
+      settings.loreSenseEnabled = false;
+    }
+
+    console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll reuses the last retrieval; LoreSense parallel worldbook pipeline verified');
   } finally {
     fs.rmSync(stRoot, { recursive: true, force: true });
     delete globalThis.__lc;

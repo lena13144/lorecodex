@@ -11,12 +11,14 @@ const [
     { SlashCommand },
     { SlashCommandParser },
     engineMod,
+    worldInfoMod,
 ] = await Promise.all([
     import(new URL('script.js', stRootUrl).href),
     import(new URL('scripts/extensions.js', stRootUrl).href),
     import(new URL('scripts/slash-commands/SlashCommand.js', stRootUrl).href),
     import(new URL('scripts/slash-commands/SlashCommandParser.js', stRootUrl).href),
     import(new URL('browser_engine.js', import.meta.url).href),
+    import(new URL('scripts/world-info.js', stRootUrl).href).catch(() => null),
 ]);
 
 const {
@@ -46,10 +48,16 @@ const {
     normalizeBrowserStorageMode,
     normalizeCustomHeaders,
     resolveMaskedCustomHeaders,
+    parseLoreSenseWorldbook,
+    runSemanticWorldbookSearch,
+    clearLoreSenseSwipeCache,
+    packWorldbookEntries,
+    formatLoreSensePayload,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
 const PROMPT_TAG = 'lorecodex_context';
+const LORESENSE_PROMPT_TAG = 'loresense_worldbook';
 
 const defaultSettings = {
     enabled: true,
@@ -87,6 +95,8 @@ const defaultSettings = {
     customPriorityRule: '',
     charBindings: {},
     uiTheme: 'lamp',
+    loreSenseEnabled: false,
+    loreSenseMode: 'auto',
 };
 
 let corporaCache = [];
@@ -1085,11 +1095,144 @@ async function runLoreRetrieval(chat) {
     }
 }
 
+const LORESENSE_DEFAULT_DEPTH = 3;
+const LORESENSE_DEFAULT_MAX_CHARS = 16000;
+const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
+let loreSenseHadInjection = false;
+let lastLoreSenseSummary = '';
+
+function updateLoreSenseStatusText(text) {
+    lastLoreSenseSummary = text || '';
+    const el = $('#lorecodex_loresense_status');
+    if (el && el.length) el.text(lastLoreSenseSummary);
+}
+
+function clearLoreSenseInjection() {
+    if (!loreSenseHadInjection) return;
+    loreSenseHadInjection = false;
+    setExtensionPrompt(LORESENSE_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, LORESENSE_DEFAULT_DEPTH, false, extension_prompt_roles.SYSTEM);
+}
+
+async function loadActiveStWorldbookEntries(ctx) {
+    if (!worldInfoMod || typeof worldInfoMod.loadWorldInfo !== 'function' || typeof parseLoreSenseWorldbook !== 'function') {
+        return [];
+    }
+    const names = new Set();
+    if (Array.isArray(worldInfoMod.selected_world_info)) {
+        worldInfoMod.selected_world_info.forEach((n) => n && names.add(String(n)));
+    }
+    const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
+    if (charWorld) names.add(String(charWorld));
+    const entries = [];
+    for (const name of names) {
+        try {
+            const raw = await worldInfoMod.loadWorldInfo(name);
+            if (!raw) continue;
+            const parsed = parseLoreSenseWorldbook(raw, { bookId: `st:${name}`, bookName: name });
+            for (const e of parsed.entries || []) entries.push({ ...e, _bookSource: 'st' });
+        } catch (err) {
+            console.warn(`[LoreCodex/LoreSense] Failed loading ST World Info "${name}":`, err);
+        }
+    }
+    return entries;
+}
+
+async function runLoreSenseWorldbook(chat) {
+    const cfg = getSettings();
+    if (!cfg.loreSenseEnabled) {
+        clearLoreSenseInjection();
+        return;
+    }
+    if (typeof runSemanticWorldbookSearch !== 'function') return;
+
+    const ctx = getContext();
+    const chatId = String(ctx?.chatId || 'default');
+    try {
+        const entries = await loadActiveStWorldbookEntries(ctx);
+        if (!entries.length) {
+            clearLoreSenseInjection();
+            updateLoreSenseStatusText('未检测到激活的 ST 世界书');
+            return;
+        }
+
+        const stateKey = `loresense_state:${chatId}`;
+        const runtimeState = await idbGetMeta(stateKey, {});
+        const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+
+        const result = await runSemanticWorldbookSearch({
+            entries,
+            chatMessages: msgs,
+            runtimeState,
+            config: {
+                mode: cfg.loreSenseMode || 'auto',
+                vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
+                rerankBase: cfg.rerankBase || '',
+                rerankKey: cfg.rerankKey || '',
+                rerankModel: cfg.rerankModel || '',
+                decisionBase: cfg.decisionBase || '',
+                decisionKeys: cfg.decisionKeys || '',
+                decisionModel: cfg.decisionModel || '',
+                llmBase: cfg.chatBase || '',
+                llmKey: cfg.chatKey || '',
+                llmModel: cfg.chatModel || '',
+                maxTokens: cfg.maxTokens,
+                temperature: cfg.temperature,
+                reasoningEffort: cfg.reasoningEffort,
+                customHeaders: normalizeCustomHeaders(cfg.customHeaders),
+                retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
+            },
+            context: {
+                chatId,
+                charName: ctx?.name2 || '',
+                userName: ctx?.name1 || '',
+                sceneNote: ctx?.chatMetadata?.note_prompt || '',
+            },
+        });
+
+        // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
+        if (String(getContext()?.chatId || 'default') !== chatId) return;
+
+        if (result.nextRuntimeState) {
+            await idbSetMeta(stateKey, result.nextRuntimeState).catch(() => {});
+        }
+
+        if (result.skipped) {
+            clearLoreSenseInjection();
+            updateLoreSenseStatusText(`未触发 (${result.tookMs}ms · ${result.modeUsed})`);
+            return;
+        }
+
+        const packed = packWorldbookEntries({
+            pinned: result.pinned,
+            selected: result.selected,
+            maxTotalChars: LORESENSE_DEFAULT_MAX_CHARS,
+            includeConstantInInjection: 'local',
+        });
+        const formatted = formatLoreSensePayload(packed.injectedEntries, {
+            xmlTag: LORESENSE_PROMPT_TAG,
+            defaultDepth: LORESENSE_DEFAULT_DEPTH,
+        });
+        if (formatted.text) {
+            loreSenseHadInjection = true;
+            setExtensionPrompt(LORESENSE_PROMPT_TAG, formatted.text, extension_prompt_types.IN_CHAT, formatted.depth, false, extension_prompt_roles.SYSTEM);
+        } else {
+            clearLoreSenseInjection();
+        }
+        updateLoreSenseStatusText(`命中 ${result.selected.length} 条 (${result.tookMs}ms · ${result.modeUsed}${result.reused ? ' · 缓存' : ''})`);
+    } catch (err) {
+        console.warn('[LoreCodex/LoreSense]', err);
+        clearLoreSenseInjection();
+        updateLoreSenseStatusText(`检索异常已清空: ${err?.message || '未知错误'}`);
+    }
+}
+
 // ST generate_interceptor（见 manifest.json）：在用户消息写入之后、提示词组装之前执行，dry run 不会调用。
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
-    try { await runLoreRetrieval(chat); }
-    catch (e) { console.warn('[LoreCodex]', e); }
+    await Promise.allSettled([
+        runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
+        runLoreSenseWorldbook(chat),
+    ]);
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = { refreshCorpora: () => fetchCorporaAndHealth(getSettings()) };
@@ -1141,6 +1284,8 @@ jQuery(async () => {
 
     const syncUiFromCfg = () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
+        $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
+        $('#lorecodex_loresense_mode').val(cfg.loreSenseMode || 'auto');
         $('#lorecodex_corpus').val(cfg.corpus || '');
         const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -1326,6 +1471,8 @@ jQuery(async () => {
             try { activeRetrievalAbort.abort(); } catch (_) {}
         }
         clearInjection(cfg);
+        clearLoreSenseInjection();
+        clearLoreSenseSwipeCache?.();
         lastInjectionSnapshot = null;
         lastRetrievalCache = null;
         renderLastPreview(cfg);
@@ -1429,6 +1576,29 @@ jQuery(async () => {
         helpString: '在 SillyTavern 内全屏打开 LoreCodex 典籍与轨迹工作台：/loreui',
     }));
 
+    SlashCommandParser.addCommandObject(SlashCommand.fromProps({
+        name: 'loresense',
+        returns: 'LoreSense 世界书语义接管状态',
+        callback: async (_args, value) => {
+            const input = String(value || '').trim().toLowerCase();
+            if (input === 'clear') {
+                clearLoreSenseSwipeCache?.();
+                const chatId = String(getContext()?.chatId || 'default');
+                await idbSetMeta(`loresense_state:${chatId}`, { stickyMap: {}, cooldownMap: {}, mutedIds: [] }).catch(() => {});
+                return 'LoreSense 缓存与本局粘性/冷却状态已清空。';
+            }
+            if (input === 'on' || input === 'off') {
+                cfg.loreSenseEnabled = input === 'on';
+                saveSettingsDebounced();
+                syncUiFromCfg();
+                if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+                return `LoreSense 世界书语义接管已${cfg.loreSenseEnabled ? '启用' : '关闭'}。`;
+            }
+            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastLoreSenseSummary ? ' · ' + lastLoreSenseSummary : ''}`;
+        },
+        helpString: 'LoreSense 世界书语义接管：/loresense [on|off|clear]',
+    }));
+
     const syncConfigFromServer = async ({ overwriteExisting = false } = {}) => {
         if (cfg.localMode) {
             const localCfg = await idbGetMeta('local_api_config', null);
@@ -1497,6 +1667,27 @@ jQuery(async () => {
                 <div id="lorecodex_api_banner" class="lorecodex-api-banner" style="display:none;">
                     <span>尚未配置旁路模型 API</span>
                     <button type="button" id="lorecodex_go_api" class="lorecodex-ghost-btn sm">去配置</button>
+                </div>
+
+                <div id="lorecodex_loresense_box" class="lorecodex-sec">
+                    <div class="lorecodex-conn-bar">
+                        <span class="lorecodex-prog-title">世界书语义接管 (LoreSense)</span>
+                        <label class="lorecodex-switch" title="并行对 ST 激活的世界书做全量语义感知与防出戏门控（复用上方 API 配置）">
+                            <input id="lorecodex_loresense_enabled" type="checkbox" ${cfg.loreSenseEnabled ? 'checked' : ''} />
+                            <span class="lorecodex-switch-track"></span>
+                            <span class="lorecodex-switch-label">启用</span>
+                        </label>
+                    </div>
+                    <div class="lorecodex-row" style="flex-wrap:nowrap;">
+                        <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
+                            <option value="auto">自动（共用 API）</option>
+                            <option value="hybrid">Hybrid（Rerank+Decision）</option>
+                            <option value="rerank">仅 Rerank</option>
+                            <option value="decision">仅 Decision</option>
+                            <option value="local">纯本地（零 API）</option>
+                        </select>
+                    </div>
+                    <div id="lorecodex_loresense_status" class="lorecodex-prog-sub">复用 LoreCodex API 配置，@D3 注入保缓存</div>
                 </div>
 
                 <div id="lorecodex_last_preview" class="lorecodex-sec"></div>
@@ -1636,6 +1827,19 @@ jQuery(async () => {
         saveSettingsDebounced();
     });
 
+    $('#lorecodex_loresense_enabled').on('change', function () {
+        cfg.loreSenseEnabled = $(this).prop('checked');
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+        if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+    });
+
+    $('#lorecodex_loresense_mode').on('change', function () {
+        cfg.loreSenseMode = String($(this).val() || 'auto');
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+    });
+
     $('#lorecodex_theme_toggle').on('click', () => {
         cfg.uiTheme = cfg.uiTheme === 'paper' ? 'lamp' : 'paper';
         saveSettingsDebounced();
@@ -1754,6 +1958,7 @@ jQuery(async () => {
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');
             if (p.customPriorityRule !== undefined) cfg.customPriorityRule = String(p.customPriorityRule || '');
             saveSettingsDebounced();
+            clearLoreSenseSwipeCache?.();
             if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {
                 resolvedServerBase = '';
                 applyStorageMode(cfg);
