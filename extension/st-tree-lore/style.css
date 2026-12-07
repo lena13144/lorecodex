@@ -421,6 +421,94 @@
     margin-right: 4px;
 }
 
+.lorecodex-ls-item {
+    padding: 5px 8px;
+    border-radius: 5px;
+    border-left: 2px solid var(--lc-jade);
+    background: rgba(226, 215, 197, 0.04);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--lc-ink);
+}
+
+.lorecodex-ls-item.dropped {
+    border-left-color: var(--lc-ink-muted);
+    opacity: 0.78;
+}
+
+.lorecodex-ls-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+}
+
+.lorecodex-ls-title {
+    font-size: 11.5px;
+    font-weight: 500;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.lorecodex-ls-book {
+    color: var(--lc-ochre);
+    margin-right: 4px;
+    font-size: 10.5px;
+}
+
+.lorecodex-ls-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+}
+
+.lorecodex-ls-tag {
+    display: inline-block;
+    padding: 0 5px;
+    border-radius: 4px;
+    font-size: 10px;
+    line-height: 1.5;
+    border: 1px solid var(--lc-border);
+    background: rgba(226, 215, 197, 0.06);
+    color: var(--lc-ink-soft);
+}
+
+.lorecodex-ls-reason {
+    font-size: 10.5px;
+    color: var(--lc-ink-muted);
+    line-height: 1.35;
+    word-break: break-word;
+}
+
+.lorecodex-ls-warn {
+    font-size: 11px;
+    color: var(--lc-ochre);
+    line-height: 1.4;
+}
+
+.lorecodex-ls-subhead {
+    font-size: 11px;
+    color: var(--lc-ink-soft);
+    margin-top: 2px;
+}
+
+.lorecodex-ls-dropped {
+    margin-top: 2px;
+}
+
+.lorecodex-ls-dropped > summary {
+    cursor: pointer;
+    user-select: none;
+}
+
+.lorecodex-prog-sub.err {
+    color: var(--lc-seal);
+}
+
 .lorecodex-muted {
     font-size: 11.5px;
     color: var(--lc-ink-muted);

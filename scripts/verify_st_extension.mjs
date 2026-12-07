@@ -359,6 +359,9 @@ export async function testStExtension() {
       await run([userMsg('拔出霜鸣刃迎战！')]);
       const lsPrompt = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
       assert(lsPrompt && lsPrompt.text.includes('霜鸣刃') && lsPrompt.depth === 3, 'LoreSense must inject matched worldbook entry at depth 3');
+      const lsSnap = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
+      assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
       settings.loreSenseEnabled = false;

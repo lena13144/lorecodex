@@ -1136,13 +1136,140 @@ async function runLoreRetrieval(chat) {
 const LORESENSE_DEFAULT_DEPTH = 3;
 const LORESENSE_DEFAULT_MAX_CHARS = 16000;
 const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
+const LORESENSE_SOURCE_LABELS = {
+    keyword: '关键词',
+    semantic: '语义',
+    sticky: '粘性',
+    two_hop: '关联',
+    bm25: 'BM25',
+    constant: '常驻',
+};
 let loreSenseHadInjection = false;
-let lastLoreSenseSummary = '';
+let lastLoreSenseSnapshot = null;
 
-function updateLoreSenseStatusText(text) {
-    lastLoreSenseSummary = text || '';
-    const el = $('#lorecodex_loresense_status');
-    if (el && el.length) el.text(lastLoreSenseSummary);
+function formatLoreSenseScores(scores, fallbackScore) {
+    if (scores && typeof scores === 'object') {
+        const parts = [];
+        if (scores.vibe !== null && scores.vibe !== undefined) {
+            parts.push(`综合 ${Number(scores.trigger ?? fallbackScore ?? 0).toFixed(2)}`);
+            parts.push(`相关 ${Number(scores.rel ?? 0).toFixed(2)}`);
+            parts.push(`氛围 ${Number(scores.vibe).toFixed(2)}`);
+            if (scores.need !== null && scores.need !== undefined) {
+                parts.push(`需求 ${Number(scores.need).toFixed(2)}`);
+            }
+            return parts.join(' · ');
+        }
+        const s = scores.trigger ?? fallbackScore;
+        if (Number.isFinite(Number(s))) return `得分 ${Number(s).toFixed(2)}`;
+    }
+    return Number.isFinite(Number(fallbackScore)) ? `得分 ${Number(fallbackScore).toFixed(2)}` : '';
+}
+
+function summarizeLoreSenseItem(item, { multiBook = false } = {}) {
+    const entry = item?.entry || {};
+    const bookName = String(entry.bookName || item?.bookName || '').trim();
+    return {
+        id: String(item?.id ?? entry.id ?? ''),
+        title: String(item?.title || entry.title || entry.comment || item?.id || '未命名条目').trim(),
+        bookName: multiBook ? bookName : '',
+        chars: Number(entry.chars ?? (typeof entry.content === 'string' ? entry.content.length : 0)) || 0,
+        score: Number(item?.score ?? 0),
+        scores: item?.scores || null,
+        sources: Array.isArray(item?.sources) ? [...item.sources] : [],
+        matchedKeys: Array.isArray(item?.matchedKeys) ? [...item.matchedKeys] : [],
+        provenance: String(item?.provenance || ''),
+        reason: String(item?.reason || ''),
+    };
+}
+
+function renderLoreSenseItemRow(item, { dropped = false } = {}) {
+    const srcTags = (item.sources || [])
+        .map((s) => `<span class="lorecodex-ls-tag">${escHtml(LORESENSE_SOURCE_LABELS[s] || s)}</span>`)
+        .join('');
+    const scoreText = formatLoreSenseScores(item.scores, item.score);
+    const reasonText = item.reason || (item.matchedKeys?.length ? `关键词命中(${item.matchedKeys.slice(0, 3).join('/')})` : '');
+    const bookBadge = item.bookName ? `<span class="lorecodex-ls-book">[${escHtml(item.bookName)}]</span>` : '';
+    const detailParts = [reasonText, scoreText].filter(Boolean).join(' · ');
+    return `
+        <div class="lorecodex-ls-item${dropped ? ' dropped' : ''}">
+            <div class="lorecodex-ls-head">
+                <span class="lorecodex-ls-title">${bookBadge}${escHtml(item.title)}</span>
+                <span class="lorecodex-muted" style="flex-shrink:0;">${item.chars}字</span>
+            </div>
+            ${(srcTags || detailParts) ? `
+                <div class="lorecodex-ls-meta">
+                    ${srcTags}
+                    ${detailParts ? `<span class="lorecodex-ls-reason">${escHtml(detailParts)}</span>` : ''}
+                </div>
+            ` : ''}
+        </div>
+    `;
+}
+
+function renderLoreSensePreview() {
+    const box = $('#lorecodex_loresense_status');
+    if (!box || !box.length) return;
+    if (!lastLoreSenseSnapshot) {
+        box.html('<div class="lorecodex-prog-sub">复用 LoreCodex API 配置，@D3 注入保缓存</div>');
+        return;
+    }
+    const snap = lastLoreSenseSnapshot;
+    if (snap.messageOnly) {
+        box.html(`<div class="lorecodex-prog-sub${snap.error ? ' err' : ''}">${escHtml(snap.messageOnly)}</div>`);
+        return;
+    }
+    const selected = Array.isArray(snap.selected) ? snap.selected : [];
+    const overflowed = Array.isArray(snap.overflowed) ? snap.overflowed : [];
+    const dropped = Array.isArray(snap.dropped) ? snap.dropped : [];
+    const injectedCount = Number(snap.injectedCount ?? selected.length);
+    const statusPill = snap.skipped || selected.length === 0
+        ? `<span class="lorecodex-pill skip">未触发</span>`
+        : `<span class="lorecodex-pill ok">命中 ${selected.length} 条</span>${snap.reused ? '<span class="lorecodex-pill" title="同一对话轮次复用缓存">缓存</span>' : ''}`;
+    const metaRight = `${Number(snap.tookMs) || 0}ms · ${escHtml(snap.modeUsed || 'auto')}`;
+
+    const summaryBits = [];
+    if (Number.isFinite(snap.activeGreenEntries)) summaryBits.push(`扫描 ${snap.activeGreenEntries} 条绿灯`);
+    if (injectedCount > 0) summaryBits.push(`注入 ${injectedCount} 条 / ${Number(snap.totalChars) || 0} 字`);
+    if (snap.excludedCount > 0) summaryBits.push(`词法排除 ${snap.excludedCount} 条`);
+
+    const fallbackHtml = snap.fallbackNote
+        ? `<div class="lorecodex-ls-warn">${escHtml(snap.fallbackNote)}</div>`
+        : '';
+    const selectedHtml = selected.length
+        ? `<div class="lorecodex-preview-scenes">${selected.map((it) => renderLoreSenseItemRow(it)).join('')}</div>`
+        : `<div class="lorecodex-muted">${escHtml(snap.reason || '本轮无新触发条目')}</div>`;
+    const overflowHtml = overflowed.length
+        ? `<div class="lorecodex-ls-subhead">字数上限跳过 (${overflowed.length})</div><div class="lorecodex-preview-scenes">${overflowed.map((it) => renderLoreSenseItemRow({ ...it, reason: it.reason || '超出总字数上限' }, { dropped: true })).join('')}</div>`
+        : '';
+    const droppedHtml = dropped.length
+        ? `
+            <details class="lorecodex-ls-dropped">
+                <summary class="lorecodex-muted">查看未入选/拦截条目 (${dropped.length})</summary>
+                <div class="lorecodex-preview-scenes" style="margin-top:5px;">
+                    ${dropped.map((it) => renderLoreSenseItemRow(it, { dropped: true })).join('')}
+                </div>
+            </details>
+        `
+        : '';
+
+    box.html(`
+        <details class="lorecodex-last-details">
+            <summary class="lorecodex-last-summary">
+                <span class="lorecodex-row" style="gap:5px;flex-wrap:nowrap;min-width:0;">
+                    <span class="lorecodex-muted" style="flex-shrink:0;">世界书</span>
+                    ${statusPill}
+                </span>
+                <span class="lorecodex-muted" style="flex-shrink:0;">${metaRight}</span>
+            </summary>
+            <div class="lorecodex-last-body">
+                ${summaryBits.length ? `<div class="lorecodex-muted">${escHtml(summaryBits.join(' · '))}</div>` : ''}
+                ${fallbackHtml}
+                ${selectedHtml}
+                ${overflowHtml}
+                ${droppedHtml}
+            </div>
+        </details>
+    `);
 }
 
 function clearLoreSenseInjection() {
@@ -1189,7 +1316,8 @@ async function runLoreSenseWorldbook(chat) {
         const entries = await loadActiveStWorldbookEntries(ctx);
         if (!entries.length) {
             clearLoreSenseInjection();
-            updateLoreSenseStatusText('未检测到激活的 ST 世界书');
+            lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书' };
+            renderLoreSensePreview();
             return;
         }
 
@@ -1236,9 +1364,27 @@ async function runLoreSenseWorldbook(chat) {
             await idbSetMeta(stateKey, result.nextRuntimeState).catch(() => {});
         }
 
+        const bookNames = new Set(entries.map((e) => e.bookName).filter(Boolean));
+        const multiBook = bookNames.size > 1;
+
         if (result.skipped) {
             clearLoreSenseInjection();
-            updateLoreSenseStatusText(`未触发 (${result.tookMs}ms · ${result.modeUsed})`);
+            lastLoreSenseSnapshot = {
+                skipped: true,
+                reason: result.reason || '本轮无新触发条目',
+                modeUsed: result.modeUsed,
+                tookMs: result.tookMs,
+                reused: Boolean(result.reused),
+                activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+                excludedCount: result.trace?.excludedCount ?? 0,
+                fallbackNote: result.trace?.fallbackNote || '',
+                injectedCount: 0,
+                totalChars: 0,
+                selected: [],
+                overflowed: [],
+                dropped: (result.dropped || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+            };
+            renderLoreSensePreview();
             return;
         }
 
@@ -1258,11 +1404,31 @@ async function runLoreSenseWorldbook(chat) {
         } else {
             clearLoreSenseInjection();
         }
-        updateLoreSenseStatusText(`命中 ${result.selected.length} 条 (${result.tookMs}ms · ${result.modeUsed}${result.reused ? ' · 缓存' : ''})`);
+        lastLoreSenseSnapshot = {
+            skipped: false,
+            reason: result.reason || '',
+            modeUsed: result.modeUsed,
+            tookMs: result.tookMs,
+            reused: Boolean(result.reused),
+            activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+            excludedCount: result.trace?.excludedCount ?? 0,
+            fallbackNote: result.trace?.fallbackNote || '',
+            injectedCount: packed.injectedEntries.length,
+            totalChars: packed.totalChars,
+            selected: (result.selected || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+            overflowed: (packed.overflowedEntries || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+            dropped: (result.dropped || []).map((it) => summarizeLoreSenseItem(it, { multiBook })),
+        };
+        renderLoreSensePreview();
+        console.log(
+            `[LoreCodex/LoreSense] Selected ${lastLoreSenseSnapshot.selected.length}/${lastLoreSenseSnapshot.activeGreenEntries} entries (${result.tookMs}ms, mode=${result.modeUsed}${result.reused ? ', cached' : ''})`,
+            lastLoreSenseSnapshot,
+        );
     } catch (err) {
         console.warn('[LoreCodex/LoreSense]', err);
         clearLoreSenseInjection();
-        updateLoreSenseStatusText(`检索异常已清空: ${err?.message || '未知错误'}`);
+        lastLoreSenseSnapshot = { messageOnly: `检索异常已清空: ${err?.message || '未知错误'}`, error: true };
+        renderLoreSensePreview();
     }
 }
 
@@ -1275,7 +1441,10 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
     ]);
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
-globalThis.__loreCodexTestHooks = { refreshCorpora: () => fetchCorporaAndHealth(getSettings()) };
+globalThis.__loreCodexTestHooks = {
+    refreshCorpora: () => fetchCorporaAndHealth(getSettings()),
+    getLastLoreSenseSnapshot: () => lastLoreSenseSnapshot,
+};
 
 function getActiveCharKey() {
     const ctx = getContext();
@@ -1515,8 +1684,10 @@ jQuery(async () => {
         clearLoreSenseInjection();
         clearLoreSenseSwipeCache?.();
         lastInjectionSnapshot = null;
+        lastLoreSenseSnapshot = null;
         lastRetrievalCache = null;
         renderLastPreview(cfg);
+        renderLoreSensePreview();
         const charKey = getActiveCharKey();
         const b = charKey ? cfg.charBindings?.[charKey] : null;
         if (b) {
@@ -1728,7 +1899,7 @@ jQuery(async () => {
                             <option value="local">纯本地（零 API）</option>
                         </select>
                     </div>
-                    <div id="lorecodex_loresense_status" class="lorecodex-prog-sub">复用 LoreCodex API 配置，@D3 注入保缓存</div>
+                    <div id="lorecodex_loresense_status"></div>
                 </div>
 
                 <div id="lorecodex_last_preview" class="lorecodex-sec"></div>
@@ -1745,6 +1916,7 @@ jQuery(async () => {
     renderCorpusDropdown();
     syncUiFromCfg();
     renderLastPreview(cfg);
+    renderLoreSensePreview();
 
     const runLocalLlmUpgrade = async (targetCorpusId) => {
         const metaPack = localPacksMap.get(targetCorpusId);
