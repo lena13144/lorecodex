@@ -376,17 +376,31 @@ export async function testStExtension() {
       lc.worldbooks = savedWb;
       assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text === ''), 'error in LoreSense must clear stale injection');
 
-      // 11) Custom stripTags + built-in CJK tag stripping in both LoreCodex and LoreSense.
-      settings.stripTags = '<cot>, 思考';
+      // 11) Zero-config auto-cleaning (ST reasoning delimiters + keyword CoT/status tags) + custom stripTags override.
+      lc.context.powerUserSettings = { reasoning: { prefix: '【思考】', suffix: '【/思考】' } };
+      settings.stripTags = '';
       await run([
-        aiMsg('<内心>隐藏独白</内心><cot>模型思维链提到霜鸣刃</cot><思考>中文思考块</思考>她轻轻点了点头。'),
-        userMsg('<cot>用户侧隐藏块</cot>我们出发吧'),
+        aiMsg('【思考】酒馆原生定界符里提到霜鸣刃【/思考】<antThinking>Claude思考</antThinking><seed:think>Seed思考</seed:think><剧情推演>推演霜鸣刃</剧情推演><status_bar>HP:100</status_bar><正文>她轻轻点了点头。</正文>'),
+        userMsg('<思考过程>用户侧思考</思考过程>我们出发吧'),
+      ]);
+      assert.strictEqual(lc.payloads.length, 1, 'auto-clean search runs');
+      let sp = lc.payloads[0];
+      assert.strictEqual(sp.query, '我们出发吧', 'auto-clean strips CoT tag from user query');
+      assert.strictEqual(sp.recentChat[0].text, '她轻轻点了点头。', 'auto-clean strips ST reasoning delimiters and arbitrary CoT/status tags while preserving <正文>');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'auto-clean prevents LoreSense from matching keywords inside stripped CoT');
+
+      // Custom stripTags still strips uncommon tags that do not contain CoT keywords.
+      settings.stripTags = '<xyz>, 秘档';
+      await run([
+        aiMsg('<xyz>冷门隐藏块提到霜鸣刃</xyz><秘档>隐藏档案</秘档>窗外下起了雨。'),
+        userMsg('<xyz>隐藏</xyz>明天见'),
       ]);
       assert.strictEqual(lc.payloads.length, 1, 'custom stripTags search runs');
-      const sp = lc.payloads[0];
-      assert.strictEqual(sp.query, '我们出发吧', 'custom tag stripped from user query');
-      assert.strictEqual(sp.recentChat[0].text, '她轻轻点了点头。', 'built-in CJK tag and custom tags stripped from AI recentChat');
-      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags must prevent LoreSense from matching keywords inside stripped CoT');
+      sp = lc.payloads[0];
+      assert.strictEqual(sp.query, '明天见', 'custom tag stripped from user query');
+      assert.strictEqual(sp.recentChat[0].text, '窗外下起了雨。', 'custom tags stripped from AI recentChat');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags prevents LoreSense from matching keywords inside custom stripped tags');
+      delete lc.context.powerUserSettings;
       settings.stripTags = '';
       settings.loreSenseEnabled = false;
     }

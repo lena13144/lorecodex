@@ -612,6 +612,7 @@ export async function runSemanticWorldbookSearch({
         scanDepth: Number(config.scanDepth) || 2,
         turnMaxChars,
         stripTags: config.stripTags || '',
+        reasoningDelims: config.reasoningDelims || null,
     });
 
     const requestedMode = resolveEffectiveMode(config);

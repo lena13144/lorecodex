@@ -59,12 +59,15 @@ function fnv1a64Hex(text) {
 }
 
 const DEFAULT_STRIP_TAGS_RE =
-    /<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+    /<([^\s<>/"'=]*(?:think|thought|cot|reason|analy|scratchpad|monolog|inner_|plan|reflect|ooc|status|hud|panel|style|script|updatevar|tableedit|details|recall|supplement|bbi_image|source_reference|思考|思维|推理|推演|分析|构思|草稿|自检|内心|心里话|独白|幕后|状态栏|面板|变量)[^\s<>/"'=]*)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
 
-function stripTaggedBlocks(text, stripTags = '') {
-    let s = String(text ?? '')
-        .replace(DEFAULT_STRIP_TAGS_RE, '')
-        .replace(/<([a-z0-9_]+_source_reference)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');
+function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
+    let s = String(text ?? '');
+    if (reasoningDelims?.prefix && reasoningDelims?.suffix) {
+        const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`${esc(reasoningDelims.prefix)}[\\s\\S]*?${esc(reasoningDelims.suffix)}`, 'gi'), '');
+    }
+    s = s.replace(DEFAULT_STRIP_TAGS_RE, '');
     if (stripTags) {
         const names = [];
         const seen = new Set();
@@ -83,12 +86,12 @@ function stripTaggedBlocks(text, stripTags = '') {
     return s;
 }
 
-function normalizeMessage(msg, ctx, stripTags = '') {
+function normalizeMessage(msg, ctx, stripTags = '', reasoningDelims = null) {
     if (!msg || typeof msg !== 'object') return null;
     if (msg.is_system || msg.role === 'system') return null;
     const isUser = Boolean(msg.is_user || msg.role === 'user');
     const rawText = msg.mes ?? msg.content ?? msg.text ?? '';
-    const text = sanitizeSurrogates(stripTaggedBlocks(resolveReadOnlyMacros(String(rawText), ctx), stripTags))
+    const text = sanitizeSurrogates(stripTaggedBlocks(resolveReadOnlyMacros(String(rawText), ctx), stripTags, reasoningDelims))
         .replace(/\r\n?/g, '\n')
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
@@ -192,6 +195,7 @@ export function buildRpQuery(
         scanDepth = 2,
         turnMaxChars = 0,
         stripTags = '',
+        reasoningDelims = null,
     } = {}
 ) {
     const ctx = { charName: String(charName || ''), userName: String(userName || '') };
@@ -200,7 +204,7 @@ export function buildRpQuery(
     const turnCap = resolveOptionalLimit(turnMaxChars, Infinity);
 
     const normalized = (Array.isArray(chatMessages) ? chatMessages : [])
-        .map((m) => normalizeMessage(m, ctx, stripTags))
+        .map((m) => normalizeMessage(m, ctx, stripTags, reasoningDelims))
         .filter(Boolean);
 
     let latestUserText = '';

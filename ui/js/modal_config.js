@@ -1344,10 +1344,10 @@ export async function openStSettingsModal() {
           <input id="stPov" type="text" value="${esc(st.pov || '')}" placeholder="例如：主角名，缺席场景自动标注转述" />
         </div>
         <div class="fld-group">
-          <label class="fld">检索屏蔽标签（整块剔除，逗号分隔，可选）</label>
-          <input id="stStripTags" type="text" value="${esc(st.stripTags || '')}" placeholder="例如：cot, reasoning, analysis, 思考（内置已屏蔽 thinking/think/thought/内心 等）" />
+          <label class="fld">额外屏蔽标签（默认已自动清洗常见思维链/状态栏，冷门标签可在此补充）</label>
+          <input id="stStripTags" type="text" value="${esc(st.stripTags || '')}" placeholder="逗号分隔，例如：xyz, meta, log（留空即可自动清洗）" />
           <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
-            填写预设里思维链、状态栏等 XML 标签名（带不带尖括号均可），发送给检索模型前会连同标签内正文一起移除；同时作用于原著召回与 LoreSense 世界书。
+            已自动读取酒馆 Reasoning 思维链定界符，并自动剔除含 think/cot/reason/status/思考/推演/状态栏 等关键词的成对标签（保留 &lt;正文&gt;/&lt;content&gt; 等正文内容）；此处仅用于补充冷门代号标签。
           </div>
         </div>
         <div class="fld-group">

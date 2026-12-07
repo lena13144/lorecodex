@@ -298,6 +298,19 @@ function getSettings() {
     return extension_settings[MODULE_NAME];
 }
 
+const AUTO_STRIP_TAG_RE =
+    /<([^\s<>/"'=]*(?:think|thought|cot|reason|analy|scratchpad|monolog|inner_|plan|reflect|ooc|status|hud|panel|style|script|updatevar|tableedit|details|recall|supplement|bbi_image|source_reference|思考|思维|推理|推演|分析|构思|草稿|自检|内心|心里话|独白|幕后|状态栏|面板|变量)[^\s<>/"'=]*)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+
+function getStReasoningDelimiters() {
+    try {
+        const r = getContext()?.powerUserSettings?.reasoning;
+        const prefix = typeof r?.prefix === 'string' ? r.prefix.trim() : '';
+        const suffix = typeof r?.suffix === 'string' ? r.suffix.trim() : '';
+        if (prefix && suffix) return { prefix, suffix };
+    } catch (_) {}
+    return null;
+}
+
 function parseStripTags(raw) {
     if (!raw) return [];
     const seen = new Set();
@@ -313,14 +326,16 @@ function parseStripTags(raw) {
     return out;
 }
 
-function cleanMessage(mes, stripTags = '') {
+function cleanMessage(mes, stripTags = '', reasoningDelims = getStReasoningDelimiters()) {
     if (!mes) return '';
     let s = String(mes);
     const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
     if (taggedUser) s = taggedUser[1];
-    s = s
-        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '')
-        .replace(/<([a-z0-9_]+_source_reference)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');
+    if (reasoningDelims?.prefix && reasoningDelims?.suffix) {
+        const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        s = s.replace(new RegExp(`${esc(reasoningDelims.prefix)}[\\s\\S]*?${esc(reasoningDelims.suffix)}`, 'gi'), '');
+    }
+    s = s.replace(AUTO_STRIP_TAG_RE, '');
     const extraTags = parseStripTags(stripTags);
     if (extraTags.length) {
         const alts = extraTags.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
@@ -1204,6 +1219,7 @@ async function runLoreSenseWorldbook(chat) {
                 customHeaders: normalizeCustomHeaders(cfg.customHeaders),
                 retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
                 stripTags: cfg.stripTags || '',
+                reasoningDelims: getStReasoningDelimiters(),
             },
             context: {
                 chatId,
