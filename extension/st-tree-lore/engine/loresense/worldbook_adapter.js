@@ -231,6 +231,25 @@ export function safeCompileRegex(pattern, { caseSensitive = false } = {}) {
     }
 }
 
+const MACHINE_INDEX_KEY_RE = /^[A-Za-z]{1,6}[-_]?\d{2,}$/;
+const EXTERNAL_MANAGED_COMMENT_RE = /^(?:TavernDB-|ACU-CustomExport)/i;
+
+/**
+ * Detect entries managed by external database/memory plugins (e.g. pure machine-ID
+ * lookup keys like `AM0001` or `TavernDB-*` auto-exported summaries) that should not
+ * be semantically scanned or skill-indexed by LoreSense.
+ */
+export function isExternalIndexedEntry(entry) {
+    if (!entry || typeof entry !== 'object') return false;
+    const rawTitle = String(entry.title || entry.comment || '').trim();
+    if (rawTitle && EXTERNAL_MANAGED_COMMENT_RE.test(rawTitle)) return true;
+    const keys = normalizeKeyList(entry.keys ?? entry.key);
+    if (keys.length > 0 && keys.every((k) => MACHINE_INDEX_KEY_RE.test(k))) {
+        return true;
+    }
+    return false;
+}
+
 const ACU_SKILL_META_RE = /<!--\s*ACU_SKILL_META_START\s*([\s\S]*?)\s*ACU_SKILL_META_END\s*-->/i;
 const ACU_COMMENT_BLOCKS_RE = /<!--\s*ACU_(?:SKILL|AGENT_WORLDBOOK_TAKEOVER)_META_START[\s\S]*?ACU_(?:SKILL|AGENT_WORLDBOOK_TAKEOVER)_META_END\s*-->/gi;
 

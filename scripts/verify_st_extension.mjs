@@ -450,6 +450,26 @@ export async function testStExtension() {
       const mergedEntries = mergeCachedSkillMeta(plainBook.entries, buildRes.cache);
       assert.strictEqual(mergedEntries[1].skillMeta?.triggerWhen, '当剧情涉及返回基地、整备或艾莫号停泊时触发。', 'merged entry must expose cached triggerWhen');
       assert(buildScanCardText(mergedEntries[1]).includes('触发时机:当剧情涉及返回基地'), 'scan card must use cached skillMeta');
+
+      // 10d) External DB/machine-ID entries (e.g. TavernDB-ACU summaries / AM0001 keys) must be skipped by LoreSense & Skill builder, and <本轮用户输入> unwrapped.
+      const mixedBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: 'TavernDB-ACU-CustomExport-纪要-1', key: ['AM0001'], content: '历史纪要正文', constant: false, disable: false },
+          '1': { uid: 1, comment: '普通记忆条目', key: ['MEM_02'], content: '纯机器编号触发条目', constant: false, disable: false },
+          '2': { uid: 2, comment: '霜鸣刃', key: ['霜鸣刃'], content: '寒铁长剑', constant: false, disable: false },
+        },
+      }, { bookId: 'mixed_test', bookName: 'MixedTest' });
+      const extRes = await runSemanticWorldbookSearch({
+        entries: mixedBook.entries,
+        chatMessages: [
+          userMsg('以下是用户的本轮输入：<本轮用户输入>拔出霜鸣刃</本轮用户输入>\n以下输入的代码为相关记忆：\n<recall># 记忆召回\nAM0001</recall>'),
+        ],
+        config: { mode: 'local', bypassCache: true },
+      });
+      assert.strictEqual(extRes.trace.activeGreenEntries, 1, 'external DB/machine-ID entries must not enter semantic scan pool');
+      assert.strictEqual(extRes.trace.skippedExternalCount, 2, 'skippedExternalCount must track excluded external entries');
+      assert.strictEqual(extRes.trace.query.latestUserText, '拔出霜鸣刃', '<本轮用户输入> must be extracted cleanly');
+      assert.strictEqual(extRes.selected.length, 1 && extRes.selected[0].title === '霜鸣刃' ? 1 : 0, 'only real worldbook entry should be selected');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
       settings.loreSenseEnabled = false;

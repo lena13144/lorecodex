@@ -13,13 +13,14 @@ import {
     matchEntryLexical,
     buildLinkGraph,
     buildScanCardText,
+    isExternalIndexedEntry,
 } from './worldbook_adapter.js';
 import { buildRpQuery, rewriteIntentWithLlm, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
 
 const RERANK_CHUNK_SIZE = 30;
 const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
 const DECISION_MAX_QUESTIONS = 120;
-const DEFAULT_TIMEOUT_MS = 2500;
+const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
@@ -444,8 +445,7 @@ function resolveEffectiveMode(config = {}) {
         if (hasRerank) return 'rerank';
         return 'local';
     }
-    // 'auto' or 'zero_llm'
-    if (hasRerank && hasDecision) return 'hybrid';
+    // 'auto' or 'zero_llm': prefer full-catalog Decision over Rerank pre-filter when configured
     if (hasDecision) return 'decision';
     if (hasRerank) return 'rerank';
     return 'local';
@@ -606,6 +606,7 @@ export async function runSemanticWorldbookSearch({
     const activeEntries = [];
     const activeStickyEntries = [];
     const entryMap = new Map();
+    let skippedExternalCount = 0;
 
     entries.forEach((entry, idx) => {
         if (!entry || entry.disabled || entry.disable) return;
@@ -625,6 +626,11 @@ export async function runSemanticWorldbookSearch({
                 scores: { rel: 1, vibe: 1, need: 1 },
                 reason: '蓝灯常驻',
             });
+            return;
+        }
+
+        if (config.includeExternalIndexed !== true && isExternalIndexedEntry(normalizedEntry)) {
+            skippedExternalCount++;
             return;
         }
 
@@ -1107,6 +1113,7 @@ export async function runSemanticWorldbookSearch({
             totalEntries: entries.length,
             activeGreenEntries: activeEntries.length,
             skillMetaCount: activeEntries.filter((e) => Boolean(e.skillMeta)).length,
+            skippedExternalCount,
             excludedCount: excludedIds.size,
             rerankScored: rerankScoreMap.size,
             fallbackNote,

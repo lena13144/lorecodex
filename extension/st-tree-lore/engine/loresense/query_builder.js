@@ -63,6 +63,8 @@ const DEFAULT_STRIP_TAGS_RE =
 
 function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
     let s = String(text ?? '');
+    const taggedUser = s.match(/<本轮用户输入(?:\s[^>]*)?>([\s\S]*?)<\/本轮用户输入>/i);
+    if (taggedUser) s = taggedUser[1];
     if (reasoningDelims?.prefix && reasoningDelims?.suffix) {
         const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
         s = s.replace(new RegExp(`${esc(reasoningDelims.prefix)}[\\s\\S]*?${esc(reasoningDelims.suffix)}`, 'gi'), '');
@@ -83,7 +85,11 @@ function stripTaggedBlocks(text, stripTags = '', reasoningDelims = null) {
             s = s.replace(new RegExp(`<(${names.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '');
         }
     }
-    return s;
+    const wrapped = s.match(/以下是用户的本轮输入[：:]\s*([\s\S]*?)(?:\n\s*以下输入的代码为|$)/);
+    if (wrapped) s = wrapped[1];
+    return s
+        .replace(/\[时间约束词\][\s\S]*$/i, '')
+        .replace(/# 记忆召回[\s\S]*$/i, '');
 }
 
 function normalizeMessage(msg, ctx, stripTags = '', reasoningDelims = null) {

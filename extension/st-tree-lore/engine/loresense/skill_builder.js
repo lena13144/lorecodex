@@ -8,6 +8,7 @@
  */
 
 import { sanitizeSurrogates } from './query_builder.js';
+import { isExternalIndexedEntry } from './worldbook_adapter.js';
 
 const BATCH_MAX_ENTRIES = 6;
 const BATCH_SOFT_CHARS = 12000;
@@ -116,7 +117,9 @@ export async function generateWorldbookSkillMeta({
     onProgress = null,
 } = {}) {
     const cache = existingCache && typeof existingCache === 'object' ? { ...existingCache } : {};
-    const greenEntries = (Array.isArray(entries) ? entries : []).filter((e) => e && !e.disabled && !e.disable && !e.constant);
+    const greenEntries = (Array.isArray(entries) ? entries : []).filter(
+        (e) => e && !e.disabled && !e.disable && !e.constant && !isExternalIndexedEntry(e)
+    );
 
     const pending = [];
     let nativeCount = 0;
