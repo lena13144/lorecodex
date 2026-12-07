@@ -1212,7 +1212,7 @@ function renderLoreSensePreview() {
     const box = $('#lorecodex_loresense_status');
     if (!box || !box.length) return;
     if (!lastLoreSenseSnapshot) {
-        box.html('<div class="lorecodex-prog-sub">复用 LoreCodex API 配置，@D3 注入保缓存</div>');
+        box.html('<div class="lorecodex-prog-sub">优先纯 Decision 全量决策 · 自动跳过外部纪要 · @D3 注入</div>');
         return;
     }
     const snap = lastLoreSenseSnapshot;
@@ -1916,10 +1916,10 @@ jQuery(async () => {
                     </div>
                     <div class="lorecodex-row" style="flex-wrap:nowrap;">
                         <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
-                            <option value="auto">自动（共用 API）</option>
-                            <option value="hybrid">Hybrid（Rerank+Decision）</option>
+                            <option value="auto">自动（优先 Decision）</option>
+                            <option value="decision">纯 Decision（推荐）</option>
+                            <option value="hybrid">Hybrid（超大书库粗筛）</option>
                             <option value="rerank">仅 Rerank</option>
-                            <option value="decision">仅 Decision</option>
                             <option value="local">纯本地（零 API）</option>
                         </select>
                         <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>

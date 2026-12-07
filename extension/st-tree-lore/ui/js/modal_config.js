@@ -172,10 +172,10 @@ export async function openSettingsModal() {
               <div class="fld-group">
                 <label class="fld">零向量高速检索内核</label>
                 <select id="cfgFastEngine" class="fld-sel">
-                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 BGE→多维Decision 黄金流水线，单配走各自高速引擎）</option>
-                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>BGE 广筛 → 多维 Decision 精分流（1.8s · 省 88% Token + 氛围防出戏）</option>
-                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Gemini Decision 动态分池并行（1.7s · 256K 全局语义）</option>
-                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（1.1s · 推荐免费 BGE-M3，免代理）</option>
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 Rerank→多维 Decision 流水线，单配走各自高速引擎）</option>
+                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>Rerank 广筛 → 多维 Decision 精分流（超大书库适用）</option>
+                  <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Decision 动态分池并行（全局语义精筛）</option>
+                  <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（兼容各类 /rerank 端点）</option>
                   <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
                 </select>
               </div>
@@ -183,7 +183,7 @@ export async function openSettingsModal() {
             <div class="fld-row-2">
               <div class="fld-group">
                 <label class="fld">Rerank 模型名称（可选 · 小分块高并发精排）</label>
-                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3（硅基流动免费）" />
+                <input id="cfgRerankModel" type="text" value="${esc(cfg.rerankModel || '')}" placeholder="如 BAAI/bge-reranker-v2-m3 或 Qwen3-Reranker" />
               </div>
               <div class="fld-group">
                 <label class="fld">Rerank Base URL（留空复用上方 Base）</label>
@@ -195,8 +195,8 @@ export async function openSettingsModal() {
               <input id="cfgRerankKey" type="password" value="" placeholder="${cfg.rerankKey ? '已配置密钥（留空不变）' : '留空复用同域名 Chat Key'}" />
             </div>
             <div class="fld-group" style="margin-top:6px;padding-top:8px;border-top:1px dashed var(--rule);">
-              <label class="fld">Gemini Decision API Keys（可选 · 支持任意多个 Key 换行或逗号分隔自动分池与轮转）</label>
-              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 AI Studio Key，数量不限（多 Key 自动动态拆池并行并轮转均衡 TPM）'}"></textarea>
+              <label class="fld">Decision API Keys（可选 · 支持任意多个 Key 换行或逗号分隔自动分池与轮转）</label>
+              <textarea id="cfgDecisionKeys" rows="3" placeholder="${cfg.decisionKeys ? '已配置 Decision Key（留空不变）' : '每行一个 Decision Key（兼容 SystemOne / Gemini Decisions），多 Key 自动轮询与 429 切换'}"></textarea>
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
