@@ -1229,6 +1229,7 @@ function renderLoreSensePreview() {
 
     const summaryBits = [];
     if (Number.isFinite(snap.activeGreenEntries)) summaryBits.push(`扫描 ${snap.activeGreenEntries} 条绿灯`);
+    if (snap.skillMetaCount > 0) summaryBits.push(`Skill ${snap.skillMetaCount}/${snap.activeGreenEntries}`);
     if (injectedCount > 0) summaryBits.push(`注入 ${injectedCount} 条 / ${Number(snap.totalChars) || 0} 字`);
     if (snap.excludedCount > 0) summaryBits.push(`词法排除 ${snap.excludedCount} 条`);
 
@@ -1376,6 +1377,7 @@ async function runLoreSenseWorldbook(chat) {
                 tookMs: result.tookMs,
                 reused: Boolean(result.reused),
                 activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+                skillMetaCount: result.trace?.skillMetaCount ?? 0,
                 excludedCount: result.trace?.excludedCount ?? 0,
                 fallbackNote: result.trace?.fallbackNote || '',
                 injectedCount: 0,
@@ -1411,6 +1413,7 @@ async function runLoreSenseWorldbook(chat) {
             tookMs: result.tookMs,
             reused: Boolean(result.reused),
             activeGreenEntries: result.trace?.activeGreenEntries ?? entries.length,
+            skillMetaCount: result.trace?.skillMetaCount ?? 0,
             excludedCount: result.trace?.excludedCount ?? 0,
             fallbackNote: result.trace?.fallbackNote || '',
             injectedCount: packed.injectedEntries.length,

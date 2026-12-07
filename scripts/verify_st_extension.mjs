@@ -362,6 +362,46 @@ export async function testStExtension() {
       const lsSnap = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
       assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
       assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
+
+      // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
+      const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);
+      const { runSemanticWorldbookSearch } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'retrieval_engine.js')).href);
+      const rawSkillComment = '可露凯装备\n\n<!-- ACU_SKILL_META_START\n{"version":1,"description":"记录可露凯随身战术装具。","triggerWhen":"当剧情涉及可露凯拔枪或战斗时触发。"}\nACU_SKILL_META_END -->\n\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{"version":1}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
+      const parsedSkillBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: rawSkillComment, key: ['可露凯'], content: '超长正文'.repeat(400), constant: false, disable: false },
+        },
+      }, { bookId: 'skill_test', bookName: 'SkillTest' });
+      const skillEntry = parsedSkillBook.entries[0];
+      assert.strictEqual(skillEntry.title, '可露凯装备', 'ACU_SKILL_META comments must be stripped from entry title');
+      assert.strictEqual(skillEntry.skillMeta?.triggerWhen, '当剧情涉及可露凯拔枪或战斗时触发。', 'ACU_SKILL_META triggerWhen must be parsed');
+      const skillCard = buildScanCardText(skillEntry);
+      assert(skillCard.includes('摘要:记录可露凯随身战术装具。') && skillCard.includes('触发时机:当剧情涉及可露凯拔枪或战斗时触发。') && !skillCard.includes('超长正文'), 'buildScanCardText must use concise skillMeta instead of raw long body');
+      const reExported = exportWorldbookJson(parsedSkillBook);
+      assert.strictEqual(reExported.entries['0'].comment, rawSkillComment, 'exportWorldbookJson must preserve original ACU_SKILL_META comment losslessly');
+
+      let capturedRerankBody = null;
+      const rrRes = await runSemanticWorldbookSearch({
+        entries: parsedSkillBook.entries,
+        chatMessages: [
+          aiMsg('前文长描写'.repeat(400)),
+          userMsg('可露凯立刻拔枪掩护！'),
+        ],
+        config: {
+          mode: 'rerank',
+          rerankBase: 'https://mock.rerank/v1',
+          rerankKey: 'sk-test',
+          rerankModel: 'bge-reranker-v2-m3',
+          bypassCache: true,
+        },
+        fetchImpl: async (_url, init) => {
+          capturedRerankBody = JSON.parse(init.body);
+          return { ok: true, json: async () => ({ results: [{ index: 0, relevance_score: 0.91 }] }) };
+        },
+      });
+      assert(capturedRerankBody && capturedRerankBody.query.length <= 500 && capturedRerankBody.query.includes('可露凯立刻拔枪掩护'), 'Rerank query must stay compact and keep latest user turn');
+      assert(capturedRerankBody.documents[0].includes('触发时机:') && !capturedRerankBody.documents[0].includes('超长正文'), 'Rerank document must use skillMeta card');
+      assert.strictEqual(rrRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
       settings.loreSenseEnabled = false;

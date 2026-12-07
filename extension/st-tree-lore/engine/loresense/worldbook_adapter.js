@@ -231,6 +231,34 @@ export function safeCompileRegex(pattern, { caseSensitive = false } = {}) {
     }
 }
 
+const ACU_SKILL_META_RE = /<!--\s*ACU_SKILL_META_START\s*([\s\S]*?)\s*ACU_SKILL_META_END\s*-->/i;
+const ACU_COMMENT_BLOCKS_RE = /<!--\s*ACU_(?:SKILL|AGENT_WORLDBOOK_TAKEOVER)_META_START[\s\S]*?ACU_(?:SKILL|AGENT_WORLDBOOK_TAKEOVER)_META_END\s*-->/gi;
+
+export function extractAcuSkillMeta(rawComment) {
+    if (typeof rawComment !== 'string' || !rawComment) {
+        return { cleanComment: '', skillMeta: null };
+    }
+    let skillMeta = null;
+    const match = rawComment.match(ACU_SKILL_META_RE);
+    if (match && match[1]) {
+        try {
+            const parsed = JSON.parse(match[1].trim());
+            const description = typeof parsed?.description === 'string' ? parsed.description.trim() : '';
+            const triggerWhen = typeof parsed?.triggerWhen === 'string' ? parsed.triggerWhen.trim() : '';
+            if (description || triggerWhen) {
+                skillMeta = { description, triggerWhen };
+            }
+        } catch {
+            // Ignore malformed skill meta comment
+        }
+    }
+    const cleanComment = rawComment
+        .replace(ACU_COMMENT_BLOCKS_RE, '')
+        .replace(/\n{3,}/g, '\n\n')
+        .trim();
+    return { cleanComment, skillMeta };
+}
+
 function normalizeRawEntry(raw, index, bookId, bookName) {
     const source = raw && typeof raw === 'object' ? raw : {};
     const ext = source.extensions && typeof source.extensions === 'object' ? source.extensions : {};
@@ -252,8 +280,9 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
                 : source.secondaryKeys
     );
 
+    const { cleanComment, skillMeta } = extractAcuSkillMeta(typeof source.comment === 'string' ? source.comment : '');
     const title =
-        (typeof source.comment === 'string' && source.comment.trim()) ||
+        cleanComment ||
         (typeof source.title === 'string' && source.title.trim()) ||
         (typeof source.name === 'string' && source.name.trim()) ||
         keys[0] ||
@@ -326,6 +355,7 @@ function normalizeRawEntry(raw, index, bookId, bookName) {
         delay,
         excludeRecursion,
         preventRecursion,
+        skillMeta,
         chars: content.length,
         stPassthrough: passthrough,
     };
@@ -426,12 +456,19 @@ export function exportWorldbookJson(book) {
             ? numericUid
             : rawUid;
 
+        const rawBaseComment = typeof base.comment === 'string' ? base.comment : '';
+        const preservedComment =
+            rawBaseComment && ACU_COMMENT_BLOCKS_RE.test(rawBaseComment) && extractAcuSkillMeta(rawBaseComment).cleanComment === (entry.title ?? '')
+                ? rawBaseComment
+                : (entry.title ?? base.comment ?? '');
+        ACU_COMMENT_BLOCKS_RE.lastIndex = 0;
+
         const merged = {
             ...base,
             uid,
             key: Array.isArray(entry.keys) ? [...entry.keys] : [],
             keysecondary: Array.isArray(entry.secondaryKeys) ? [...entry.secondaryKeys] : [],
-            comment: entry.title ?? base.comment ?? '',
+            comment: preservedComment,
             content: entry.content ?? '',
             constant: Boolean(entry.constant),
             selective: Boolean(entry.selective),
@@ -649,21 +686,35 @@ export function buildLinkGraph(entries = []) {
 
 /**
  * Build compact scan card text strictly for Rerank/Decision scoring views.
+ * Uses ACU_SKILL_META (description + triggerWhen) when present so short-context rerankers
+ * (e.g. bge-reranker-v2-m3 512 tokens) and Decision models score concise trigger semantics
+ * instead of truncating long entry bodies.
  * Never alters or truncates the original entry content used for final injection.
  */
 export function buildScanCardText(entry, { charName = '', userName = '', maxChars = 2000 } = {}) {
     if (!entry) return '';
-    const title = resolveReadOnlyMacros(String(entry.title || entry.comment || ''), { charName, userName }).trim();
+    const macroOpts = { charName, userName };
+    const rawTitle = String(entry.title || entry.comment || '');
+    const title = resolveReadOnlyMacros(extractAcuSkillMeta(rawTitle).cleanComment || rawTitle, macroOpts).trim();
     const keys = normalizeKeyList(entry.keys ?? entry.key)
-        .map((k) => resolveReadOnlyMacros(k, { charName, userName }));
-    const body = resolveReadOnlyMacros(String(entry.content || ''), { charName, userName })
-        .replace(/\s+/g, ' ')
-        .trim();
+        .map((k) => resolveReadOnlyMacros(k, macroOpts));
 
+    const skill = entry.skillMeta || extractAcuSkillMeta(typeof entry.comment === 'string' ? entry.comment : '').skillMeta;
     const parts = [];
     if (title) parts.push(`[${title}]`);
     if (keys.length) parts.push(`关键词:${keys.join('、')}`);
-    if (body) parts.push(body);
+
+    if (skill && (skill.description || skill.triggerWhen)) {
+        const desc = resolveReadOnlyMacros(skill.description || '', macroOpts).replace(/\s+/g, ' ').trim();
+        const trig = resolveReadOnlyMacros(skill.triggerWhen || '', macroOpts).replace(/\s+/g, ' ').trim();
+        if (desc) parts.push(`摘要:${desc}`);
+        if (trig) parts.push(`触发时机:${trig}`);
+    } else {
+        const body = resolveReadOnlyMacros(String(entry.content || ''), macroOpts)
+            .replace(/\s+/g, ' ')
+            .trim();
+        if (body) parts.push(body);
+    }
 
     const joined = parts.join(' | ');
     if (Number.isFinite(maxChars) && maxChars > 0 && joined.length > maxChars) {
