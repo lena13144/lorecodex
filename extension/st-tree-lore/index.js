@@ -53,6 +53,8 @@ const {
     clearLoreSenseSwipeCache,
     packWorldbookEntries,
     formatLoreSensePayload,
+    mergeCachedSkillMeta,
+    generateWorldbookSkillMeta,
 } = engineMod;
 
 const MODULE_NAME = 'st_tree_lore';
@@ -1279,7 +1281,7 @@ function clearLoreSenseInjection() {
     setExtensionPrompt(LORESENSE_PROMPT_TAG, '', extension_prompt_types.IN_CHAT, LORESENSE_DEFAULT_DEPTH, false, extension_prompt_roles.SYSTEM);
 }
 
-async function loadActiveStWorldbookEntries(ctx) {
+async function loadActiveStWorldbookBooks(ctx) {
     if (!worldInfoMod || typeof worldInfoMod.loadWorldInfo !== 'function' || typeof parseLoreSenseWorldbook !== 'function') {
         return [];
     }
@@ -1289,16 +1291,35 @@ async function loadActiveStWorldbookEntries(ctx) {
     }
     const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
     if (charWorld) names.add(String(charWorld));
-    const entries = [];
+    const books = [];
     for (const name of names) {
         try {
             const raw = await worldInfoMod.loadWorldInfo(name);
             if (!raw) continue;
             const parsed = parseLoreSenseWorldbook(raw, { bookId: `st:${name}`, bookName: name });
-            for (const e of parsed.entries || []) entries.push({ ...e, _bookSource: 'st' });
+            const skillCacheKey = `loresense_skill_cache:${name}`;
+            const cachedSkillMap = await idbGetMeta(skillCacheKey, {}).catch(() => ({}));
+            const mergedEntries = typeof mergeCachedSkillMeta === 'function'
+                ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap)
+                : (parsed.entries || []);
+            books.push({
+                name,
+                skillCacheKey,
+                cachedSkillMap: cachedSkillMap && typeof cachedSkillMap === 'object' ? cachedSkillMap : {},
+                entries: mergedEntries.map((e) => ({ ...e, _bookSource: 'st' })),
+            });
         } catch (err) {
             console.warn(`[LoreCodex/LoreSense] Failed loading ST World Info "${name}":`, err);
         }
+    }
+    return books;
+}
+
+async function loadActiveStWorldbookEntries(ctx) {
+    const books = await loadActiveStWorldbookBooks(ctx);
+    const entries = [];
+    for (const book of books) {
+        for (const e of book.entries) entries.push(e);
     }
     return entries;
 }
@@ -1901,6 +1922,7 @@ jQuery(async () => {
                             <option value="decision">仅 Decision</option>
                             <option value="local">纯本地（零 API）</option>
                         </select>
+                        <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>
                     </div>
                     <div id="lorecodex_loresense_status"></div>
                 </div>
@@ -2054,6 +2076,94 @@ jQuery(async () => {
         cfg.loreSenseMode = String($(this).val() || 'auto');
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
+    });
+
+    let loreSenseSkillAbort = null;
+    $('#lorecodex_loresense_build_skill').on('click', async function () {
+        const $btn = $(this);
+        if (loreSenseSkillAbort) {
+            loreSenseSkillAbort.abort();
+            return;
+        }
+        if (typeof generateWorldbookSkillMeta !== 'function') return;
+        const apiCfg = buildApiConfig(cfg);
+        if (!apiCfg.chatBase || !apiCfg.chatModel) {
+            if (typeof toastr !== 'undefined') toastr.warning('请先在设置中配置旁路 LLM 的 Base URL 与 Model');
+            openWorkbenchModal(cfg, { corpusId: cfg.corpus, action: 'settings' });
+            return;
+        }
+        const books = await loadActiveStWorldbookBooks(getContext());
+        if (!books.length) {
+            lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书，无法构建 Skill 元数据' };
+            renderLoreSensePreview();
+            return;
+        }
+
+        const ctrl = new AbortController();
+        loreSenseSkillAbort = ctrl;
+        $btn.text('停止');
+
+        let totalGreen = 0;
+        let totalNative = 0;
+        let totalCached = 0;
+        let totalBuilt = 0;
+        let totalFailed = 0;
+        let wasAborted = false;
+
+        try {
+            for (const book of books) {
+                if (ctrl.signal.aborted) {
+                    wasAborted = true;
+                    break;
+                }
+                const res = await generateWorldbookSkillMeta({
+                    entries: book.entries,
+                    existingCache: book.cachedSkillMap,
+                    llmCfg: apiCfg,
+                    signal: ctrl.signal,
+                    onBatchSaved: async (nextCache) => {
+                        await idbSetMeta(book.skillCacheKey, nextCache).catch(() => {});
+                    },
+                    onProgress: (p) => {
+                        lastLoreSenseSnapshot = {
+                            messageOnly: `正在构建「${book.name}」Skill 元数据 ${p.done}/${p.total}（成功 ${p.built}${p.failed ? ` · 失败 ${p.failed}` : ''}）`,
+                        };
+                        renderLoreSensePreview();
+                    },
+                });
+                totalGreen += res.totalGreen;
+                totalNative += res.nativeCount;
+                totalCached += res.cachedCount;
+                totalBuilt += res.built;
+                totalFailed += res.failed;
+                if (res.built > 0) {
+                    await idbSetMeta(book.skillCacheKey, res.cache).catch(() => {});
+                }
+                if (res.aborted) {
+                    wasAborted = true;
+                    break;
+                }
+            }
+            clearLoreSenseSwipeCache?.();
+            const covered = totalNative + totalCached + totalBuilt;
+            if (wasAborted) {
+                lastLoreSenseSnapshot = { messageOnly: `已停止 Skill 构建：本次新增 ${totalBuilt} 条，已自动缓存（覆盖 ${covered}/${totalGreen}）` };
+            } else if (totalBuilt === 0 && totalFailed === 0) {
+                lastLoreSenseSnapshot = { messageOnly: `当前世界书均已有 Skill 元数据（覆盖 ${covered}/${totalGreen}，无需重复构建）` };
+            } else {
+                lastLoreSenseSnapshot = {
+                    messageOnly: `Skill 构建完成：新增 ${totalBuilt} 条${totalFailed ? `，失败 ${totalFailed} 条` : ''}（总覆盖 ${covered}/${totalGreen}）`,
+                    error: totalBuilt === 0 && totalFailed > 0,
+                };
+            }
+            renderLoreSensePreview();
+        } catch (err) {
+            lastLoreSenseSnapshot = { messageOnly: `Skill 构建失败: ${err?.message || '未知错误'}`, error: true };
+            renderLoreSensePreview();
+        } finally {
+            loreSenseSkillAbort = null;
+            $btn.text('建 Skill');
+        }
     });
 
     $('#lorecodex_theme_toggle').on('click', () => {

@@ -61,6 +61,7 @@ export const normalizeCustomHeaders = (h) => (h && typeof h === 'object' && !Arr
 export { parseWorldbookJson as parseLoreSenseWorldbook } from './engine/loresense/worldbook_adapter.js';
 export { runSemanticWorldbookSearch, clearSwipeCache as clearLoreSenseSwipeCache } from './engine/loresense/retrieval_engine.js';
 export { packWorldbookEntries, formatPromptPayload as formatLoreSensePayload } from './engine/loresense/injector.js';
+export { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/loresense/skill_builder.js';
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id,
@@ -402,6 +403,53 @@ export async function testStExtension() {
       assert(capturedRerankBody && capturedRerankBody.query.length <= 500 && capturedRerankBody.query.includes('可露凯立刻拔枪掩护'), 'Rerank query must stay compact and keep latest user turn');
       assert(capturedRerankBody.documents[0].includes('触发时机:') && !capturedRerankBody.documents[0].includes('超长正文'), 'Rerank document must use skillMeta card');
       assert.strictEqual(rrRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
+
+      // 10c) Incremental LLM Skill metadata builder & cache merger.
+      const { generateWorldbookSkillMeta, mergeCachedSkillMeta } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'skill_builder.js')).href);
+      const plainBook = parseWorldbookJson({
+        entries: {
+          '0': { uid: 0, comment: rawSkillComment, key: ['可露凯'], content: '已有原生 skillMeta', constant: false, disable: false },
+          '1': { uid: 1, comment: '艾莫号', key: ['艾莫号'], content: '指挥官的移动基地车，停泊在污染区边缘。', constant: false, disable: false },
+        },
+      }, { bookId: 'plain_test', bookName: 'PlainTest' });
+      let skillLlmCalls = 0;
+      const buildRes = await generateWorldbookSkillMeta({
+        entries: plainBook.entries,
+        existingCache: {},
+        llmCfg: { chatBase: 'https://mock.llm/v1', chatKey: 'sk-test', chatModel: 'mock-model' },
+        fetchImpl: async () => {
+          skillLlmCalls++;
+          return {
+            ok: true,
+            json: async () => ({
+              choices: [{
+                message: {
+                  content: JSON.stringify({
+                    items: [{
+                      uid: '1',
+                      description: '指挥官的移动基地车艾莫号。',
+                      triggerWhen: '当剧情涉及返回基地、整备或艾莫号停泊时触发。',
+                    }],
+                  }),
+                },
+              }],
+            }),
+          };
+        },
+      });
+      assert.strictEqual(skillLlmCalls, 1, 'must call LLM only for entries without native ACU_SKILL_META');
+      assert.strictEqual(buildRes.nativeCount, 1, 'native ACU_SKILL_META entry must be skipped');
+      assert.strictEqual(buildRes.built, 1, 'missing entry must be built');
+      const rebuildRes = await generateWorldbookSkillMeta({
+        entries: plainBook.entries,
+        existingCache: buildRes.cache,
+        llmCfg: { chatBase: 'https://mock.llm/v1', chatKey: 'sk-test', chatModel: 'mock-model' },
+        fetchImpl: async () => { throw new Error('should not call LLM when cache hits'); },
+      });
+      assert.strictEqual(rebuildRes.cachedCount, 1, 'second run must hit cache with 0 LLM calls');
+      const mergedEntries = mergeCachedSkillMeta(plainBook.entries, buildRes.cache);
+      assert.strictEqual(mergedEntries[1].skillMeta?.triggerWhen, '当剧情涉及返回基地、整备或艾莫号停泊时触发。', 'merged entry must expose cached triggerWhen');
+      assert(buildScanCardText(mergedEntries[1]).includes('触发时机:当剧情涉及返回基地'), 'scan card must use cached skillMeta');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
       settings.loreSenseEnabled = false;

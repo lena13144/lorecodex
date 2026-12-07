@@ -100,3 +100,8 @@ export {
     packWorldbookEntries,
     formatPromptPayload as formatLoreSensePayload,
 } from './engine/loresense/injector.js';
+
+export {
+    mergeCachedSkillMeta,
+    generateWorldbookSkillMeta,
+} from './engine/loresense/skill_builder.js';
