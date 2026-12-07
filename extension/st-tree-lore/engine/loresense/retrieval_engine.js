@@ -15,7 +15,7 @@ import {
     buildScanCardText,
     isExternalIndexedEntry,
 } from './worldbook_adapter.js';
-import { buildRpQuery, rewriteIntentWithLlm, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
+import { buildRpQuery, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
 
 const RERANK_CHUNK_SIZE = 30;
 const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
@@ -451,20 +451,7 @@ function resolveEffectiveMode(config = {}) {
     return 'local';
 }
 
-function buildRerankQuery(queryBundle, semanticQuery, { intentRewrite = null, maxChars = RERANK_DEFAULT_QUERY_MAX_CHARS } = {}) {
-    if (intentRewrite?.used) {
-        const parts = [];
-        if (intentRewrite.entities?.length) parts.push(`[意图实体] ${intentRewrite.entities.join('、')}`);
-        if (intentRewrite.intent) parts.push(`[核心意图] ${intentRewrite.intent}`);
-        if (intentRewrite.vibe) parts.push(`[当前氛围] ${intentRewrite.vibe}`);
-        if (queryBundle?.latestUserText) parts.push(`[玩家输入] ${queryBundle.latestUserText}`);
-        const concise = parts.join('\n').trim();
-        if (concise) {
-            return Number.isFinite(maxChars) && maxChars > 0 && concise.length > maxChars
-                ? concise.slice(0, maxChars)
-                : concise;
-        }
-    }
+function buildRerankQuery(queryBundle, semanticQuery, { maxChars = RERANK_DEFAULT_QUERY_MAX_CHARS } = {}) {
     const base = String(semanticQuery || '').trim();
     if (!Number.isFinite(maxChars) || maxChars <= 0 || base.length <= maxChars) return base;
 
@@ -661,7 +648,7 @@ export async function runSemanticWorldbookSearch({
     });
 
     const requestedMode = resolveEffectiveMode(config);
-    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${config.llmIntentRewrite ? 1 : 0}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
+    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
     if (!config.bypassCache && swipeCache.has(fullCacheKey)) {
@@ -694,7 +681,6 @@ export async function runSemanticWorldbookSearch({
             modeUsed: requestedMode,
             tookMs: Date.now() - t0,
             reused: false,
-            intentRewrite: null,
             nextRuntimeState: {
                 chatId: runtimeState?.chatId || context.chatId || 'default',
                 turnCounter: currentTurn,
@@ -706,34 +692,9 @@ export async function runSemanticWorldbookSearch({
         };
     }
 
-    // Optional 1-shot LLM Intent Rewrite (pre-step before Rerank/Decision)
-    let intentRewrite = null;
-    let semanticQuery = queryBundle.qSem;
-    if (config.llmIntentRewrite) {
-        const llmCfg = {
-            baseUrl: config.intentApiUrl || config.llmBase || config.chatBase || '',
-            apiKey: config.intentApiKey || config.llmKey || config.chatKey || '',
-            model: config.intentModel || config.llmModel || config.chatModel || '',
-            maxTokens: config.maxTokens,
-            temperature: config.temperature,
-            reasoningEffort: config.reasoningEffort,
-            queryMaxChars: lim.intentQueryMaxChars ?? config.intentQueryMaxChars,
-            headers: config.customHeaders,
-        };
-        intentRewrite = await rewriteIntentWithLlm(queryBundle.qSem, llmCfg, {
-            signal,
-            timeoutMs,
-            fetchImpl,
-        });
-        if (intentRewrite.used && intentRewrite.queryText) {
-            semanticQuery = intentRewrite.queryText;
-        }
-    }
-
     // Stage 1A: Local exact lexical match + NOT_ANY/NOT_ALL guardrail + BM25F
-    const lexicalScanText = intentRewrite?.used
-        ? `${queryBundle.qLex}\n${intentRewrite.entities.join(' ')} ${intentRewrite.intent}`
-        : queryBundle.qLex;
+    const semanticQuery = queryBundle.qSem;
+    const lexicalScanText = queryBundle.qLex;
     const bm25Map = computeBm25Scores(activeEntries, semanticQuery);
     const lexicalMap = new Map();
     const excludedIds = new Set();
@@ -761,7 +722,6 @@ export async function runSemanticWorldbookSearch({
                 headers: config.customHeaders,
             };
             const rerankQuery = buildRerankQuery(queryBundle, semanticQuery, {
-                intentRewrite,
                 maxChars: rerankQueryMaxChars,
             });
             const chunks = Number.isFinite(chunkSize) ? stratifiedChunk(eligibleEntries, chunkSize) : [eligibleEntries];
@@ -1099,7 +1059,6 @@ export async function runSemanticWorldbookSearch({
         modeUsed,
         tookMs: Date.now() - t0,
         reused: false,
-        intentRewrite,
         nextRuntimeState: {
             chatId: runtimeState?.chatId || context.chatId || 'default',
             turnCounter: currentTurn,
