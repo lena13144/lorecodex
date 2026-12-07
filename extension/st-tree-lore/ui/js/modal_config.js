@@ -1344,6 +1344,13 @@ export async function openStSettingsModal() {
           <input id="stPov" type="text" value="${esc(st.pov || '')}" placeholder="例如：主角名，缺席场景自动标注转述" />
         </div>
         <div class="fld-group">
+          <label class="fld">检索屏蔽标签（整块剔除，逗号分隔，可选）</label>
+          <input id="stStripTags" type="text" value="${esc(st.stripTags || '')}" placeholder="例如：cot, reasoning, analysis, 思考（内置已屏蔽 thinking/think/thought/内心 等）" />
+          <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
+            填写预设里思维链、状态栏等 XML 标签名（带不带尖括号均可），发送给检索模型前会连同标签内正文一起移除；同时作用于原著召回与 LoreSense 世界书。
+          </div>
+        </div>
+        <div class="fld-group">
           <label class="fld">书库存储位置（免外部后台模式下可选）</label>
           <select id="stStorageMode" class="fld-sel">
             <option value="idb" ${st.storageMode !== 'st-files' ? 'selected' : ''}>浏览器本地 IndexedDB（默认 · 离线极速）</option>
@@ -1460,6 +1467,7 @@ export async function openStSettingsModal() {
           customXmlTag: $('#stXmlTag').value.trim(),
           customHeader: $('#stHeader').value,
           customPriorityRule: $('#stPriorityRule').value,
+          stripTags: $('#stStripTags').value.trim(),
         };
         await requestStParent('lorecodex:st-save-settings', { patch }, 'lorecodex:st-settings-saved', 12000);
         if (patch.localMode) {

@@ -93,6 +93,7 @@ const defaultSettings = {
     customXmlTag: '',
     customHeader: '',
     customPriorityRule: '',
+    stripTags: '',
     charBindings: {},
     uiTheme: 'lamp',
     loreSenseEnabled: false,
@@ -138,6 +139,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         cfg.customXmlTag || '',
         cfg.customHeader || '',
         cfg.customPriorityRule || '',
+        cfg.stripTags || '',
     ]);
 }
 
@@ -296,14 +298,35 @@ function getSettings() {
     return extension_settings[MODULE_NAME];
 }
 
-function cleanMessage(mes) {
+function parseStripTags(raw) {
+    if (!raw) return [];
+    const seen = new Set();
+    const out = [];
+    for (const part of String(raw).split(/[,，;；\s]+/)) {
+        const name = part.trim().replace(/^<\/?/, '').replace(/\/?>$/, '').trim();
+        if (!name) continue;
+        const key = name.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(name);
+    }
+    return out;
+}
+
+function cleanMessage(mes, stripTags = '') {
     if (!mes) return '';
     let s = String(mes);
     const taggedUser = s.match(/<本轮用户输入\b[^>]*>([\s\S]*?)<\/本轮用户输入>/i);
     if (taggedUser) s = taggedUser[1];
     s = s
-        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
-        .replace(/<([a-z0-9_]+_source_reference)\b[^>]*>[\s\S]*?<\/\1>/gi, '')
+        .replace(/<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '')
+        .replace(/<([a-z0-9_]+_source_reference)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');
+    const extraTags = parseStripTags(stripTags);
+    if (extraTags.length) {
+        const alts = extraTags.map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|');
+        s = s.replace(new RegExp(`<(${alts})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '');
+    }
+    s = s
         .replace(/```html[\s\S]*?```/gi, '')
         .replace(/<[^>]+>/g, '');
     const wrapped = s.match(/以下是用户的本轮输入[：:]\s*([\s\S]*?)(?:\n\s*以下输入的代码为|$)/);
@@ -341,13 +364,13 @@ function extractSessionRecall(mes) {
     return out;
 }
 
-function collectRecentChat(chat, maxTurns) {
+function collectRecentChat(chat, maxTurns, stripTags = '') {
     const turns = Math.max(1, Number(maxTurns) || 5);
     return (chat || [])
         .filter(m => m && !m.is_system && m.mes && !String(m.mes).startsWith('[Pi 工作流]'))
         .slice(-(turns * 2))
         .map(m => {
-            const t = cleanMessage(m.mes);
+            const t = cleanMessage(m.mes, stripTags);
             return {
                 role: m.is_user ? 'user' : 'assistant',
                 name: m.name || '',
@@ -867,7 +890,7 @@ function escapeClosingXmlTag(text, xmlTag) {
 
 async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '' }) {
     const depth = normalizeDepth(cfg.depth);
-    const recentChat = collectRecentChat(chat, cfg.recentTurns || 5);
+    const recentChat = collectRecentChat(chat, cfg.recentTurns || 5, cfg.stripTags);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
     const corpusMeta = corporaMap.get(corpusId) || null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
@@ -1022,9 +1045,9 @@ function clearInjection(cfg) {
  * 只用字面内容构造检索输入：最后一条用户消息（清理后）。
  * @returns {{ query: string, onDemand: string, sessionRecall: string[] }}
  */
-function buildRetrievalInput(chat) {
+function buildRetrievalInput(chat, stripTags = '') {
     const lastUserMsg = (chat || []).filter(m => m && m.is_user && !m.is_system && m.mes).slice(-1)[0];
-    const rawQ = lastUserMsg ? cleanMessage(lastUserMsg.mes) : '';
+    const rawQ = lastUserMsg ? cleanMessage(lastUserMsg.mes, stripTags) : '';
     const query = rawQ.length <= 3500 ? rawQ : (rawQ.slice(0, 1200) + '\n…\n' + rawQ.slice(-2300));
     const onDemand = query && USER_QUOTE_RE.test(query) ? query : '';
     const sessionRecall = lastUserMsg ? extractSessionRecall(lastUserMsg.mes) : [];
@@ -1055,7 +1078,7 @@ async function runLoreRetrieval(chat) {
         const chatIdAtStart = ctx?.chatId ?? '';
         // 读原始聊天记录：interceptor 传入的 chat 已套用仅作用于提示词的正则并拼入附件，内容和用户原话不一定一致。
         const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
-        const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs);
+        const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) { clear(); return; }
         const cacheKey = retrievalCacheKey(cfg, ctx, msgs);
         if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
@@ -1180,6 +1203,7 @@ async function runLoreSenseWorldbook(chat) {
                 reasoningEffort: cfg.reasoningEffort,
                 customHeaders: normalizeCustomHeaders(cfg.customHeaders),
                 retrievalLimits: cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object' ? cfg.retrievalLimits : {},
+                stripTags: cfg.stripTags || '',
             },
             context: {
                 chatId,
@@ -1277,6 +1301,7 @@ jQuery(async () => {
             customXmlTag: cfg.customXmlTag || '',
             customHeader: cfg.customHeader || '',
             customPriorityRule: cfg.customPriorityRule || '',
+            stripTags: cfg.stripTags || '',
             charKey,
             charBinding: charKey ? (cfg.charBindings?.[charKey] || null) : null,
         };
@@ -1957,6 +1982,10 @@ jQuery(async () => {
             if (p.customXmlTag !== undefined) cfg.customXmlTag = String(p.customXmlTag || '');
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');
             if (p.customPriorityRule !== undefined) cfg.customPriorityRule = String(p.customPriorityRule || '');
+            if (p.stripTags !== undefined) {
+                cfg.stripTags = String(p.stripTags || '').trim();
+                lastRetrievalCache = null;
+            }
             saveSettingsDebounced();
             clearLoreSenseSwipeCache?.();
             if (prevLocalMode !== cfg.localMode || prevStorageMode !== cfg.storageMode || prevServer !== cfg.ragServer) {

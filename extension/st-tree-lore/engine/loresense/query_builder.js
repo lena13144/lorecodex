@@ -58,12 +58,37 @@ function fnv1a64Hex(text) {
     return (h1 >>> 0).toString(16).padStart(8, '0') + (h2 >>> 0).toString(16).padStart(8, '0');
 }
 
-function normalizeMessage(msg, ctx) {
+const DEFAULT_STRIP_TAGS_RE =
+    /<(thinking|think|thought|inner_thought|inner_voice|心里话|内心独白|内心|details|recall|supplement|bbi_image|tableEdit)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi;
+
+function stripTaggedBlocks(text, stripTags = '') {
+    let s = String(text ?? '')
+        .replace(DEFAULT_STRIP_TAGS_RE, '')
+        .replace(/<([a-z0-9_]+_source_reference)(?:\s[^>]*)?>[\s\S]*?<\/\1\s*>/gi, '');
+    if (stripTags) {
+        const names = [];
+        const seen = new Set();
+        for (const part of String(stripTags).split(/[,，;；\s]+/)) {
+            const name = part.trim().replace(/^<\/?/, '').replace(/\/?>$/, '').trim();
+            if (!name) continue;
+            const key = name.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            names.push(name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'));
+        }
+        if (names.length) {
+            s = s.replace(new RegExp(`<(${names.join('|')})(?:\\s[^>]*)?>[\\s\\S]*?<\\/\\1\\s*>`, 'gi'), '');
+        }
+    }
+    return s;
+}
+
+function normalizeMessage(msg, ctx, stripTags = '') {
     if (!msg || typeof msg !== 'object') return null;
     if (msg.is_system || msg.role === 'system') return null;
     const isUser = Boolean(msg.is_user || msg.role === 'user');
     const rawText = msg.mes ?? msg.content ?? msg.text ?? '';
-    const text = sanitizeSurrogates(resolveReadOnlyMacros(String(rawText), ctx))
+    const text = sanitizeSurrogates(stripTaggedBlocks(resolveReadOnlyMacros(String(rawText), ctx), stripTags))
         .replace(/\r\n?/g, '\n')
         .replace(/[ \t]+/g, ' ')
         .replace(/\n{3,}/g, '\n\n')
@@ -166,6 +191,7 @@ export function buildRpQuery(
         aliases = {},
         scanDepth = 2,
         turnMaxChars = 0,
+        stripTags = '',
     } = {}
 ) {
     const ctx = { charName: String(charName || ''), userName: String(userName || '') };
@@ -174,7 +200,7 @@ export function buildRpQuery(
     const turnCap = resolveOptionalLimit(turnMaxChars, Infinity);
 
     const normalized = (Array.isArray(chatMessages) ? chatMessages : [])
-        .map((m) => normalizeMessage(m, ctx))
+        .map((m) => normalizeMessage(m, ctx, stripTags))
         .filter(Boolean);
 
     let latestUserText = '';

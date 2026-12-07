@@ -611,6 +611,7 @@ export async function runSemanticWorldbookSearch({
         aliases,
         scanDepth: Number(config.scanDepth) || 2,
         turnMaxChars,
+        stripTags: config.stripTags || '',
     });
 
     const requestedMode = resolveEffectiveMode(config);

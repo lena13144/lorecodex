@@ -375,6 +375,19 @@ export async function testStExtension() {
       await run([userMsg('触发世界书读取异常')]);
       lc.worldbooks = savedWb;
       assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text === ''), 'error in LoreSense must clear stale injection');
+
+      // 11) Custom stripTags + built-in CJK tag stripping in both LoreCodex and LoreSense.
+      settings.stripTags = '<cot>, 思考';
+      await run([
+        aiMsg('<内心>隐藏独白</内心><cot>模型思维链提到霜鸣刃</cot><思考>中文思考块</思考>她轻轻点了点头。'),
+        userMsg('<cot>用户侧隐藏块</cot>我们出发吧'),
+      ]);
+      assert.strictEqual(lc.payloads.length, 1, 'custom stripTags search runs');
+      const sp = lc.payloads[0];
+      assert.strictEqual(sp.query, '我们出发吧', 'custom tag stripped from user query');
+      assert.strictEqual(sp.recentChat[0].text, '她轻轻点了点头。', 'built-in CJK tag and custom tags stripped from AI recentChat');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags must prevent LoreSense from matching keywords inside stripped CoT');
+      settings.stripTags = '';
       settings.loreSenseEnabled = false;
     }
 
