@@ -15,30 +15,44 @@ export function packWorldbookEntries({
     pinned = [],
     selected = [],
     maxTotalChars = 16000,
+    maxEntries = 0,
     includeConstantInInjection = false,
 } = {}) {
     const unlimited = !Number.isFinite(Number(maxTotalChars)) || Number(maxTotalChars) <= 0;
     const ceiling = unlimited ? Infinity : Math.floor(Number(maxTotalChars));
+    const entryCap = Number.isFinite(Number(maxEntries)) && Number(maxEntries) > 0
+        ? Math.floor(Number(maxEntries))
+        : Infinity;
 
     const injectedEntries = [];
     const overflowedEntries = [];
     const seen = new Set();
     let totalChars = 0;
+    let selectedInjectedCount = 0;
 
-    const tryAdd = (item) => {
+    const tryAdd = (item, { countTowardEntryCap = false } = {}) => {
         const entry = item?.entry || item;
         if (!entry) return;
         const id = String(item?.id ?? entry.id ?? entry.uid ?? '');
         if (id && seen.has(id)) return;
         const body = String(entry.content || '');
         const len = body.length;
+        const normalized = item?.entry
+            ? item
+            : { id, title: entry.title || entry.comment || id, entry, score: countTowardEntryCap ? 0 : 1, sources: countTowardEntryCap ? [] : ['constant'] };
+
+        if (countTowardEntryCap && selectedInjectedCount >= entryCap) {
+            overflowedEntries.push({ ...normalized, reason: '超出条数上限' });
+            return;
+        }
 
         if (totalChars + len <= ceiling) {
             if (id) seen.add(id);
             totalChars += len;
-            injectedEntries.push(item?.entry ? item : { id, title: entry.title || entry.comment || id, entry, score: 1, sources: ['constant'] });
+            if (countTowardEntryCap) selectedInjectedCount++;
+            injectedEntries.push(normalized);
         } else {
-            overflowedEntries.push(item?.entry ? item : { id, title: entry.title || entry.comment || id, entry, score: 0, sources: [] });
+            overflowedEntries.push({ ...normalized, reason: '超出总字数上限' });
         }
     };
 
@@ -53,7 +67,7 @@ export function packWorldbookEntries({
 
     // Selected entries are already ranked by relevance score; pack whole entries in score order
     for (const s of selected) {
-        tryAdd(s);
+        tryAdd(s, { countTowardEntryCap: true });
     }
 
     // Sort final injected list by ST insertion `order` ascending (lower order appears earlier, higher closer to bottom)

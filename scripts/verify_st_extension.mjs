@@ -513,6 +513,35 @@ export async function testStExtension() {
       assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags prevents LoreSense from matching keywords inside custom stripped tags');
       delete lc.context.powerUserSettings;
       settings.stripTags = '';
+
+      // 12) Configurable LoreSense maxEntries and maxTotalChars (including 0 = unlimited).
+      const prevDemoWb = lc.worldbooks.demo_wb;
+      lc.worldbooks.demo_wb = {
+        entries: {
+          0: { uid: 0, comment: '霜鸣刃', key: ['霜鸣刃'], content: '霜鸣刃是一柄极寒长刀，共二十五字测试正文内容啊啊啊。', constant: false, disable: false, order: 100 },
+          1: { uid: 1, comment: '霜鸣剑鞘', key: ['霜鸣刃'], content: '霜鸣剑鞘能封印寒气，同样是一段用于上限验证的正文内容。', constant: false, disable: false, order: 101 },
+        },
+      };
+      settings.loreSenseMaxEntries = 1;
+      settings.loreSenseMaxChars = 0;
+      await run([userMsg('同时提起霜鸣刃和剑鞘')]);
+      const cappedByEntries = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(cappedByEntries && cappedByEntries.text, 'maxEntries=1 must still inject top entry');
+      assert.strictEqual((cappedByEntries.text.match(/^### /gm) || []).length, 1, 'loreSenseMaxEntries=1 must cap injected entries to 1');
+
+      settings.loreSenseMaxEntries = 0;
+      settings.loreSenseMaxChars = 0;
+      await run([userMsg('不限上限查看霜鸣刃')]);
+      const uncapped = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(uncapped && (uncapped.text.match(/^### /gm) || []).length === 2, 'loreSenseMaxEntries=0 & loreSenseMaxChars=0 must allow both entries');
+
+      settings.loreSenseMaxChars = 10;
+      await run([userMsg('极小字数上限查看霜鸣刃')]);
+      const tinyCap = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      assert(!tinyCap || tinyCap.text === '', 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
+      lc.worldbooks.demo_wb = prevDemoWb;
+      settings.loreSenseMaxChars = 16000;
+      settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
     }
 

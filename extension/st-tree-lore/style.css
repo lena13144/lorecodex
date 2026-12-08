@@ -505,6 +505,32 @@
     user-select: none;
 }
 
+.lorecodex-ls-limits {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 6px;
+}
+
+.lorecodex-ls-limit-field {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: 11px;
+    color: var(--lc-ink-muted);
+    white-space: nowrap;
+}
+
+.lorecodex-ls-limit-field > input {
+    flex: 1;
+    min-width: 0;
+    width: 100%;
+    height: 24px;
+    padding: 0 6px;
+    font-size: 11.5px;
+    font-variant-numeric: tabular-nums;
+}
+
 .lorecodex-prog-sub.err {
     color: var(--lc-seal);
 }

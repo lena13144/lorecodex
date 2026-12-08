@@ -100,6 +100,8 @@ const defaultSettings = {
     uiTheme: 'lamp',
     loreSenseEnabled: false,
     loreSenseMode: 'auto',
+    loreSenseMaxChars: 16000,
+    loreSenseMaxEntries: 0,
 };
 
 let corporaCache = [];
@@ -1137,7 +1139,15 @@ async function runLoreRetrieval(chat) {
 
 const LORESENSE_DEFAULT_DEPTH = 3;
 const LORESENSE_DEFAULT_MAX_CHARS = 16000;
+const LORESENSE_DEFAULT_MAX_ENTRIES = 0;
 const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
+
+function normalizeNonNegInt(val, fallback) {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.floor(n);
+}
 const LORESENSE_SOURCE_LABELS = {
     keyword: '关键词',
     semantic: '语义',
@@ -1242,7 +1252,7 @@ function renderLoreSensePreview() {
         ? `<div class="lorecodex-preview-scenes">${selected.map((it) => renderLoreSenseItemRow(it)).join('')}</div>`
         : `<div class="lorecodex-muted">${escHtml(snap.reason || '本轮无新触发条目')}</div>`;
     const overflowHtml = overflowed.length
-        ? `<div class="lorecodex-ls-subhead">字数上限跳过 (${overflowed.length})</div><div class="lorecodex-preview-scenes">${overflowed.map((it) => renderLoreSenseItemRow({ ...it, reason: it.reason || '超出总字数上限' }, { dropped: true })).join('')}</div>`
+        ? `<div class="lorecodex-ls-subhead">上限跳过 (${overflowed.length})</div><div class="lorecodex-preview-scenes">${overflowed.map((it) => renderLoreSenseItemRow({ ...it, reason: it.reason || '超出选取上限' }, { dropped: true })).join('')}</div>`
         : '';
     const droppedHtml = dropped.length
         ? `
@@ -1411,10 +1421,13 @@ async function runLoreSenseWorldbook(chat) {
             return;
         }
 
+        const maxTotalChars = normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS);
+        const maxEntries = normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES);
         const packed = packWorldbookEntries({
             pinned: result.pinned,
             selected: result.selected,
-            maxTotalChars: LORESENSE_DEFAULT_MAX_CHARS,
+            maxTotalChars,
+            maxEntries,
             includeConstantInInjection: 'local',
         });
         const formatted = formatLoreSensePayload(packed.injectedEntries, {
@@ -1520,6 +1533,8 @@ jQuery(async () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
         $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
         $('#lorecodex_loresense_mode').val(cfg.loreSenseMode || 'auto');
+        $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
+        $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
         const needsApi = !String(cfg.chatBase || '').trim() || !String(cfg.chatModel || '').trim();
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -1830,7 +1845,10 @@ jQuery(async () => {
                 if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
                 return `LoreSense 世界书语义接管已${cfg.loreSenseEnabled ? '启用' : '关闭'}。`;
             }
-            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastLoreSenseSummary ? ' · ' + lastLoreSenseSummary : ''}`;
+            const maxChars = normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS);
+            const maxEntries = normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES);
+            const limLabel = `字数=${maxChars > 0 ? maxChars : '不限'} · 条数=${maxEntries > 0 ? maxEntries : '不限'}`;
+            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · ${limLabel} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastLoreSenseSummary ? ' · ' + lastLoreSenseSummary : ''}`;
         },
         helpString: 'LoreSense 世界书语义接管：/loresense [on|off|clear]',
     }));
@@ -1923,6 +1941,16 @@ jQuery(async () => {
                             <option value="local">纯本地（零 API）</option>
                         </select>
                         <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>
+                    </div>
+                    <div class="lorecodex-ls-limits">
+                        <label class="lorecodex-ls-limit-field" title="单轮世界书注入总字数安全上限（绝不截断单条正文；0 = 不限）">
+                            <span>字数上限</span>
+                            <input id="lorecodex_loresense_max_chars" type="number" min="0" step="1000" class="text_pole" placeholder="0=不限" />
+                        </label>
+                        <label class="lorecodex-ls-limit-field" title="单轮最多选入的绿灯世界书条数（按相关性从高到低；0 = 不限）">
+                            <span>条数上限</span>
+                            <input id="lorecodex_loresense_max_entries" type="number" min="0" step="1" class="text_pole" placeholder="0=不限" />
+                        </label>
                     </div>
                     <div id="lorecodex_loresense_status"></div>
                 </div>
@@ -2076,6 +2104,20 @@ jQuery(async () => {
         cfg.loreSenseMode = String($(this).val() || 'auto');
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
+    });
+
+    $('#lorecodex_loresense_max_chars').on('change', function () {
+        const next = normalizeNonNegInt($(this).val(), LORESENSE_DEFAULT_MAX_CHARS);
+        cfg.loreSenseMaxChars = next;
+        $(this).val(next);
+        saveSettingsDebounced();
+    });
+
+    $('#lorecodex_loresense_max_entries').on('change', function () {
+        const next = normalizeNonNegInt($(this).val(), LORESENSE_DEFAULT_MAX_ENTRIES);
+        cfg.loreSenseMaxEntries = next;
+        $(this).val(next);
+        saveSettingsDebounced();
     });
 
     let loreSenseSkillAbort = null;
