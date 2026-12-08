@@ -700,7 +700,25 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
 const DEFAULT_DECISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
 const DEFAULT_SYSTEMONE_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
-const SYSTEMONE_MAX_QUESTIONS = 120;
+const DEFAULT_SYSTEMONE_MODEL = 'subq-snap-1.3';
+
+async function runWithAutoSplit(items, runSingleBatch, signal = null) {
+    try {
+        return [await runSingleBatch(items)];
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        const st = Number(err?.status || 0);
+        if ((st === 400 || st === 413 || st === 422) && items.length > 1) {
+            const mid = Math.ceil(items.length / 2);
+            const [left, right] = await Promise.all([
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal),
+            ]);
+            return [...left, ...right];
+        }
+        throw err;
+    }
+}
 const DECISION_SCENE_CRITERIA = ['无关', '客串', '相关', '核心'];
 const SYSTEMONE_NOUL_CRITERIA = { true: '该篇章包含回答用户查询的核心剧情或细节', false: '无关或仅泛化提及' };
 const MULTIDIM_TONE_CRITERIA = { true: '情绪氛围契合当前对话或查询意图', false: '氛围违和、过重/过轻或出戏' };
@@ -942,7 +960,7 @@ export async function requestGeminiDecisions(
 
     const isSystemOne = isSystemOneProtocol(decisionBase, decisionModel);
     const url = resolveDecisionEndpoint(decisionBase, decisionModel);
-    const model = String(decisionModel || '').trim() || (isSystemOne ? 'subq-snap-1.2' : DEFAULT_DECISION_MODEL);
+    const model = String(decisionModel || '').trim() || (isSystemOne ? DEFAULT_SYSTEMONE_MODEL : DEFAULT_DECISION_MODEL);
     let payload;
     if (isSystemOne) {
         const sysOneQuestions = {};
@@ -987,7 +1005,9 @@ export async function requestGeminiDecisions(
         }
         if (!res.ok) {
             const rawErr = await res.text().catch(() => '');
-            throw new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+            const err = new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+            err.status = res.status;
+            throw err;
         }
         return await res.json();
     }
@@ -1025,15 +1045,13 @@ export async function runDecisionPoolSearch(
     const aliasGroups = buildAliasHint(q, aliases);
     const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
     const isSystemOne = isSystemOneProtocol(decisionBase, decisionModel);
-    const userBatchSize = lim.decisionBatchSize !== undefined && lim.decisionBatchSize !== '' && lim.decisionBatchSize !== null
-        ? resolveOptionalLimit(lim.decisionBatchSize, SYSTEMONE_MAX_QUESTIONS)
-        : null;
+    const hasUserBatch = lim.decisionBatchSize !== undefined && lim.decisionBatchSize !== '' && lim.decisionBatchSize !== null;
+    const effectiveBatch = hasUserBatch
+        ? resolveOptionalLimit(lim.decisionBatchSize, Infinity)
+        : Infinity;
     let pools;
-    if (userBatchSize !== null) {
-        // Decision API enforces a protocol hard cap (SYSTEMONE_MAX_QUESTIONS=120) per call even when user sets 0 (unlimited)
-        const effectiveBatch = isSystemOne
-            ? (Number.isFinite(userBatchSize) ? Math.min(userBatchSize, SYSTEMONE_MAX_QUESTIONS) : SYSTEMONE_MAX_QUESTIONS)
-            : userBatchSize;
+    if (hasUserBatch) {
+        // Honor user-configured decisionBatchSize verbatim (0 = Infinity, no silent clamping)
         if (!Number.isFinite(effectiveBatch) || visibleArcs.length <= effectiveBatch) {
             pools = [{ name: 'pool1_all', entries: visibleArcs }];
         } else {
@@ -1043,14 +1061,8 @@ export async function runDecisionPoolSearch(
             }
         }
     } else if (isSystemOne) {
-        if (visibleArcs.length <= SYSTEMONE_MAX_QUESTIONS) {
-            pools = [{ name: 'pool1_all', entries: visibleArcs }];
-        } else {
-            pools = [];
-            for (let i = 0; i < visibleArcs.length; i += SYSTEMONE_MAX_QUESTIONS) {
-                pools.push({ name: `batch_${pools.length + 1}`, entries: visibleArcs.slice(i, i + SYSTEMONE_MAX_QUESTIONS) });
-            }
-        }
+        // Zero hardcoded model cap: send as one batch and auto-split on HTTP 400/413/422 if the endpoint enforces a limit
+        pools = [{ name: 'pool1_all', entries: visibleArcs }];
     } else {
         pools = partitionArcsIntoPools(visibleArcs, Math.max(3, keys.length));
     }
@@ -1058,33 +1070,43 @@ export async function runDecisionPoolSearch(
     const keyToks = new Array(keys.length).fill(0);
     let totalTokens = 0;
 
-    // Shot 1: parallel noul across pools
+    // Shot 1: parallel noul across pools (with automatic binary-split fallback on 400/413/422)
+    let splitRot = 0;
     const poolResults = await Promise.all(
         pools.map(async (pool, idx) => {
-            const kIdx = (idx + rot) % keys.length;
-            const lines = [
-                `用户查询：${q}`,
-                aliasHint,
-                '规则：以查询中的核心人物、专有名词、事件为首要锚点，判断各篇章是否包含答案。勿因泛化标题误判。',
-                '',
-            ];
-            const qs = {};
-            for (const { arc } of pool.entries) {
-                const aid = String(arc.arc_id);
-                lines.push(buildArcCatalogLine(arc));
-                qs[`a_${aid}`] = { type: 'noul', instructions: `[A${aid}]含答案？` };
-            }
-            const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
-                apiKey: keys[kIdx],
-                fallbackKeys: keys.filter((_, i) => i !== kIdx),
-                decisionBase,
-                decisionModel,
-                signal,
-            });
-            const tok = Number(data?.usage?.total_input_tokens ?? data?.usage?.input_tokens ?? 0);
-            keyToks[kIdx] += tok;
-            totalTokens += tok;
-            return { pool, data };
+            const subResults = await runWithAutoSplit(
+                pool.entries,
+                async (entries) => {
+                    const kIdx = (idx + rot + splitRot++) % keys.length;
+                    const lines = [
+                        `用户查询：${q}`,
+                        aliasHint,
+                        '规则：以查询中的核心人物、专有名词、事件为首要锚点，判断各篇章是否包含答案。勿因泛化标题误判。',
+                        '',
+                    ];
+                    const qs = {};
+                    for (const { arc } of entries) {
+                        const aid = String(arc.arc_id);
+                        lines.push(buildArcCatalogLine(arc));
+                        qs[`a_${aid}`] = { type: 'noul', instructions: `[A${aid}]含答案？` };
+                    }
+                    const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
+                        apiKey: keys[kIdx],
+                        fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                        decisionBase,
+                        decisionModel,
+                        signal,
+                    });
+                    const tok = Number(data?.usage?.total_input_tokens ?? data?.usage?.input_tokens ?? 0);
+                    keyToks[kIdx] += tok;
+                    totalTokens += tok;
+                    return data;
+                },
+                signal
+            );
+            const mergedAnswers = {};
+            for (const d of subResults) Object.assign(mergedAnswers, d?.answers || {});
+            return { pool, data: { answers: mergedAnswers } };
         })
     );
 
@@ -1148,8 +1170,8 @@ export async function runDecisionPoolSearch(
         bm25Added += 1;
     }
 
-    // 2. Fair per-pool quota for Shot 2 (respects user shot2Budget; 0 = unlimited)
-    const totalShot2Budget = resolveOptionalLimit(lim.shot2Budget, 112);
+    // 2. Fair per-pool quota for Shot 2 (default unlimited; respects user shot2Budget verbatim)
+    const totalShot2Budget = resolveOptionalLimit(lim.shot2Budget, Infinity);
     const perPoolBudget = Number.isFinite(totalShot2Budget)
         ? Math.max(16, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)))
         : Infinity;
@@ -1196,33 +1218,55 @@ export async function runDecisionPoolSearch(
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'gemini-decision-1', rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
     }
 
-    // Shot 2: score merged candidates on the key with lowest token usage so far
+    // Shot 2: score merged candidates (auto-splits on HTTP 400/413/422 if unbatched exceeds endpoint cap)
     const shot2Idx = keyToks.indexOf(Math.min(...keyToks));
-    const scLines = [
-        `用户查询：${q}`,
-        aliasHint,
-        '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
-        '',
-    ];
-    const scQs = {};
-    candidates.forEach((c, i) => {
-        scLines.push(`[S${i}] ${c.text}${c.grepNote ? ' | ' + c.grepNote : ''}`);
-        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
-    });
-    const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
-        apiKey: keys[shot2Idx],
-        fallbackKeys: keys.filter((_, i) => i !== shot2Idx),
-        decisionBase,
-        decisionModel,
-        signal,
-    });
-    totalTokens += Number(r2?.usage?.total_input_tokens ?? r2?.usage?.input_tokens ?? 0);
-    const ans2 = r2?.answers || {};
+    const shot2Batches = [];
+    if (!Number.isFinite(effectiveBatch) || candidates.length <= effectiveBatch) {
+        shot2Batches.push(candidates);
+    } else {
+        for (let i = 0; i < candidates.length; i += effectiveBatch) {
+            shot2Batches.push(candidates.slice(i, i + effectiveBatch));
+        }
+    }
+    let shot2SplitRot = 0;
+    const shot2Nested = await Promise.all(
+        shot2Batches.map((batch, bIdx) =>
+            runWithAutoSplit(
+                batch,
+                async (subBatch) => {
+                    const scLines = [
+                        `用户查询：${q}`,
+                        aliasHint,
+                        '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
+                        '',
+                    ];
+                    const scQs = {};
+                    subBatch.forEach((c, i) => {
+                        scLines.push(`[S${i}] ${c.text}${c.grepNote ? ' | ' + c.grepNote : ''}`);
+                        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
+                    });
+                    const kIdx = (shot2Idx + bIdx + shot2SplitRot++) % keys.length;
+                    const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
+                        apiKey: keys[kIdx],
+                        fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                        decisionBase,
+                        decisionModel,
+                        signal,
+                    });
+                    totalTokens += Number(r2?.usage?.total_input_tokens ?? r2?.usage?.input_tokens ?? 0);
+                    return { batch: subBatch, ans: r2?.answers || {} };
+                },
+                signal
+            )
+        )
+    );
+    const shot2Results = shot2Nested.flat();
 
-    const scoredScenes = candidates
-        .map((c, i) => {
+    const scoredScenes = [];
+    for (const { batch, ans: ans2 } of shot2Results) {
+        batch.forEach((c, i) => {
             const sc = Number(ans2[`s_${i}`]?.score || 0);
-            return {
+            scoredScenes.push({
                 node_id: c.node_id,
                 arc_id: c.arc.arc_id,
                 order: c.sc.order ?? c.arc.order ?? null,
@@ -1230,9 +1274,10 @@ export async function runDecisionPoolSearch(
                 _rrf: { sources: [...new Set([...c.sources, 'rerank'])], rerankScore: sc, score: sc },
                 _grep: c.grepMeta || null,
                 _score: sc,
-            };
-        })
-        .sort((a, b) => b._score - a._score);
+            });
+        });
+    }
+    scoredScenes.sort((a, b) => b._score - a._score);
 
     const finalScenes = applyMaxPerArc(scoredScenes, cap, effectiveMaxPerArc, poolOfArc);
     return {
@@ -1462,8 +1507,12 @@ export async function runHybridRerankDecisionSearch(
         return { took_ms: 0, candidates: [], vectorStatus: 'hybrid', rerankStatus: 'off', bm25Hits: 0, grepHits: 0, inputTokens: 0 };
     }
 
-    // Stage 1: Chunked Rerank wide sweep -> Top-48 (2 parallel batches of 24 * 4 = 96 questions <= 128 cap)
-    const STAGE2_BATCH_SCENES = 24;
+    // Stage 1: Chunked Rerank wide sweep -> Top-48; Stage 2 sends all in one call unless user sets decisionBatchSize (auto-splits on 400/413/422)
+    const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const maxQuestionsPerCall = resolveOptionalLimit(lim.decisionBatchSize, Infinity);
+    const stage2BatchScenes = Number.isFinite(maxQuestionsPerCall)
+        ? Math.max(1, Math.floor(maxQuestionsPerCall / 4))
+        : Infinity;
     const stage1Cap = 48;
     const rrRes = await runChunkedRerankSearch(q, visibleArcs, {
         rerankBase,
@@ -1515,47 +1564,59 @@ export async function runHybridRerankDecisionSearch(
         }
     }
 
-    // Stage 2: Parallel 4D Decision in batches of 24 scenes (<=96 questions/call, <=128 SystemOne hard cap)
+    // Stage 2: Parallel 4D Decision (batch size driven by decisionBatchSize; default 64 scenes/call = 256 questions)
     const aliasGroups = buildAliasHint(q, aliases);
     const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
     const ctxText = String(contextHint || '').trim().slice(0, 320);
     const batches = [];
-    for (let i = 0; i < stage1Candidates.length; i += STAGE2_BATCH_SCENES) {
-        batches.push(stage1Candidates.slice(i, i + STAGE2_BATCH_SCENES));
+    if (!Number.isFinite(stage2BatchScenes) || stage1Candidates.length <= stage2BatchScenes) {
+        batches.push(stage1Candidates);
+    } else {
+        for (let i = 0; i < stage1Candidates.length; i += stage2BatchScenes) {
+            batches.push(stage1Candidates.slice(i, i + stage2BatchScenes));
+        }
     }
 
     const rot = decisionKeyRot++;
+    let hybridSplitRot = 0;
     let batchResponses;
     try {
-        batchResponses = await Promise.all(
-            batches.map(async (batch, bIdx) => {
-                const lines = [
-                    `用户查询：${q}`,
-                    ctxText ? `当前对话语境：${ctxText}` : '',
-                    aliasHint,
-                    '规则：对各候选幕同时评估 4 个独立维度——(1)与查询相关度(0-3)、(2)情绪氛围是否契合当前对话/意图、(3)是否为第一手剧情正文/对话(排除图鉴/大纲/杂项档案)、(4)是否含必须展开原文才能还原的具体台词或细节。',
-                    '',
-                ];
-                const qs = {};
-                batch.forEach((c, i) => {
-                    const grepSnippet = c._grep?.snippet ? ` | [正文命中:${String(c._grep.snippet).slice(0, 48)}]` : '';
-                    lines.push(`[S${i}] ${c.text}${grepSnippet}`);
-                    qs[`r_${i}`] = { type: 'score', instructions: `[S${i}]与查询的相关度`, criteria: DECISION_SCENE_CRITERIA };
-                    qs[`t_${i}`] = { type: 'noul', instructions: `[S${i}]情绪氛围是否契合当前对话或查询意图？`, criteria: MULTIDIM_TONE_CRITERIA };
-                    qs[`p_${i}`] = { type: 'noul', instructions: `[S${i}]是否为第一手剧情正文或人物对话原貌（非图鉴/档案/大纲）？`, criteria: MULTIDIM_PRIMARY_CRITERIA };
-                    qs[`v_${i}`] = { type: 'noul', instructions: `[S${i}]是否含必须展开原文才能还原的具体台词、暗号或细节？`, criteria: MULTIDIM_VERBATIM_CRITERIA };
-                });
-                const kIdx = (rot + bIdx) % keys.length;
-                const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
-                    apiKey: keys[kIdx],
-                    fallbackKeys: keys.filter((_, i) => i !== kIdx),
-                    decisionBase,
-                    decisionModel,
-                    signal,
-                });
-                return { batch, data };
-            })
+        const nestedResponses = await Promise.all(
+            batches.map((batch, bIdx) =>
+                runWithAutoSplit(
+                    batch,
+                    async (subBatch) => {
+                        const lines = [
+                            `用户查询：${q}`,
+                            ctxText ? `当前对话语境：${ctxText}` : '',
+                            aliasHint,
+                            '规则：对各候选幕同时评估 4 个独立维度——(1)与查询相关度(0-3)、(2)情绪氛围是否契合当前对话/意图、(3)是否为第一手剧情正文/对话(排除图鉴/大纲/杂项档案)、(4)是否含必须展开原文才能还原的具体台词或细节。',
+                            '',
+                        ];
+                        const qs = {};
+                        subBatch.forEach((c, i) => {
+                            const grepSnippet = c._grep?.snippet ? ` | [正文命中:${String(c._grep.snippet).slice(0, 48)}]` : '';
+                            lines.push(`[S${i}] ${c.text}${grepSnippet}`);
+                            qs[`r_${i}`] = { type: 'score', instructions: `[S${i}]与查询的相关度`, criteria: DECISION_SCENE_CRITERIA };
+                            qs[`t_${i}`] = { type: 'noul', instructions: `[S${i}]情绪氛围是否契合当前对话或查询意图？`, criteria: MULTIDIM_TONE_CRITERIA };
+                            qs[`p_${i}`] = { type: 'noul', instructions: `[S${i}]是否为第一手剧情正文或人物对话原貌（非图鉴/档案/大纲）？`, criteria: MULTIDIM_PRIMARY_CRITERIA };
+                            qs[`v_${i}`] = { type: 'noul', instructions: `[S${i}]是否含必须展开原文才能还原的具体台词、暗号或细节？`, criteria: MULTIDIM_VERBATIM_CRITERIA };
+                        });
+                        const kIdx = (rot + bIdx + hybridSplitRot++) % keys.length;
+                        const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
+                            apiKey: keys[kIdx],
+                            fallbackKeys: keys.filter((_, i) => i !== kIdx),
+                            decisionBase,
+                            decisionModel,
+                            signal,
+                        });
+                        return { batch: subBatch, data };
+                    },
+                    signal
+                )
+            )
         );
+        batchResponses = nestedResponses.flat();
     } catch (err) {
         if (signal?.aborted) throw err;
         // Graceful degradation: preserve Stage 1 Rerank results without repeating any API call
@@ -1608,7 +1669,7 @@ export async function runHybridRerankDecisionSearch(
         ? kept.slice(0, cap)
         : [...kept, ...scored.filter((x) => x._multidim.tier === 'DROP')].slice(0, minFloor);
 
-    const effDecModel = String(decisionModel || '').trim() || (isSystemOneProtocol(decisionBase, decisionModel) ? 'subq-snap-1.2' : DEFAULT_DECISION_MODEL);
+    const effDecModel = String(decisionModel || '').trim() || (isSystemOneProtocol(decisionBase, decisionModel) ? DEFAULT_SYSTEMONE_MODEL : DEFAULT_DECISION_MODEL);
     return {
         took_ms: Date.now() - t0,
         candidates: finalList,

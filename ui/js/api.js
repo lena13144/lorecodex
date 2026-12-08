@@ -552,12 +552,30 @@ export function findRunningJobForCorpus(corpusId) {
   return null;
 }
 
+const LOREINDEX_NAME_RE = /\.loreindex(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+const LOREPACK_NAME_RE = /\.lorepack(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+const LOREINDEX_FORMAT_RE = /"format"\s*:\s*"lorecodex-index-v\d+"/;
+
+function looksLikeLoreIndexBytes(rawBytes) {
+  if (!rawBytes || !rawBytes.length) return false;
+  try {
+    const td = new TextDecoder('utf-8', { fatal: false });
+    const head = td.decode(rawBytes.subarray(0, Math.min(rawBytes.length, 8192)));
+    if (LOREINDEX_FORMAT_RE.test(head)) return true;
+    if (rawBytes.length > 8192) {
+      const tail = td.decode(rawBytes.subarray(Math.max(8192, rawBytes.length - 4096)));
+      if (LOREINDEX_FORMAT_RE.test(tail)) return true;
+    }
+  } catch (_) {}
+  return false;
+}
+
 export async function previewLocalImportFile({ filename = 'upload.txt', buffer, kind = 'novel', corpusId = 'preview', name = '预览书库', category = '', workers = 8, cleanAds = true, stripBlocks = '', selectedUids = null, filterGameStats = false }) {
   try {
     const be = await getBrowserEngine();
     const rawBytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     const fnameLower = String(filename || '').toLowerCase();
-    const isLorepack = fnameLower.endsWith('.lorepack.json') || fnameLower.endsWith('.loreindex.json');
+    const isLorepack = LOREPACK_NAME_RE.test(fnameLower) || LOREINDEX_NAME_RE.test(fnameLower) || looksLikeLoreIndexBytes(rawBytes);
     if (isLorepack) return { ok: false, skipped: true };
     const isEpub = fnameLower.endsWith('.epub');
     const isJson = kind === 'lore' || fnameLower.endsWith('.json') || fnameLower.endsWith('.jsonl');
@@ -660,7 +678,7 @@ export async function importCorpus(payload) {
     try {
       const rawBytes = decodeBase64ToBytes(payload.contentBase64);
       const fnameLower = String(payload.filename || '').toLowerCase();
-      const isLoreIndex = fnameLower.endsWith('.loreindex.json') || Boolean(payload.sourceContentBase64);
+      const isLoreIndex = Boolean(payload.isLoreIndex) || LOREINDEX_NAME_RE.test(fnameLower) || Boolean(payload.sourceContentBase64) || looksLikeLoreIndexBytes(rawBytes);
       const isEpub = fnameLower.endsWith('.epub');
       const isJson = !isLoreIndex && (payload.kind === 'lore' || fnameLower.endsWith('.json') || fnameLower.endsWith('.jsonl'));
       if (isLoreIndex) {

@@ -200,7 +200,7 @@ export async function openSettingsModal() {
             </div>
             <div class="fld-row-2">
               <div class="fld-group">
-                <label class="fld">Decision 模型名（支持任意决策模型，如 gemini-decision-1 / subq-snap-1.2）</label>
+                <label class="fld">Decision 模型名（支持任意决策模型，如 gemini-decision-1 / subq-snap-1.3）</label>
                 <input id="cfgDecisionModel" type="text" value="${esc(cfg.decisionModel || 'gemini-decision-1')}" placeholder="gemini-decision-1" />
               </div>
               <div class="fld-group">
@@ -242,12 +242,12 @@ export async function openSettingsModal() {
               </div>
               <div class="fld-row-2">
                 <div class="fld-group">
-                  <label class="fld">Decision 单批卷数（默认 120 · 0=不分池全量一次送入）</label>
-                  <input id="cfgLimDecisionBatch" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.decisionBatchSize ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                  <label class="fld">Decision 单批最大问题数（留空/0=不分批，超上限自动二分拆批）</label>
+                  <input id="cfgLimDecisionBatch" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.decisionBatchSize ?? '')}" placeholder="留空不限制（遇接口上限自动二分并发重试；填值原样透传）" />
                 </div>
                 <div class="fld-group">
-                  <label class="fld">Shot 2 候选幕预算（默认 112/150 · 0=不限制）</label>
-                  <input id="cfgLimShot2Budget" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.shot2Budget ?? '')}" placeholder="留空默认（SystemOne 服务端硬上限 128）" />
+                  <label class="fld">Shot 2 候选幕预算（留空/0=不限制，超上限自动二分拆批）</label>
+                  <input id="cfgLimShot2Budget" type="number" min="0" step="1" value="${esc(cfg.retrievalLimits?.shot2Budget ?? '')}" placeholder="留空不限制（可按需手动限定候选幕数）" />
                 </div>
               </div>
               <div class="fld-row-2">

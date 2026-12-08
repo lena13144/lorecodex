@@ -3354,11 +3354,65 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
         assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
 
-        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 120), Infinity, '0 must resolve to Infinity (unlimited)');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 120), Infinity, '"0" must resolve to Infinity');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 120), 250, 'custom positive limit must be preserved verbatim');
-        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 120), 120, 'blank must fall back to default');
+        // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping (even on SystemOne)
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 256), Infinity, '0 must resolve to Infinity (unlimited)');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 256), Infinity, '"0" must resolve to Infinity');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit(250, 256), 250, 'custom positive limit must be preserved verbatim');
+        assert.strictEqual(shared.retrieval.resolveOptionalLimit('', 256), 256, 'blank must fall back to default');
+        let unlimShot1Calls = 0;
+        let unlimShot1Questions = 0;
+        const origFetch5o = globalThis.fetch;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const keys = Object.keys(qs);
+          if (keys.some((k) => k.startsWith('a_'))) {
+            unlimShot1Calls += 1;
+            unlimShot1Questions = keys.length;
+          }
+          const answers = {};
+          for (const k of keys) answers[k] = k.startsWith('a_') ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.0 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 100 } }) };
+        };
+        const manySysOneArcs = Array.from({ length: 270 }, (_, i) => ({
+          arc: { arc_id: `u_${i}`, category: '主线', title: `第${i + 1}章`, characters: ['测试'], description: '摘要' },
+          scenes: [{ node_id: `us_${i}`, title: `幕${i}`, summary: '内容', order: i + 1 }],
+        }));
+        await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', manySysOneArcs, {
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'subq-snap-1.3',
+          retrievalLimits: { decisionBatchSize: 0, shot2Budget: 10, maxPerArc: 0 },
+          limit: 6,
+        });
+        assert.strictEqual(unlimShot1Calls, 1, 'decisionBatchSize=0 must send all 270 arcs in 1 call without silent clamping');
+        assert.strictEqual(unlimShot1Questions, 270, 'decisionBatchSize=0 must preserve all 270 questions verbatim');
+
+        // Verify zero-hardcoding auto-split on HTTP 400/422: endpoint enforcing cap=128 splits 270 -> 135+135 -> 68+67+68+67 automatically
+        const autoSplitSizes = [];
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const keys = Object.keys(qs);
+          if (keys.some((k) => k.startsWith('a_'))) {
+            autoSplitSizes.push(keys.length);
+            if (keys.length > 128) {
+              return { ok: false, status: 400, headers: new Headers({ 'content-type': 'text/plain' }), text: async () => 'max 128 questions exceeded' };
+            }
+          }
+          const answers = {};
+          for (const k of keys) answers[k] = k.startsWith('a_') ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.0 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 100 } }) };
+        };
+        const autoSplitOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', manySysOneArcs, {
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionKeys: 'sk-subq-test',
+          decisionModel: 'any-model-name',
+          limit: 6,
+        });
+        assert.strictEqual(autoSplitSizes[0], 270, 'Default unbatched call must try all 270 arcs first with zero hardcoded cap');
+        assert(autoSplitSizes.some((n) => n <= 128) && autoSplitOut.candidates.length === 6, 'HTTP 400 limit error must auto-split in half and succeed seamlessly');
+        globalThis.fetch = origFetch5o;
         const unlimOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
           decisionBase: 'https://custom-relay.example.com/v1/systemone',
           decisionKeys: 'sk-custom-test',
@@ -3444,7 +3498,8 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(hybOut.candidates[0]?._multidim?.tier, 'READ_FULL');
         assert(shared.retrieval.formatMultidimTag(hybOut.candidates[0]._multidim).includes('推荐读原文'), 'formatMultidimTag must render tier label');
 
-        // Verify 2-batch parallel 96x2 fan-out when Stage 1 yields >24 scenes (e.g. 30 scenes -> 24 + 6)
+        // Verify default 256-question Snap 1.3 budget fits 30 Stage-1 scenes (120 questions) in 1 single call,
+        // and explicit decisionBatchSize: 96 fans out into 2 parallel batches (24 + 6 scenes)
         const manyArcs = Array.from({ length: 10 }, (_, ai) => ({
           arc: { arc_id: `ha_${ai}`, category: ai % 2 === 0 ? '主线' : '密会剧情', title: `卷${ai}`, characters: ['测试角色'], description: '测试描述' },
           scenes: Array.from({ length: 3 }, (_, si) => ({
@@ -3483,6 +3538,21 @@ async function testMcpAndBrowserEngine() {
           }
           throw new Error('Unexpected fetch URL in 5q-2batch: ' + u);
         };
+        const hyb1Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
+          rerankBase: 'https://mock.local/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+          decisionBase: 'https://api.subq.ai/v1',
+          decisionKeys: 'sk-subq-1,sk-subq-2',
+          decisionModel: 'subq-snap-1.3',
+          limit: 10,
+        });
+        assert.strictEqual(batchCalls, 1, '30 Stage-1 candidates (120 questions) must fit in 1 call under default 256-question Snap 1.3 budget');
+        assert.strictEqual(batchQCounts[0], 120, 'Single Stage-2 batch must send all 30 * 4 = 120 questions');
+        assert.strictEqual(hyb1Batch.candidates[0]?.node_id, 'hs_9_2', 'Hidden gem must be promoted to #1');
+
+        batchCalls = 0;
+        batchQCounts.length = 0;
         const hyb2Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
           rerankBase: 'https://mock.local/v1',
           rerankKey: 'sk-rr',
@@ -3490,9 +3560,10 @@ async function testMcpAndBrowserEngine() {
           decisionBase: 'https://api.subq.ai/v1',
           decisionKeys: 'sk-subq-1,sk-subq-2',
           decisionModel: 'subq-snap-1.2',
+          retrievalLimits: { decisionBatchSize: 96 },
           limit: 10,
         });
-        assert.strictEqual(batchCalls, 2, '30 Stage-1 candidates must fan out into 2 parallel Stage-2 Decision batches');
+        assert.strictEqual(batchCalls, 2, 'decisionBatchSize=96 must fan out 30 Stage-1 candidates into 2 parallel Stage-2 Decision batches');
         assert(batchQCounts.every((n) => n <= 96), `Each Stage-2 batch must stay <=96 questions, got ${batchQCounts.join(',')}`);
         assert.strictEqual(hyb2Batch.candidates[0]?.node_id, 'hs_9_2', 'Second-batch hidden gem must be promoted to #1 after merged 4D scoring');
         assert.strictEqual(hyb2Batch.inputTokens, 1000, 'Token usage across both parallel batches must be summed');

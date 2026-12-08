@@ -244,7 +244,35 @@ export function openImportModal() {
     if (!isLore && $('#impCategory').value === '档案设定') $('#impCategory').value = '正文';
   };
 
+  const LOREINDEX_NAME_RE = /\.loreindex(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+  const LOREPACK_NAME_RE = /\.lorepack(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+  const BUNDLE_SUFFIX_RE = /\.(?:lorepack|loreindex)(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+  const LOREINDEX_FORMAT_RE = /"format"\s*:\s*"lorecodex-index-v\d+"/;
+
+  const detectJsonBundleKind = async (file) => {
+    if (!file) return null;
+    const name = String(file.name || '');
+    if (LOREINDEX_NAME_RE.test(name)) return 'loreindex';
+    if (LOREPACK_NAME_RE.test(name)) return 'lorepack';
+    if (!name.toLowerCase().endsWith('.json')) return null;
+    try {
+      const head = await file.slice(0, 8192).text();
+      const tail = file.size > 8192 ? await file.slice(Math.max(8192, file.size - 4096)).text() : '';
+      if (LOREINDEX_FORMAT_RE.test(head) || LOREINDEX_FORMAT_RE.test(tail)) return 'loreindex';
+      if (/"indexData"\s*:/.test(head)) {
+        if (file.size > 32 * 1024 * 1024) return 'lorepack';
+        const full = await file.text();
+        return /"textsData"\s*:/.test(full) ? 'lorepack' : 'loreindex';
+      }
+    } catch (_) {
+      // Ignore read errors and fall through to normal handling
+    }
+    return null;
+  };
+
   let previewSeq = 0;
+  let fileSelectSeq = 0;
+  let selectedBundleKind = null;
   // 世界书条目勾选：null 表示未解析（非世界书或解析失败），此时按旧行为导入已启用条目。
   let loreEntries = null;
   let loreChecked = new Set();
@@ -292,7 +320,7 @@ export function openImportModal() {
   const runFileSplitPreview = async (file, { keepLoreSelection = false } = {}) => {
     const wrap = $('#impSplitPreviewWrap');
     if (!wrap) return;
-    if (!file || file.name.toLowerCase().endsWith('.lorepack.json') || file.name.toLowerCase().endsWith('.loreindex.json')) {
+    if (!file || selectedBundleKind === 'lorepack' || selectedBundleKind === 'loreindex' || LOREPACK_NAME_RE.test(file.name) || LOREINDEX_NAME_RE.test(file.name)) {
       wrap.style.display = 'none';
       wrap.innerHTML = '';
       return;
@@ -376,9 +404,13 @@ export function openImportModal() {
   let lastAutoSlug = '';
   let lastAutoName = '';
 
-  const handleFile = (file) => {
+  const handleFile = async (file) => {
     if (!file) return;
+    const fSeq = ++fileSelectSeq;
     selectedFile = file;
+    const bundleKind = await detectJsonBundleKind(file);
+    if (fSeq !== fileSelectSeq || seq !== getModalSeq()) return;
+    selectedBundleKind = bundleKind;
     const startLlmBtn = $('#impStartLlmBtn');
     if (startLlmBtn) {
       startLlmBtn.style.display = 'none';
@@ -386,8 +418,8 @@ export function openImportModal() {
       startLlmBtn.textContent = '开始 LLM 建立目录';
     }
     const lower = file.name.toLowerCase();
-    const isLorepack = lower.endsWith('.lorepack.json');
-    const isLoreIndex = lower.endsWith('.loreindex.json');
+    const isLorepack = bundleKind === 'lorepack';
+    const isLoreIndex = bundleKind === 'loreindex';
     const idxSrcWrap = $('#impIndexSourceWrap');
     if (idxSrcWrap) idxSrcWrap.style.display = isLoreIndex ? 'flex' : 'none';
     if (!isLoreIndex) {
@@ -404,7 +436,7 @@ export function openImportModal() {
     }
     const startBtn = $('#impStartBtn');
     if (startBtn) startBtn.disabled = false;
-    const stem = file.name.replace(/\.(?:lorepack|loreindex)\.json$/i, '').replace(/\.[^.]+$/, '');
+    const stem = file.name.replace(BUNDLE_SUFFIX_RE, '').replace(/\.[^.]+$/, '');
     const slug = suggestCorpusId(stem, state.corpora.map((c) => c.id));
     const curId = $('#impCorpusId').value.trim();
     const curName = $('#impName').value.trim();
@@ -490,7 +522,8 @@ export function openImportModal() {
     $('#impJobStatus').textContent = '正在读取文件并启动导入...';
 
     try {
-      const isLoreIndex = selectedFile.name.toLowerCase().endsWith('.loreindex.json');
+      const detectedKind = selectedBundleKind || (await detectJsonBundleKind(selectedFile));
+      const isLoreIndex = detectedKind === 'loreindex' || LOREINDEX_NAME_RE.test(selectedFile.name);
       if (isLoreIndex && !selectedIndexSourceFile) {
         startBtn.disabled = false;
         $('#impJobWrap').style.display = 'none';
@@ -499,12 +532,13 @@ export function openImportModal() {
       const contentBase64 = await readBase64(selectedFile);
       const sourceContentBase64 = isLoreIndex && selectedIndexSourceFile ? await readBase64(selectedIndexSourceFile) : '';
       if (seq !== getModalSeq()) return;
-      const isLorepack = selectedFile.name.toLowerCase().endsWith('.lorepack.json');
+      const isLorepack = detectedKind === 'lorepack' || LOREPACK_NAME_RE.test(selectedFile.name);
       const res = await importCorpus({
         kind,
         corpusId,
         name: $('#impName').value.trim() || corpusId,
         filename: selectedFile.name,
+        isLoreIndex,
         contentBase64,
         sourceFilename: isLoreIndex && selectedIndexSourceFile ? selectedIndexSourceFile.name : '',
         sourceContentBase64,

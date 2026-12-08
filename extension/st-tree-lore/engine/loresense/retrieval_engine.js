@@ -19,7 +19,23 @@ import { buildRpQuery, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAb
 
 const RERANK_CHUNK_SIZE = 30;
 const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
-const DECISION_MAX_QUESTIONS = 120;
+async function runWithAutoSplit(items, runSingleBatch, signal = null) {
+    try {
+        return [await runSingleBatch(items)];
+    } catch (err) {
+        if (signal?.aborted) throw err;
+        const st = Number(err?.status || 0);
+        if ((st === 400 || st === 413 || st === 422) && items.length > 1) {
+            const mid = Math.ceil(items.length / 2);
+            const [left, right] = await Promise.all([
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal),
+            ]);
+            return [...left, ...right];
+        }
+        throw err;
+    }
+}
 const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
@@ -339,7 +355,7 @@ export async function requestDecisionApi(
     const isOpenAiChat = /\/chat\/completions$/i.test(rawBase);
     const isSysOne = !isOpenAiChat && isSystemOneProtocol(rawBase, model);
     const url = isOpenAiChat ? rawBase : resolveDecisionEndpoint(rawBase, model);
-    const effectiveModel = model || (isSysOne ? 'subq-snap-1.2' : 'gemini-decision-1');
+    const effectiveModel = model || (isSysOne ? 'subq-snap-1.3' : 'gemini-decision-1');
 
     let bodyObj;
     if (isOpenAiChat) {
@@ -421,7 +437,9 @@ export async function requestDecisionApi(
             }
             if (!res.ok) {
                 const errTxt = await res.text().catch(() => '');
-                throw new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
+                const err = new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
+                err.status = res.status;
+                throw err;
             }
             return await res.json();
         }
@@ -575,7 +593,8 @@ export async function runSemanticWorldbookSearch({
     const scanCardMaxChars = resolveOptionalLimit(lim.scanCardMaxChars ?? config.scanCardMaxChars, 2000);
     const rerankQueryMaxChars = resolveOptionalLimit(lim.rerankQueryMaxChars ?? config.rerankQueryMaxChars, RERANK_DEFAULT_QUERY_MAX_CHARS);
     const turnMaxChars = resolveOptionalLimit(lim.turnMaxChars ?? config.turnMaxChars, Infinity);
-    const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, 40);
+    const decisionMaxQuestions = resolveOptionalLimit(lim.decisionBatchSize ?? config.decisionBatchSize, Infinity);
+    const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, Infinity);
     const linkMaxSeeds = resolveOptionalLimit(lim.linkMaxSeeds ?? config.linkMaxSeeds, 24);
     const linkMaxEdges = resolveOptionalLimit(lim.linkMaxEdgesPerNode ?? config.linkMaxEdgesPerNode, 12);
 
@@ -866,40 +885,53 @@ export async function runSemanticWorldbookSearch({
             evaluated = evaluated.slice(0, hybridDecisionCap);
         }
 
-        // Batch size: 40 entries * 3 questions = 120 questions/call (external protocol cap: SystemOne 128 questions)
-        const batchEntryCap = Math.floor(DECISION_MAX_QUESTIONS / 3);
+        // Batch size driven by decisionBatchSize (default 256 questions -> 85 entries * 3 = 255 questions; 0 = unlimited single batch)
+        const batchEntryCap = Number.isFinite(decisionMaxQuestions)
+            ? Math.max(1, Math.floor(decisionMaxQuestions / 3))
+            : Infinity;
         const batches = [];
-        for (let i = 0; i < evaluated.length; i += batchEntryCap) {
-            batches.push(evaluated.slice(i, i + batchEntryCap));
+        if (!Number.isFinite(batchEntryCap) || evaluated.length <= batchEntryCap) {
+            batches.push(evaluated);
+        } else {
+            for (let i = 0; i < evaluated.length; i += batchEntryCap) {
+                batches.push(evaluated.slice(i, i + batchEntryCap));
+            }
         }
 
         try {
-            const batchResponses = await Promise.all(
-                batches.map(async (batch) => {
-                    const lines = [
-                        `当前对话与语境：\n${semanticQuery}`,
-                        '',
-                        '规则：评估以下每条世界书是否应该注入本轮 RP：',
-                        '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
-                        '',
-                    ];
-                    const qs = {};
-                    batch.forEach((c, i) => {
-                        const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars });
-                        const prov = c.provenance ? ` | [${c.provenance}]` : '';
-                        lines.push(`[E${i}] (id=${c.id}) ${card}${prov}`);
-                        qs[`r_${i}`] = { type: 'score', instructions: `[E${i}]与当前对话相关度`, criteria: DECISION_REL_CRITERIA };
-                        qs[`v_${i}`] = { type: 'noul', instructions: `[E${i}]氛围是否契合当前对话不出戏？`, criteria: DECISION_VIBE_CRITERIA };
-                        qs[`n_${i}`] = { type: 'noul', instructions: `[E${i}]下一轮回复是否需要此设定？`, criteria: DECISION_NEED_CRITERIA };
-                    });
-                    const raw = await requestDecisionApi(lines.join('\n'), qs, decisionCfg, {
-                        signal,
-                        timeoutMs,
-                        fetchImpl,
-                    });
-                    return { batch, parsed: parseDecisionAnswers(raw, batch) };
-                })
+            const nestedResponses = await Promise.all(
+                batches.map((batch) =>
+                    runWithAutoSplit(
+                        batch,
+                        async (subBatch) => {
+                            const lines = [
+                                `当前对话与语境：\n${semanticQuery}`,
+                                '',
+                                '规则：评估以下每条世界书是否应该注入本轮 RP：',
+                                '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
+                                '',
+                            ];
+                            const qs = {};
+                            subBatch.forEach((c, i) => {
+                                const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars });
+                                const prov = c.provenance ? ` | [${c.provenance}]` : '';
+                                lines.push(`[E${i}] (id=${c.id}) ${card}${prov}`);
+                                qs[`r_${i}`] = { type: 'score', instructions: `[E${i}]与当前对话相关度`, criteria: DECISION_REL_CRITERIA };
+                                qs[`v_${i}`] = { type: 'noul', instructions: `[E${i}]氛围是否契合当前对话不出戏？`, criteria: DECISION_VIBE_CRITERIA };
+                                qs[`n_${i}`] = { type: 'noul', instructions: `[E${i}]下一轮回复是否需要此设定？`, criteria: DECISION_NEED_CRITERIA };
+                            });
+                            const raw = await requestDecisionApi(lines.join('\n'), qs, decisionCfg, {
+                                signal,
+                                timeoutMs,
+                                fetchImpl,
+                            });
+                            return { batch: subBatch, parsed: parseDecisionAnswers(raw, subBatch) };
+                        },
+                        signal
+                    )
+                )
             );
+            const batchResponses = nestedResponses.flat();
 
             const kept = [];
             for (const { batch, parsed } of batchResponses) {

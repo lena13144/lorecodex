@@ -822,8 +822,13 @@ const server = http.createServer(async (req, res) => {
       }
 
       // Direct hydration path for index-only `.loreindex.json` paired with a local source novel.
+      // Matches duplicate-download suffixes (e.g. `book.loreindex (1).json`), explicit flag, or top-level format marker.
       const fnameLower = String(payload.filename || '').toLowerCase();
-      if (fnameLower.endsWith('.loreindex.json') || payload.sourceContentBase64) {
+      const LOREINDEX_NAME_RE = /\.loreindex(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+      const headSample = fileBuffer.subarray(0, Math.min(fileBuffer.length, 8192)).toString('utf8');
+      const tailSample = fileBuffer.length > 8192 ? fileBuffer.subarray(Math.max(8192, fileBuffer.length - 4096)).toString('utf8') : '';
+      const hasIndexFormat = /"format"\s*:\s*"lorecodex-index-v\d+"/.test(headSample) || /"format"\s*:\s*"lorecodex-index-v\d+"/.test(tailSample);
+      if (Boolean(payload.isLoreIndex) || LOREINDEX_NAME_RE.test(fnameLower) || Boolean(payload.sourceContentBase64) || hasIndexFormat) {
         const srcB64 = String(payload.sourceContentBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
         if (!srcB64) {
           return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
