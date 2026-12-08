@@ -2258,6 +2258,25 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
+    async function crossfireSearch(rawQuery, apiCfg = {}, { maxOrder: rawMaxOrder, limit = 18, signal = null } = {}) {
+        const maxOrder = resolveMaxOrder(rawMaxOrder);
+        const visibleArcs = (indexData.arcs || [])
+            .filter((a) => isOrderAllowed(a.order, maxOrder))
+            .map((a) => ({
+                arc: a,
+                scenes: (a.scenes || []).filter((s) => isOrderAllowed(effectiveSceneOrder(s, a), maxOrder)),
+            }))
+            .filter((x) => x.scenes.length > 0);
+        const cf = await runAgentCrossFireTool(rawQuery, apiCfg, { visibleArcs, maxOrder, limit, signal });
+        return {
+            ...cf,
+            candidates: (cf.candidates || []).map((c) => ({
+                ...c,
+                multidim_tag: formatMultidimTag(c._multidim || c._rrf?.multidim),
+            })),
+        };
+    }
+
     return {
         id: corpusId,
         name: corpusConfig.name,
@@ -2269,6 +2288,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         getTreeIndex,
         getSceneText,
         grepScenes,
+        crossfireSearch,
         getLibrarianMemory: () => librarianNotes,
         updateLibrarianMemory: async (actionPayload) => {
             const res = applyLibrarianMemoryActionInBrowser(librarianNotes, actionPayload);

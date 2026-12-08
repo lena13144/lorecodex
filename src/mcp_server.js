@@ -9,6 +9,7 @@ const { execFile } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
 const { resolveCorpusFiles } = require('./tree_agent');
 const { normalizeCustomHeaders } = require('./llm_stream');
+const { matchLibrarianNotes } = require('./librarian_memory');
 const { detectPythonBin, formatCharCount, writeJsonAtomic } = require('./utils');
 
 const execFileAsync = promisify(execFile);
@@ -44,12 +45,34 @@ function parseOptionalTemp(val) {
   return Number.isFinite(n) && n >= 0 && n <= 2 ? n : null;
 }
 
+function cleanApiBaseUrl(u) {
+  return String(u || '')
+    .trim()
+    .replace(/\/+$/, '')
+    .replace(/\/(?:chat\/completions|models)$/i, '')
+    .replace(/\/+$/, '');
+}
+
+function normalizeRetrievalMode(val) {
+  return String(val || '').trim().toLowerCase() === 'low-cost' ? 'low-cost' : 'agent';
+}
+
 function loadRuntimeConfig() {
   const base = {
     defaultCorpus: 'demo-chronicles',
+    retrievalMode: 'agent',
     chatBase: '',
     chatKey: '',
     chatModel: 'deepseek-chat',
+    rerankBase: '',
+    rerankKey: '',
+    rerankModel: '',
+    decisionKeys: '',
+    decisionBase: '',
+    decisionModel: 'gemini-decision-1',
+    fastEngine: 'auto',
+    customRetrievalPrompt: '',
+    retrievalLimits: {},
     maxTokens: null,
     temperature: null,
     reasoningEffort: null,
@@ -67,11 +90,27 @@ function loadRuntimeConfig() {
   const envChatKey = String(process.env.CHAT_KEY || process.env.DEEPSEEK_API_KEY || process.env.OPENAI_API_KEY || '').trim();
   const envChatModel = String(process.env.CHAT_MODEL || '').trim();
   const envMaxTokens = String(process.env.CHAT_MAX_TOKENS || '').trim();
+  if (process.env.RETRIEVAL_MODE) base.retrievalMode = normalizeRetrievalMode(process.env.RETRIEVAL_MODE);
+  else base.retrievalMode = normalizeRetrievalMode(base.retrievalMode);
   if (envChatBase) base.chatBase = envChatBase;
   if (envChatKey) base.chatKey = envChatKey;
   if (envChatModel) base.chatModel = envChatModel;
   if (!base.chatBase) {
     base.chatBase = process.env.DEEPSEEK_API_KEY ? 'https://api.deepseek.com/v1' : 'https://api.openai.com/v1';
+  }
+  if (process.env.RERANK_BASE) base.rerankBase = cleanApiBaseUrl(process.env.RERANK_BASE);
+  if (process.env.RERANK_KEY) base.rerankKey = String(process.env.RERANK_KEY).trim();
+  if (process.env.RERANK_MODEL) base.rerankModel = String(process.env.RERANK_MODEL).trim();
+  if (process.env.DECISION_KEYS) base.decisionKeys = String(process.env.DECISION_KEYS).trim();
+  if (process.env.DECISION_BASE) base.decisionBase = String(process.env.DECISION_BASE).trim();
+  if (process.env.DECISION_MODEL) base.decisionModel = String(process.env.DECISION_MODEL).trim();
+  if (process.env.FAST_ENGINE) base.fastEngine = String(process.env.FAST_ENGINE).trim().toLowerCase();
+  else base.fastEngine = String(base.fastEngine || 'auto').trim().toLowerCase() || 'auto';
+  if (process.env.CUSTOM_RETRIEVAL_PROMPT !== undefined) {
+    base.customRetrievalPrompt = String(process.env.CUSTOM_RETRIEVAL_PROMPT);
+  }
+  if (!base.retrievalLimits || typeof base.retrievalLimits !== 'object' || Array.isArray(base.retrievalLimits)) {
+    base.retrievalLimits = {};
   }
   const rawMaxTokens = envMaxTokens || base.maxTokens || base.max_tokens;
   const parsedMaxTokens = Number(rawMaxTokens);
@@ -177,6 +216,7 @@ const MCP_TOOLS = [
         character: { type: 'string', description: 'Optional character / entity name (auto-expands aliases)' },
         keyword: { type: 'string', description: 'Optional keyword matching chapter title, description, key_items, or scene summaries' },
         tone: { type: 'string', description: 'Optional tone tag filter' },
+        limit: { type: 'number', description: 'Max arcs to display (default 80; 0 = unlimited)' },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
       required: [],
@@ -185,7 +225,7 @@ const MCP_TOOLS = [
   {
     name: 'lorecodex_expand_arc',
     description:
-      'Expand 1 to 10 story arcs (chapters) into their Level-2 scene catalog (node_id, title, order, tone_tags, character count, and scene summary) without loading raw scene prose.',
+      'Expand story arcs (chapters) into their Level-2 scene catalog (node_id, title, order, tone_tags, character count, and scene summary) without loading raw scene prose.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -193,7 +233,7 @@ const MCP_TOOLS = [
         arc_ids: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Array of arc_id strings to expand (up to 10, e.g. ["0001", "0002"])',
+          description: 'Array of arc_id strings to expand (e.g. ["0001", "0002"])',
         },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
@@ -203,7 +243,7 @@ const MCP_TOOLS = [
   {
     name: 'lorecodex_grep_scenes',
     description:
-      'Millisecond in-RAM full-text alias & cameo scanner across all scenes in the corpus. Automatically expands character aliases, detects unindexed cameo appearances, supports multi-term co-occurrence (space-separated terms), and returns surrounding dialogue snippets with node_id and arc_id.',
+      'Millisecond in-RAM full-text alias & cameo scanner across all scenes in the corpus. Automatically expands character aliases, detects unindexed cameo appearances, supports multi-term co-occurrence (space-separated terms), pagination, and diversity/rarity sorting.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -214,7 +254,13 @@ const MCP_TOOLS = [
         },
         category: { type: 'string', description: 'Optional category filter' },
         tone: { type: 'string', description: 'Optional tone tag filter' },
-        limit: { type: 'number', description: 'Max hits to return (default 20, max 60)' },
+        sort_by: {
+          type: 'string',
+          enum: ['relevance', 'diversity', 'rarity'],
+          description: 'Result ordering: "relevance" (default), "diversity" (spread across timeline buckets), or "rarity" (surface rare/side-arc hits)',
+        },
+        offset: { type: 'number', description: 'Pagination offset (default 0)' },
+        limit: { type: 'number', description: 'Max hits to return per page (default 24, max 100)' },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
       required: ['query'],
@@ -223,7 +269,7 @@ const MCP_TOOLS = [
   {
     name: 'lorecodex_read_scenes',
     description:
-      'Batch read the full, lossless Level-3 original text of 1 to 10 scene nodes by node_id. Use this after locating candidate scenes via lorecodex_expand_arc or lorecodex_grep_scenes.',
+      'Batch read the full, lossless Level-3 original text of scene nodes by node_id. Use this after locating candidate scenes via lorecodex_expand_arc, lorecodex_character_timeline, or lorecodex_grep_scenes.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -231,7 +277,7 @@ const MCP_TOOLS = [
         scene_node_ids: {
           type: 'array',
           items: { type: 'string' },
-          description: 'Array of scene node_id strings to read (max 10 per call, e.g. ["0001", "0002"])',
+          description: 'Array of scene node_id strings to read (e.g. ["0001", "0002"])',
         },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
@@ -239,17 +285,102 @@ const MCP_TOOLS = [
     },
   },
   {
+    name: 'lorecodex_crossfire_search',
+    description:
+      'Direct one-step Cross-Fire semantic & lexical search across all scenes (BM25F + in-RAM Grep + zero-vector Decision / Rerank multi-dimensional scoring when DECISION_KEYS or RERANK_* is configured; gracefully degrades to local BM25F + Grep RRF when no fast-engine key is set). Does NOT require CHAT_KEY or a sidecar LLM. Ideal for locating fuzzy plot events, foreshadowing, or character relationships before calling lorecodex_read_scenes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
+        query: {
+          type: 'string',
+          description: 'Clean natural-language query or keywords describing the plot event, relationship, or detail to locate',
+        },
+        limit: { type: 'number', description: 'Max candidate scenes to return (default 18, range 3-24)' },
+        fast_engine: {
+          type: 'string',
+          enum: ['auto', 'hybrid', 'decision', 'chunked-rerank', 'rerank', 'off'],
+          description: 'Optional override for fast engine ("auto", "hybrid", "decision", "chunked-rerank", "rerank", or "off" for local BM25F+Grep only)',
+        },
+        max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'lorecodex_character_timeline',
+    description:
+      'Build a 100%-coverage chronological timeline of all chapters and scenes where a character appears (auto-expanding character aliases). Ideal for full-arc character history, growth, or cross-volume tracking before batch reading key scenes.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
+        character: { type: 'string', description: 'Character name or alias to trace across the corpus' },
+        category: { type: 'string', description: 'Optional category or series filter' },
+        max_chars: { type: 'number', description: 'Optional output character budget (0 = unlimited; default 32000 or config retrievalLimits.timelineMaxChars)' },
+        max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
+      },
+      required: ['character'],
+    },
+  },
+  {
+    name: 'lorecodex_librarian_memory',
+    description:
+      'Inspect, search, or manage persistent Librarian Memory notes (verified lore facts linked to scene node_ids) for a corpus. Actions: "list" (default, optional query match), "upsert", "delete", "toggle_lock", or "clear".',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
+        action: {
+          type: 'string',
+          enum: ['list', 'upsert', 'delete', 'toggle_lock', 'clear'],
+          description: 'Operation to perform (default: "list")',
+        },
+        query: { type: 'string', description: 'For action="list": optional query string to filter/rank matching notes' },
+        max_order: { type: 'number', description: 'For action="list": optional spoiler-gate order ceiling when matching notes' },
+        limit: { type: 'number', description: 'For action="list" with query: max matched notes (default 10)' },
+        id: { type: 'string', description: 'Note ID (for delete, toggle_lock, or updating an existing note via upsert)' },
+        topic: { type: 'string', description: 'For action="upsert": concise topic title of the lore note' },
+        summary: { type: 'string', description: 'For action="upsert": distilled factual summary backed by verified scenes' },
+        triggers: { type: 'array', items: { type: 'string' }, description: 'For action="upsert": trigger keywords/aliases' },
+        refs: {
+          type: 'array',
+          description: 'For action="upsert": verified scene references (e.g. ["0001"] or [{ node_id, arc_id, title, order }])',
+          items: { type: 'object' },
+        },
+        arc_refs: { type: 'array', items: { type: 'string' }, description: 'For action="upsert": optional related arc_ids' },
+        locked: { type: 'boolean', description: 'For action="upsert" or "toggle_lock": pin note so it is not pruned or cleared' },
+        include_locked: { type: 'boolean', description: 'For action="clear": whether to also remove locked notes (default false)' },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'lorecodex_ask_agent',
     description:
-      'Delegate a complex lore or plot question to LoreCodex’s autonomous multi-turn Tree Agent. The sidecar agent flips through the 3-tier tree and full-text grep in its own isolated context and returns a distilled memory guide, macro arc outlines, and verified scene quotes. Requires chatBase/chatKey configured in config.json or environment variables.',
+      'Delegate a complex lore or plot question to LoreCodex’s autonomous multi-turn Tree Agent (or fast zero-vector Rerank/Decision pipeline). Runs in its own isolated context and returns a distilled memory guide, macro arc outlines, and verified scene quotes. Requires chatBase/chatKey configured in config.json or environment variables.',
     inputSchema: {
       type: 'object',
       properties: {
         corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
         query: { type: 'string', description: 'Question, plot topic, or macro timeline query to investigate' },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
-        max_scenes: { type: 'number', description: 'Max verified scenes to return (0 = auto up to 10)' },
+        max_scenes: { type: 'number', description: 'Max verified scenes to return (0 = auto)' },
         pov: { type: 'string', description: 'Optional POV character name (marks scenes where POV character was absent)' },
+        retrieval_mode: {
+          type: 'string',
+          enum: ['agent', 'low-cost'],
+          description: 'Optional override for retrieval mode ("agent" multi-turn or "low-cost" one-shot)',
+        },
+        fast_engine: {
+          type: 'string',
+          enum: ['auto', 'decision', 'rerank', 'hybrid', 'off'],
+          description: 'Optional override for zero-vector fast engine ("auto", "decision", "rerank", "hybrid", or "off")',
+        },
+        custom_retrieval_prompt: {
+          type: 'string',
+          description: 'Optional custom retrieval instruction override for this query',
+        },
       },
       required: ['query'],
     },
@@ -471,9 +602,10 @@ async function handleToolCall(name, args = {}) {
       return true;
     });
 
-    const shown = matched.slice(0, 80);
+    const rawLimit = args.limit === undefined || args.limit === null || args.limit === '' ? 80 : Number(args.limit);
+    const shown = Number.isFinite(rawLimit) && rawLimit === 0 ? matched : matched.slice(0, Number.isFinite(rawLimit) && rawLimit > 0 ? Math.floor(rawLimit) : 80);
     const lines = [
-      `[${cid}] Matched ${matched.length} arcs${matched.length > shown.length ? ` (showing first ${shown.length})` : ''}:`,
+      `[${cid}] Matched ${matched.length} arcs${matched.length > shown.length ? ` (showing first ${shown.length}; pass limit=0 for all)` : ''}:`,
       ...shown.map((a) => {
         const ord = a.order != null ? ` | order:${a.order}` : '';
         const serTag = a.series ? `${a.series}·` : '';
@@ -490,9 +622,12 @@ async function handleToolCall(name, args = {}) {
     if (!agent?.loaded) {
       throw new Error(`Corpus "${cid}" is not loaded (missing or invalid tree_index.json / tree_texts.json).`);
     }
+    const cfg = loadRuntimeConfig();
+    const maxExpand = Number(cfg.retrievalLimits?.maxExpandArcs);
     const idx = agent.getTreeIndex({ maxOrder: args.max_order });
     const arcMap = new Map((idx.arcs || []).map((a) => [String(a.arc_id), a]));
-    const wanted = (Array.isArray(args.arc_ids) ? args.arc_ids : []).map((x) => String(x).trim()).slice(0, 10);
+    const rawWanted = (Array.isArray(args.arc_ids) ? args.arc_ids : []).map((x) => String(x).trim()).filter(Boolean);
+    const wanted = Number.isFinite(maxExpand) && maxExpand > 0 ? rawWanted.slice(0, Math.floor(maxExpand)) : rawWanted;
     const blocks = [];
     for (const aid of wanted) {
       const a = arcMap.get(aid);
@@ -518,9 +653,12 @@ async function handleToolCall(name, args = {}) {
   if (name === 'lorecodex_grep_scenes') {
     const cid = resolveCorpusId(args.corpus);
     const agent = corpusManager.getAgent(cid);
-    const limit = Math.min(Math.max(Number(args.limit) || 20, 1), 60);
+    const limit = Math.min(Math.max(Number(args.limit) || 24, 1), 100);
+    const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
     const res = agent.grepScenes(String(args.query || ''), {
       limit,
+      offset,
+      sort_by: args.sort_by || 'relevance',
       category: args.category || '',
       tone: args.tone || '',
       maxOrder: args.max_order,
@@ -528,7 +666,9 @@ async function handleToolCall(name, args = {}) {
     if (!res.hits.length) {
       return `[${cid}] Full-text grep (${res.took_ms}ms): 0 hits for "${args.query}"`;
     }
-    const head = `[${cid}] Full-text grep (${res.took_ms}ms): ${res.total} scenes matched (${res.cameo_count} cameo scenes)${
+    const pageNote = res.has_more ? ` | showing ${offset + 1}-${offset + res.hits.length}, next_offset=${res.next_offset}` : '';
+    const sortNote = res.sort_by && res.sort_by !== 'relevance' ? ` | sort=${res.sort_by}` : '';
+    const head = `[${cid}] Full-text grep (${res.took_ms}ms${sortNote}): ${res.total} scenes matched (${res.cameo_count} cameo scenes)${pageNote}${
       !res.all_matched ? ' [partial token match]' : ''
     }`;
     const rows = res.hits.map(
@@ -543,10 +683,12 @@ async function handleToolCall(name, args = {}) {
   if (name === 'lorecodex_read_scenes') {
     const cid = resolveCorpusId(args.corpus);
     const agent = corpusManager.getAgent(cid);
-    const ids = (Array.isArray(args.scene_node_ids) ? args.scene_node_ids : [])
+    const cfg = loadRuntimeConfig();
+    const maxRead = Number(cfg.retrievalLimits?.maxReadScenes);
+    const rawIds = (Array.isArray(args.scene_node_ids) ? args.scene_node_ids : [])
       .map((x) => String(x).trim())
-      .filter(Boolean)
-      .slice(0, 10);
+      .filter(Boolean);
+    const ids = Number.isFinite(maxRead) && maxRead > 0 ? rawIds.slice(0, Math.floor(maxRead)) : rawIds;
     const blocks = [];
     for (const nid of ids) {
       const sc = agent.getSceneText(nid, { maxOrder: args.max_order });
@@ -565,13 +707,135 @@ async function handleToolCall(name, args = {}) {
     return blocks.join('\n\n') || 'No scene_node_ids provided.';
   }
 
+  if (name === 'lorecodex_crossfire_search') {
+    const cid = resolveCorpusId(args.corpus);
+    const agent = corpusManager.getAgent(cid);
+    if (!agent?.loaded) {
+      throw new Error(`Corpus "${cid}" is not loaded (missing or invalid tree_index.json / tree_texts.json).`);
+    }
+    const cfg = loadRuntimeConfig();
+    if (args.fast_engine) cfg.fastEngine = String(args.fast_engine).trim().toLowerCase();
+    const cf = await agent.crossfireSearch(String(args.query || ''), cfg, {
+      maxOrder: args.max_order,
+      limit: args.limit,
+    });
+    if (!cf.candidates?.length) {
+      return `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
+        cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
+      }): 0 hits for "${args.query}"`;
+    }
+    const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
+    const head = `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
+      cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
+    }): ${cf.candidates.length} candidates`;
+    const rows = cf.candidates.map((c, idx) => {
+      const tags = (c._rrf?.sources || []).map((s) =>
+        s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : srcMap[s] || s
+      );
+      if (c.multidim_tag) tags.unshift(c.multidim_tag);
+      if (c._grep?.cameo) tags.push('客串');
+      const line = `${idx + 1}. [node_id=${c.node_id} | arc_id=${c.arc_id} | order=${c.order ?? '?'}][${tags.join('+')}] ${c.text}`;
+      const snip = c._grep?.snippet ? `\n   ↳ snippet: ${c._grep.snippet.slice(0, 140)}` : '';
+      return line + snip;
+    });
+    return [head, ...rows].join('\n');
+  }
+
+  if (name === 'lorecodex_character_timeline') {
+    const cid = resolveCorpusId(args.corpus);
+    const agent = corpusManager.getAgent(cid);
+    if (!agent?.loaded) {
+      throw new Error(`Corpus "${cid}" is not loaded (missing or invalid tree_index.json / tree_texts.json).`);
+    }
+    const cfg = loadRuntimeConfig();
+    const maxChars =
+      args.max_chars !== undefined && args.max_chars !== null && args.max_chars !== ''
+        ? Number(args.max_chars)
+        : cfg.retrievalLimits?.timelineMaxChars;
+    const tl = await agent.getCharacterTimeline(String(args.character || ''), {
+      maxOrder: args.max_order,
+      category: args.category || '',
+      maxChars,
+    });
+    return `[${cid}] Character Timeline (${tl.took_ms}ms | ${tl.totalArcs} arcs, ${tl.totalScenes} scenes):\n${tl.text}`;
+  }
+
+  if (name === 'lorecodex_librarian_memory') {
+    const cid = resolveCorpusId(args.corpus);
+    const agent = corpusManager.getAgent(cid);
+    if (!agent?.loaded) {
+      throw new Error(`Corpus "${cid}" is not loaded (missing or invalid tree_index.json / tree_texts.json).`);
+    }
+    const action = String(args.action || 'list').trim().toLowerCase();
+    if (action === 'list') {
+      const allNotes = agent.getLibrarianMemory() || [];
+      const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(args.max_order) : args.max_order ?? null;
+      const query = String(args.query || '').trim();
+      const aliasGroups = agent.getAliases ? agent.getAliases() : [];
+      const expandAliases = (term) => {
+        const t = String(term || '').trim().toLowerCase();
+        if (!t) return [];
+        const out = new Set([t]);
+        for (const grp of aliasGroups) {
+          if (Array.isArray(grp) && grp.some((g) => String(g).toLowerCase() === t)) {
+            for (const g of grp) out.add(String(g).toLowerCase());
+          }
+        }
+        return [...out];
+      };
+      const notes = query
+        ? matchLibrarianNotes(allNotes, query, {
+            expandAliases,
+            maxOrder: effectiveMaxOrder,
+            limit: Number(args.limit) > 0 ? Math.floor(Number(args.limit)) : 10,
+          })
+        : allNotes;
+      if (!notes.length) {
+        return `[${cid}] Librarian Memory: 0 ${query ? `notes matched "${query}" (total=${allNotes.length})` : 'notes stored'}.`;
+      }
+      const lines = [
+        `[${cid}] Librarian Memory (${notes.length}${query ? ` matched / ${allNotes.length} total` : ' notes'}):`,
+        ...notes.map((n) => {
+          const refIds = (n.refs || []).map((r) => r.node_id).filter(Boolean).join(', ');
+          const lockTag = n.locked ? ' [LOCKED]' : '';
+          const trig = (n.triggers || []).length ? ` | triggers: ${n.triggers.join(', ')}` : '';
+          return `- [id=${n.id}]${lockTag} ${n.topic} (hits=${n.hits || 1}${trig})\n  summary: ${n.summary || '-'}\n  refs: [${refIds}]`;
+        }),
+      ];
+      return lines.join('\n');
+    }
+
+    return withCorpusLock(cid, async () => {
+      const payload = {
+        action,
+        id: args.id,
+        topic: args.topic,
+        summary: args.summary,
+        triggers: args.triggers,
+        refs: args.refs,
+        arc_refs: args.arc_refs,
+        locked: args.locked,
+        includeLocked: Boolean(args.include_locked),
+      };
+      const res = agent.updateLibrarianMemory(payload);
+      return `[${cid}] Librarian Memory action="${action}" completed: changed=${res.changed}, total_notes=${res.notes.length}${
+        res.note ? ` (id=${res.note.id}, topic="${res.note.topic}")` : ''
+      }`;
+    });
+  }
+
   if (name === 'lorecodex_ask_agent') {
     const cid = resolveCorpusId(args.corpus);
     const agent = corpusManager.getAgent(cid);
     const cfg = loadRuntimeConfig();
+    if (args.retrieval_mode) cfg.retrievalMode = normalizeRetrievalMode(args.retrieval_mode);
+    if (args.fast_engine) cfg.fastEngine = String(args.fast_engine).trim().toLowerCase();
+    if (args.custom_retrieval_prompt !== undefined && args.custom_retrieval_prompt !== null) {
+      cfg.customRetrievalPrompt = String(args.custom_retrieval_prompt);
+    }
     if (!cfg.chatBase || !cfg.chatKey) {
       throw new Error(
-        'chatBase or chatKey is not configured in config.json / environment. Use atomic tools (lorecodex_list_series, lorecodex_grep_scenes, lorecodex_read_scenes) directly, or configure config.json.'
+        'chatBase or chatKey is not configured in config.json / environment. Use atomic tools (lorecodex_list_series, lorecodex_character_timeline, lorecodex_grep_scenes, lorecodex_read_scenes) directly, or configure config.json.'
       );
     }
     const out = await agent.search(
@@ -582,11 +846,13 @@ async function handleToolCall(name, args = {}) {
         maxOrder: args.max_order,
         maxScenes: Number(args.max_scenes) || 0,
         pov: args.pov || '',
+        retrievalMode: cfg.retrievalMode,
       },
       cfg
     );
+    const modeNote = out.mode ? `, mode=${out.mode}` : '';
     const parts = [
-      `[${out.corpus_name || cid}] Sidecar Agent completed in ${out.took_ms}ms (${out.turns} turns, skip=${out.skip})`,
+      `[${out.corpus_name || cid}] Sidecar Agent completed in ${out.took_ms}ms (${out.turns} turns${modeNote}, skip=${out.skip})`,
     ];
     if (out.timeline_note) parts.push(`Timeline: ${out.timeline_note}`);
     if (out.guide) parts.push(`\n【Distilled Guide】\n${out.guide}`);

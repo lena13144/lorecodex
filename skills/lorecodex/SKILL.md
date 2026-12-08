@@ -58,10 +58,14 @@ When answering plot, character, timeline, or worldbuilding questions from a Lore
 1. **Discover Corpora & Verify LLM TOC Coverage**:
    Call `lorecodex_list_corpora` to inspect mounted corpus IDs, total volumes/chapters/scenes, `max_order`, and `LLM_TOC` coverage. If `LLM_TOC` is `0/N`, run `lorecodex_build_corpus(action="upgrade")` or `lorecodex_update_index_meta` first.
 2. **Concurrent Turn-1 Routing**:
-   - Call `lorecodex_list_series` (Level-0 volume overview) or `lorecodex_list_arcs` (Level-1 chapter filter by `series`, `character`, `keyword`, or `tone`).
-   - **In parallel**, call `lorecodex_grep_scenes` with key entity names, quotes, or timeline markers (e.g., `"十年前 解散"`). `lorecodex_grep_scenes` automatically expands character aliases and flags `[CAMEO]` appearances where a character speaks in a chapter whose catalog metadata did not list them.
+   - For fuzzy plot events, relationships, or foreshadowing across large corpora, call `lorecodex_crossfire_search` first (one-step BM25F + Grep + Decision/Rerank multi-dimensional scoring; does not require `CHAT_KEY`).
+   - For full-book character arcs or cross-volume history, call `lorecodex_character_timeline` first for 100%-coverage chronological appearances (with automatic alias expansion).
+   - Call `lorecodex_list_series` (Level-0 volume overview) or `lorecodex_list_arcs` (Level-1 chapter filter by `series`, `character`, `keyword`, `tone`, optional `limit=0` for all).
+   - **In parallel**, call `lorecodex_grep_scenes` with key entity names, quotes, or timeline markers (e.g., `"十年前 解散"`). Supports `sort_by` (`"relevance"`, `"diversity"`, `"rarity"`) and `offset` pagination, automatically expands character aliases, and flags `[CAMEO]` appearances where a character speaks in a chapter whose catalog metadata did not list them.
 3. **Expand & Batch Read**:
    - Use `lorecodex_expand_arc` to inspect Level-2 scene summaries within candidate chapters.
-   - Call `lorecodex_read_scenes` with an array of `scene_node_ids` (up to 10 scenes per call) to read lossless Level-3 original prose.
-4. **Cite Verified Nodes**: Always cite verified `[node_id]`s in your synthesis and respect `max_order` when spoiler gating is requested.
-5. **Context-Saving Sub-Agent Mode**: If you want a distilled answer without loading intermediate tool outputs into your own context window, call `lorecodex_ask_agent(corpus, query, max_order)`.
+   - Call `lorecodex_read_scenes` with an array of `scene_node_ids` to read lossless Level-3 original prose.
+4. **Persistent Librarian Memory**:
+   - Use `lorecodex_librarian_memory` (`action: "list" | "upsert" | "delete" | "toggle_lock" | "clear"`) to reuse or record verified lore findings tied to `node_id` references across sessions.
+5. **Cite Verified Nodes**: Always cite verified `[node_id]`s in your synthesis and respect `max_order` when spoiler gating is requested.
+6. **Context-Saving Sub-Agent Mode**: If you want a distilled answer without loading intermediate tool outputs into your own context window, call `lorecodex_ask_agent(corpus, query, max_order, retrieval_mode, fast_engine)` (supports `RERANK_*`, `DECISION_*`, `FAST_ENGINE`, `RETRIEVAL_MODE`, and `CHAT_HEADERS` via `config.json` or env vars).

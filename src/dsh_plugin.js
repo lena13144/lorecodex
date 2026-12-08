@@ -4,8 +4,8 @@
  * LoreCodex Native Plugin for DeepSeek Harness (dsh / @deepseek-ai/cordis)
  *
  * Compatible with `@deepseek-ai/cordis` and `@deepseek-ai/dsh-tools`.
- * Registers all 8 LoreCodex 3-tier tree navigation, millisecond in-RAM alias/cameo grep,
- * sidecar agent distillation, and corpus building tools into `ctx.tools`.
+ * Registers all LoreCodex 3-tier tree navigation, character timeline, Librarian Memory,
+ * millisecond in-RAM alias/cameo grep, sidecar agent distillation, and corpus building tools into `ctx.tools`.
  */
 
 const name = 'lorecodex';

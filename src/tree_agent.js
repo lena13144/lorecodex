@@ -40,6 +40,12 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     grepScenes() {
       return { took_ms: 0, total: 0, cameo_count: 0, all_matched: false, hits: [] };
     },
+    async getCharacterTimeline() {
+      return { text: '语料未加载。', totalArcs: 0, totalScenes: 0, aliasesUsed: [], arcIds: [], nodeIds: [], took_ms: 0 };
+    },
+    async crossfireSearch() {
+      return { took_ms: 0, candidates: [], rerankStatus: 'off', bm25Hits: 0, grepHits: 0 };
+    },
     async search() {
       throw new Error(`Tree index files not found or corrupt for corpus "${corpusId}" in ${corpusDir}`);
     },
@@ -401,6 +407,22 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     return coreAgentPromise;
   }
 
+  async function getCharacterTimeline(character, { maxOrder: rawMaxOrder, category = '', maxChars } = {}) {
+    const { retrieval } = await loadSharedEngine();
+    const maxOrder = resolveMaxOrder(rawMaxOrder);
+    const visible = getVisibleArcs(maxOrder);
+    return retrieval.buildCharacterTimeline(character, visible, {
+      aliases: corpusConfig.aliases || [],
+      category,
+      maxChars,
+    });
+  }
+
+  async function crossfireSearch(rawQuery, effectiveCfg = {}, opts = {}) {
+    const core = await getSharedCoreAgent();
+    return core.crossfireSearch(rawQuery, effectiveCfg, opts);
+  }
+
   async function search(payload, effectiveCfg, opts = {}) {
     const core = await getSharedCoreAgent();
     return core.search(payload, effectiveCfg, opts);
@@ -475,6 +497,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     getAliases() {
       return corpusConfig.aliases || [];
     },
+    resolveMaxOrder,
     getLibrarianMemory() {
       return librarianNotes;
     },
@@ -488,6 +511,8 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
       return { notes: librarianNotes, changed: res.changed, note: res.note || null };
     },
     grepScenes,
+    getCharacterTimeline,
+    crossfireSearch,
     search,
   };
 }
