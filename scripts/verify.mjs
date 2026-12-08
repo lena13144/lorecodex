@@ -2226,7 +2226,13 @@ async function testMcpAndBrowserEngine() {
 
     const toolsRes = await callRpc(2, 'tools/list');
     const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
-    assert(toolNames.includes('lorecodex_list_corpora') && toolNames.includes('lorecodex_grep_scenes'));
+    assert(
+      toolNames.includes('lorecodex_list_corpora') &&
+        toolNames.includes('lorecodex_grep_scenes') &&
+        toolNames.includes('lorecodex_crossfire_search') &&
+        toolNames.includes('lorecodex_character_timeline') &&
+        toolNames.includes('lorecodex_librarian_memory')
+    );
 
     const corporaCall = await callRpc(3, 'tools/call', {
       name: 'lorecodex_list_corpora',
@@ -2236,7 +2242,7 @@ async function testMcpAndBrowserEngine() {
 
     const grepCall = await callRpc(4, 'tools/call', {
       name: 'lorecodex_grep_scenes',
-      arguments: { corpus: 'demo-chronicles', query: 'Zero-7' },
+      arguments: { corpus: 'demo-chronicles', query: 'Zero-7', sort_by: 'diversity', limit: 10 },
     });
     assert(grepCall.result?.content?.[0]?.text.includes('scenes matched'));
 
@@ -2245,6 +2251,33 @@ async function testMcpAndBrowserEngine() {
       arguments: { corpus: 'demo-chronicles', scene_node_ids: ['0001'] },
     });
     assert(readCall.result?.content?.[0]?.text.includes('node_id=0001'));
+
+    const timelineCall = await callRpc(6, 'tools/call', {
+      name: 'lorecodex_character_timeline',
+      arguments: { corpus: 'demo-chronicles', character: 'Zero-7', max_chars: 0 },
+    });
+    assert(!timelineCall.result?.isError, 'lorecodex_character_timeline must succeed');
+    assert(timelineCall.result?.content?.[0]?.text.includes('Character Timeline'));
+
+    const memListCall = await callRpc(7, 'tools/call', {
+      name: 'lorecodex_librarian_memory',
+      arguments: { corpus: 'demo-chronicles', action: 'list' },
+    });
+    assert(!memListCall.result?.isError, 'lorecodex_librarian_memory list must succeed');
+    assert(memListCall.result?.content?.[0]?.text.includes('Librarian Memory'));
+
+    const listArcsAllCall = await callRpc(8, 'tools/call', {
+      name: 'lorecodex_list_arcs',
+      arguments: { corpus: 'demo-chronicles', limit: 0 },
+    });
+    assert(!listArcsAllCall.result?.isError && listArcsAllCall.result?.content?.[0]?.text.includes('Matched'));
+
+    const crossfireCall = await callRpc(9, 'tools/call', {
+      name: 'lorecodex_crossfire_search',
+      arguments: { corpus: 'demo-chronicles', query: 'Zero-7 星港', fast_engine: 'off', limit: 5 },
+    });
+    assert(!crossfireCall.result?.isError, 'lorecodex_crossfire_search must succeed');
+    assert(crossfireCall.result?.content?.[0]?.text.includes('Cross-Fire Search'));
 
     // 3. Test DeepSeek Harness (dsh / @deepseek-ai/cordis) native plugin
     const dshMod = await import(new URL('../src/dsh_plugin.js', import.meta.url).href);
@@ -2264,7 +2297,10 @@ async function testMcpAndBrowserEngine() {
       corporaDir: path.join(ROOT, 'corpora'),
       defaultCorpus: 'demo-chronicles',
     });
-    assert.strictEqual(regList.length, 9, 'DSH plugin must register all 9 LoreCodex tools');
+    assert.strictEqual(regList.length, 12, 'DSH plugin must register all 12 LoreCodex tools');
+    assert(registeredTools.has('lorecodex_crossfire_search'), 'lorecodex_crossfire_search must be registered');
+    assert(registeredTools.has('lorecodex_character_timeline'), 'lorecodex_character_timeline must be registered');
+    assert(registeredTools.has('lorecodex_librarian_memory'), 'lorecodex_librarian_memory must be registered');
     const dshGrepTool = registeredTools.get('lorecodex_grep_scenes');
     assert(dshGrepTool, 'lorecodex_grep_scenes must be registered in Cordis ctx.tools');
     assert.strictEqual(dshGrepTool.parameters.query.required, true);
@@ -3354,6 +3390,37 @@ async function testMcpAndBrowserEngine() {
         assert.strictEqual(subqOut.candidates[0]?.node_id, 'b_17', 'Climax scene #17/20 must rank #1');
         assert.strictEqual(subqOut.inputTokens, 640, 'SubQ usage.input_tokens must be accumulated');
 
+        // 5n-2) Arbitrary custom Decision relay rejecting `input` with 400 must auto-negotiate `state` + noul criteria and cache per URL (zero vendor/path/model hardcoding)
+        const origFetch5n2 = globalThis.fetch;
+        const relaySchemas = [];
+        globalThis.fetch = async (url, init = {}) => {
+          assert.strictEqual(String(url), 'https://arbitrary-relay.example.com/custom-decisions', 'Custom relay URL must stay verbatim');
+          assert.strictEqual(init.headers?.Authorization, 'Bearer sk-custom-relay', 'Non-Google API key must send Bearer auth header');
+          const body = JSON.parse(String(init.body || '{}'));
+          assert.strictEqual(body.model, 'my-decision-model');
+          if (body.input !== undefined) {
+            relaySchemas.push('input');
+            return { ok: false, status: 400, headers: new Headers({ 'content-type': 'application/json' }), text: async () => '{"error":"state is required"}' };
+          }
+          relaySchemas.push('state');
+          assert.strictEqual(typeof body.state, 'string', 'Negotiated payload must use state');
+          const answers = {};
+          for (const [k, q] of Object.entries(body.questions || {})) {
+            if (q.type === 'noul') assert(q.criteria?.true && q.criteria?.false, 'state-schema noul must include criteria');
+            answers[k] = q.type === 'noul' ? { type: 'noul', noul: 0.9 } : { type: 'score', score: 2.5 };
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers }) };
+        };
+        const alphaOut = await shared.retrieval.runDecisionPoolSearch('欧菲露妮留在希岸', [bigArc], {
+          decisionBase: 'https://arbitrary-relay.example.com/custom-decisions',
+          decisionKeys: 'sk-custom-relay',
+          decisionModel: 'my-decision-model',
+          limit: 5,
+        });
+        globalThis.fetch = origFetch5n2;
+        assert.deepStrictEqual(relaySchemas, ['input', 'state', 'state'], 'Shot 1 negotiates input->state once; Shot 2 reuses cached state directly');
+        assert.strictEqual(alphaOut.candidates.length > 0, true);
+
         // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping (even on SystemOne)
         assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 256), Infinity, '0 must resolve to Infinity (unlimited)');
         assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 256), Infinity, '"0" must resolve to Infinity');
@@ -3633,7 +3700,7 @@ async function testMcpAndBrowserEngine() {
       }
     }
 
-    console.log('  PASS: MCP stdio server (9 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
+    console.log('  PASS: MCP stdio server (12 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
   } finally {
     mcpProc.kill();
   }

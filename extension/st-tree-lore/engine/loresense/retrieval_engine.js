@@ -57,10 +57,12 @@ const swipeCache = new Map();
 const DECISION_429_COOLDOWN_MS = 45000;
 let decisionKeyRot = 0;
 const decisionKeyCooldownUntil = new Map();
+const decisionSchemaCache = new Map(); // url -> 'state' | 'input'
 
 export function clearSwipeCache() {
     swipeCache.clear();
     decisionKeyCooldownUntil.clear();
+    decisionSchemaCache.clear();
     decisionKeyRot = 0;
 }
 
@@ -357,42 +359,42 @@ export async function requestDecisionApi(
     const url = isOpenAiChat ? rawBase : resolveDecisionEndpoint(rawBase, model);
     const effectiveModel = model || (isSysOne ? 'subq-snap-1.3' : 'gemini-decision-1');
 
-    let bodyObj;
-    if (isOpenAiChat) {
-        bodyObj = {
-            model: effectiveModel,
-            messages: [
-                {
-                    role: 'system',
-                    content:
-                        '你是世界书门控评估器。仅输出合法 JSON：' +
-                        '{"decisions":[{"index":0,"id":"条目id","relevance":0.0,"vibe":0.0,"need":0.0,"reason":"简短理由"}]}。' +
-                        '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)。若条目包含「触发时机」，优先对照触发时机与当前剧情的匹配度判断，不要输出额外说明。',
-                },
-                { role: 'user', content: sanitizeSurrogates(String(sharedInput || '')) },
-            ],
-        };
-        if (decisionCfg.temperature !== undefined && decisionCfg.temperature !== null && decisionCfg.temperature !== '' && Number.isFinite(Number(decisionCfg.temperature))) {
-            bodyObj.temperature = Number(decisionCfg.temperature);
+    const sanitizedInput = sanitizeSurrogates(String(sharedInput || ''));
+    const buildBody = (schema) => {
+        if (isOpenAiChat) {
+            const obj = {
+                model: effectiveModel,
+                messages: [
+                    {
+                        role: 'system',
+                        content:
+                            '你是世界书门控评估器。仅输出合法 JSON：' +
+                            '{"decisions":[{"index":0,"id":"条目id","relevance":0.0,"vibe":0.0,"need":0.0,"reason":"简短理由"}]}。' +
+                            '对输入中每个 [E{index}] 条目评估 relevance(0-1)、vibe(0-1，防日常误弹沉重黑历史出戏)、need(0-1)。若条目包含「触发时机」，优先对照触发时机与当前剧情的匹配度判断，不要输出额外说明。',
+                    },
+                    { role: 'user', content: sanitizedInput },
+                ],
+            };
+            if (decisionCfg.temperature !== undefined && decisionCfg.temperature !== null && decisionCfg.temperature !== '' && Number.isFinite(Number(decisionCfg.temperature))) {
+                obj.temperature = Number(decisionCfg.temperature);
+            }
+            const mt = Number(decisionCfg.maxTokens);
+            if (Number.isFinite(mt) && mt > 0) obj.max_tokens = Math.floor(mt);
+            const re = String(decisionCfg.reasoningEffort || '').trim().toLowerCase();
+            if (re) obj.reasoning_effort = re;
+            return JSON.stringify(obj);
         }
-        const mt = Number(decisionCfg.maxTokens);
-        if (Number.isFinite(mt) && mt > 0) bodyObj.max_tokens = Math.floor(mt);
-        const re = String(decisionCfg.reasoningEffort || '').trim().toLowerCase();
-        if (re) bodyObj.reasoning_effort = re;
-    } else if (isSysOne) {
-        bodyObj = {
-            model: effectiveModel,
-            state: sanitizeSurrogates(String(sharedInput || '')),
-            questions,
-        };
-    } else {
-        bodyObj = {
-            model: effectiveModel,
-            input: sanitizeSurrogates(String(sharedInput || '')),
-            questions,
-        };
-    }
-    const bodyStr = JSON.stringify(bodyObj);
+        return JSON.stringify(
+            schema === 'state'
+                ? { model: effectiveModel, state: sanitizedInput, questions }
+                : { model: effectiveModel, input: sanitizedInput, questions }
+        );
+    };
+    const cachedSchema = isOpenAiChat ? 'chat' : decisionSchemaCache.get(url);
+    const initialSchema = cachedSchema || (isSysOne ? 'state' : 'input');
+    const schemasToTry = isOpenAiChat || cachedSchema
+        ? [initialSchema]
+        : [initialSchema, initialSchema === 'state' ? 'input' : 'state'];
 
     const now = Date.now();
     let orderedKeys;
@@ -417,31 +419,44 @@ export async function requestDecisionApi(
                 ...(decisionCfg.headers && typeof decisionCfg.headers === 'object' ? decisionCfg.headers : {}),
             };
             if (apiKey) {
-                if (!isOpenAiChat && !isSysOne && (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') || url.includes('googleapis.com'))) {
+                if (!isOpenAiChat && (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !apiKey.startsWith('ya29.') && !apiKey.startsWith('sk-')))) {
                     headers['x-goog-api-key'] = apiKey;
                 } else {
                     headers.Authorization = `Bearer ${apiKey}`;
                 }
             }
 
-            const res = await runnerFetch(url, {
-                method: 'POST',
-                headers,
-                body: bodyStr,
-                signal: mergedSignal,
-            });
-            if (res.status === 429 && apiKey) {
-                decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
-                lastErr = new Error('Decision HTTP 429: rate limited');
-                continue;
+            let hitRateLimit = false;
+            let lastSchemaErr = null;
+            for (let si = 0; si < schemasToTry.length; si++) {
+                const schema = schemasToTry[si];
+                const res = await runnerFetch(url, {
+                    method: 'POST',
+                    headers,
+                    body: buildBody(schema),
+                    signal: mergedSignal,
+                });
+                if (res.status === 429 && apiKey) {
+                    decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
+                    lastErr = new Error('Decision HTTP 429: rate limited');
+                    hitRateLimit = true;
+                    break;
+                }
+                if (!res.ok) {
+                    const errTxt = await res.text().catch(() => '');
+                    const err = new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
+                    err.status = res.status;
+                    lastSchemaErr = err;
+                    if (!isOpenAiChat && (res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
+                        continue; // negotiate alternate state/input schema once on uncached endpoint
+                    }
+                    throw err;
+                }
+                if (!isOpenAiChat) decisionSchemaCache.set(url, schema);
+                return await res.json();
             }
-            if (!res.ok) {
-                const errTxt = await res.text().catch(() => '');
-                const err = new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
-                err.status = res.status;
-                throw err;
-            }
-            return await res.json();
+            if (hitRateLimit) continue;
+            if (lastSchemaErr) throw lastSchemaErr;
         }
         throw lastErr || new Error('Decision 所有 API Key 均触发 429 限流');
     } finally {

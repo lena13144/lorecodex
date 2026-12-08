@@ -731,6 +731,21 @@ function isSystemOneProtocol(decisionBase = '', decisionModel = '') {
     return b.includes('/systemone') || m.startsWith('subq-');
 }
 
+const decisionSchemaCache = new Map(); // url -> 'state' | 'input'
+
+function buildDecisionPayload(schema, model, sharedInput, questions) {
+    if (schema === 'state') {
+        const stateQuestions = {};
+        for (const [k, q] of Object.entries(questions || {})) {
+            stateQuestions[k] = q?.type === 'noul' && !q.criteria
+                ? { ...q, criteria: SYSTEMONE_NOUL_CRITERIA }
+                : q;
+        }
+        return { model, state: sharedInput, questions: stateQuestions };
+    }
+    return { model, input: sharedInput, questions };
+}
+
 function resolveDecisionEndpoint(decisionBase = '', decisionModel = '') {
     const raw = String(decisionBase || '').trim().replace(/\/+$/, '');
     const sysOne = isSystemOneProtocol(raw, decisionModel);
@@ -961,19 +976,8 @@ export async function requestGeminiDecisions(
     const isSystemOne = isSystemOneProtocol(decisionBase, decisionModel);
     const url = resolveDecisionEndpoint(decisionBase, decisionModel);
     const model = String(decisionModel || '').trim() || (isSystemOne ? DEFAULT_SYSTEMONE_MODEL : DEFAULT_DECISION_MODEL);
-    let payload;
-    if (isSystemOne) {
-        const sysOneQuestions = {};
-        for (const [k, q] of Object.entries(questions || {})) {
-            sysOneQuestions[k] = q?.type === 'noul' && !q.criteria
-                ? { ...q, criteria: SYSTEMONE_NOUL_CRITERIA }
-                : q;
-        }
-        payload = { model, state: sharedInput, questions: sysOneQuestions };
-    } else {
-        payload = { model, input: sharedInput, questions };
-    }
-    const body = safeJsonStringify(payload);
+    const cachedSchema = decisionSchemaCache.get(url);
+    const initialSchema = cachedSchema || (isSystemOne ? 'state' : 'input');
     const now = Date.now();
 
     // Try only keys not currently in 429 cooldown; fail fast so caller can fall back to chunked-rerank immediately
@@ -985,31 +989,46 @@ export async function requestGeminiDecisions(
     let lastErr = null;
     for (const key of readyKeys) {
         const headers = { 'Content-Type': 'application/json; charset=utf-8' };
-        if (key.startsWith('AIza') || key.startsWith('AQ.')) {
+        if (key.startsWith('AIza') || key.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !key.startsWith('ya29.') && !key.startsWith('sk-'))) {
             headers['x-goog-api-key'] = key;
-        } else if (isSystemOne || key.startsWith('ya29.') || key.startsWith('sk-') || !url.includes('googleapis.com')) {
-            headers.Authorization = `Bearer ${key}`;
         } else {
-            headers['x-goog-api-key'] = key;
+            headers.Authorization = `Bearer ${key}`;
         }
-        const res = await fetch(url, {
-            method: 'POST',
-            headers,
-            body,
-            signal: signal || undefined,
-        });
-        if (res.status === 429) {
-            decisionKeyCooldownUntil.set(key, Date.now() + DECISION_429_COOLDOWN_MS);
-            lastErr = new Error('Gemini Decisions rate limited (429)');
-            continue; // instant failover to next ready key, zero 15s sleep
+        const schemasToTry = cachedSchema
+            ? [cachedSchema]
+            : [initialSchema, initialSchema === 'state' ? 'input' : 'state'];
+        let hitRateLimit = false;
+        let lastSchemaErr = null;
+        for (let si = 0; si < schemasToTry.length; si++) {
+            const schema = schemasToTry[si];
+            const body = safeJsonStringify(buildDecisionPayload(schema, model, sharedInput, questions));
+            const res = await fetch(url, {
+                method: 'POST',
+                headers,
+                body,
+                signal: signal || undefined,
+            });
+            if (res.status === 429) {
+                decisionKeyCooldownUntil.set(key, Date.now() + DECISION_429_COOLDOWN_MS);
+                lastErr = new Error('Gemini Decisions rate limited (429)');
+                hitRateLimit = true;
+                break; // instant failover to next ready key, zero 15s sleep
+            }
+            if (!res.ok) {
+                const rawErr = await res.text().catch(() => '');
+                const err = new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+                err.status = res.status;
+                lastSchemaErr = err;
+                if ((res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
+                    continue; // negotiate alternate state/input schema once on uncached endpoint
+                }
+                throw err;
+            }
+            decisionSchemaCache.set(url, schema);
+            return await res.json();
         }
-        if (!res.ok) {
-            const rawErr = await res.text().catch(() => '');
-            const err = new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
-            err.status = res.status;
-            throw err;
-        }
-        return await res.json();
+        if (hitRateLimit) continue;
+        if (lastSchemaErr) throw lastSchemaErr;
     }
     throw lastErr || new Error('Gemini Decisions all keys rate limited (429)');
 }
@@ -1060,7 +1079,7 @@ export async function runDecisionPoolSearch(
                 pools.push({ name: `batch_${pools.length + 1}`, entries: visibleArcs.slice(i, i + effectiveBatch) });
             }
         }
-    } else if (isSystemOne) {
+    } else if (isSystemOne || (decisionBase && keys.length <= 1)) {
         // Zero hardcoded model cap: send as one batch and auto-split on HTTP 400/413/422 if the endpoint enforces a limit
         pools = [{ name: 'pool1_all', entries: visibleArcs }];
     } else {
@@ -1215,7 +1234,7 @@ export async function runDecisionPoolSearch(
 
     const candidates = Number.isFinite(totalShot2Budget) ? [...candMap.values()].slice(0, totalShot2Budget) : [...candMap.values()];
     if (!candidates.length) {
-        return { took_ms: Date.now() - t0, candidates: [], vectorStatus: 'gemini-decision-1', rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
+        return { took_ms: Date.now() - t0, candidates: [], vectorStatus: decisionModel || DEFAULT_DECISION_MODEL, rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
     }
 
     // Shot 2: score merged candidates (auto-splits on HTTP 400/413/422 if unbatched exceeds endpoint cap)
