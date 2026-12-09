@@ -168,7 +168,7 @@ function createCorpusManager(corporaDir, { fallbackSearchFn = null } = {}) {
 
   function getCorpusFilesStamp(dir) {
     let stamp = '';
-    for (const f of ['tree_index.json', 'corpus.json']) {
+    for (const f of ['tree_index.json', 'full_tree_index.json', 'tree_texts.json', 'full_tree_texts.json', 'corpus.json']) {
       try {
         const st = fs.statSync(path.join(dir, f));
         stamp += `${f}:${st.mtimeMs}:${st.size};`;
@@ -238,6 +238,8 @@ function createCorpusManager(corporaDir, { fallbackSearchFn = null } = {}) {
       'skip_criteria',
       'aliases',
       'glossary',
+      'locked_aliases',
+      'locked_glossary',
       'stage_card_patterns',
       'oc_examples',
       'tone_routing_hints',

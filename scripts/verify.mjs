@@ -2266,6 +2266,18 @@ async function testMcpAndBrowserEngine() {
     assert(!memListCall.result?.isError, 'lorecodex_librarian_memory list must succeed');
     assert(memListCall.result?.content?.[0]?.text.includes('Librarian Memory'));
 
+    const memListGatedCall = await callRpc(71, 'tools/call', {
+      name: 'lorecodex_librarian_memory',
+      arguments: { corpus: 'demo-chronicles', action: 'list', max_order: 2 },
+    });
+    assert(!memListGatedCall.result?.isError, 'lorecodex_librarian_memory gated list must succeed');
+    assert(
+      !memListGatedCall.result?.content?.[0]?.text.includes('0006') &&
+      !memListGatedCall.result?.content?.[0]?.text.includes('0010') &&
+      memListGatedCall.result?.content?.[0]?.text.includes('0002'),
+      'lorecodex_librarian_memory(action="list") without query must still enforce max_order spoiler gate'
+    );
+
     const listArcsAllCall = await callRpc(8, 'tools/call', {
       name: 'lorecodex_list_arcs',
       arguments: { corpus: 'demo-chronicles', limit: 0 },
@@ -3421,6 +3433,98 @@ async function testMcpAndBrowserEngine() {
         assert.deepStrictEqual(relaySchemas, ['input', 'state', 'state'], 'Shot 1 negotiates input->state once; Shot 2 reuses cached state directly');
         assert.strictEqual(alphaOut.candidates.length > 0, true);
 
+        // 5n-3) Regression guards: Gemini input-schema strips object criteria on noul, resolveFastEngine honors off/rerank, LoreSense score=1 normalizes to 1/3, sticky beats cooldown
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ fastEngine: 'off', decisionKeys: 'AQ.test' }), 'legacy', 'fastEngine="off" must resolve to legacy');
+        assert.strictEqual(shared.retrieval.resolveFastEngine({ fastEngine: 'rerank', rerankModel: 'bge', rerankBase: 'https://x/v1', rerankKey: 'sk-1', decisionKeys: 'AQ.test' }), 'chunked-rerank', 'fastEngine="rerank" must resolve to chunked-rerank');
+        const origFetch5n3 = globalThis.fetch;
+        let sawInputNoulCriteria = false;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          for (const q of Object.values(body.questions || {})) {
+            if (q.type === 'noul' && q.criteria && typeof q.criteria === 'object') sawInputNoulCriteria = true;
+          }
+          const answers = {};
+          for (const [k, q] of Object.entries(body.questions || {})) {
+            answers[k] = q.type === 'score' ? { type: 'score', score: 2.0 } : { type: 'noul', noul: 0.8 };
+          }
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers }) };
+        };
+        await shared.retrieval.requestGeminiDecisions(
+          'test input',
+          { t_0: { type: 'noul', instructions: '氛围？', criteria: { true: '契合', false: '违和' } } },
+          { apiKey: 'AQ.test-key', decisionBase: 'https://mock-gemini-noul.example.com/v1beta/decisions', decisionModel: 'gemini-decision-1' }
+        );
+        globalThis.fetch = origFetch5n3;
+        assert.strictEqual(sawInputNoulCriteria, false, 'Gemini input schema must strip object criteria from noul questions');
+        const lsMod = await import(require('url').pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'loresense', 'retrieval_engine.js')).href);
+        const lsScoreRes = await lsMod.runSemanticWorldbookSearch({
+          entries: [
+            { uid: 10, title: '边缘条目', content: '边缘提及内容', key: ['边缘'], constant: false, disable: false, sticky: 2, cooldown: 3 },
+            { uid: 11, title: '相关条目', content: '核心相关内容', key: ['相关'], constant: false, disable: false },
+          ],
+          chatMessages: [{ is_user: true, mes: '讨论相关与边缘内容' }],
+          config: { mode: 'decision', decisionKeys: 'AQ.ls-test', decisionBase: 'https://mock-ls-score.example.com/v1beta/decisions', bypassCache: true },
+          fetchImpl: async (_url, init = {}) => {
+            const body = JSON.parse(String(init.body || '{}'));
+            for (const q of Object.values(body.questions || {})) {
+              if (q.type === 'noul' && q.criteria && typeof q.criteria === 'object') {
+                throw new Error('LoreSense input schema must strip object criteria from noul');
+              }
+            }
+            return {
+              ok: true,
+              status: 200,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              json: async () => ({
+                answers: {
+                  r_0: { type: 'score', score: 1 },
+                  v_0: { type: 'noul', noul: 0.9 },
+                  n_0: { type: 'noul', noul: 0.9 },
+                  r_1: { type: 'score', score: 2 },
+                  v_1: { type: 'noul', noul: 0.9 },
+                  n_1: { type: 'noul', noul: 0.9 },
+                },
+              }),
+            };
+          },
+        });
+        assert.strictEqual(lsScoreRes.selected[0]?.title, '相关条目', 'score=2 must outrank score=1 in LoreSense');
+        const marginalEntry = lsScoreRes.selected.find((e) => e.title === '边缘条目');
+        assert(marginalEntry && marginalEntry.scores.rel < 0.4, `score=1 must normalize to ~0.333, got ${marginalEntry?.scores?.rel}`);
+        const lsTurn2 = await lsMod.runSemanticWorldbookSearch({
+          entries: [{ uid: 10, title: '边缘条目', content: '边缘提及内容', key: ['边缘'], constant: false, disable: false, sticky: 2, cooldown: 3 }],
+          chatMessages: [{ is_user: true, mes: '下一轮无关对话' }],
+          runtimeState: lsScoreRes.nextRuntimeState,
+          config: { mode: 'local', bypassCache: true },
+        });
+        assert.strictEqual(lsTurn2.selected.some((e) => e.title === '边缘条目'), true, 'sticky entry must stay active even when cooldown is also set');
+        // 5n-4) 429 token-limit auto-split must cap split depth at 2 (max 1+2+4=7 calls, never 2N-1 storm)
+        let split429Calls = 0;
+        const ls429Entries = Array.from({ length: 16 }, (_, i) => ({
+          uid: 100 + i,
+          title: `条目${i}`,
+          content: `测试内容 ${i}`,
+          key: [`条目${i}`],
+          constant: false,
+          disable: false,
+        }));
+        const ls429Res = await lsMod.runSemanticWorldbookSearch({
+          entries: ls429Entries,
+          chatMessages: [{ is_user: true, mes: '测试条目0到条目15' }],
+          config: { mode: 'decision', decisionKeys: 'AQ.exhausted-key', decisionBase: 'https://mock-429-cap.example.com/v1beta/decisions', bypassCache: true },
+          fetchImpl: async () => {
+            split429Calls += 1;
+            return {
+              ok: false,
+              status: 429,
+              headers: new Headers({ 'content-type': 'application/json' }),
+              text: async () => '{"error":{"message":"Rate limit exceeded (limit: 50000 input tokens per minute)"}}',
+            };
+          },
+        });
+        assert.strictEqual(ls429Res.modeUsed, 'local', 'Exhausted 429 must fall back to local');
+        assert(split429Calls <= 7, `429 auto-split must cap at depth 2 (<=7 calls for 16 items), got ${split429Calls}`);
+
         // 5o) Advanced retrievalLimits: 0 = explicitly unlimited, honored verbatim without silent clamping (even on SystemOne)
         assert.strictEqual(shared.retrieval.resolveOptionalLimit(0, 256), Infinity, '0 must resolve to Infinity (unlimited)');
         assert.strictEqual(shared.retrieval.resolveOptionalLimit('0', 256), Infinity, '"0" must resolve to Infinity');
@@ -3847,12 +3951,39 @@ async function main() {
     const origDesc = origDetail.data.config.description;
     const patchRes = await postJson('/corpora/demo-chronicles/config', {
       description: origDesc + ' [online-patched]',
+      locked_aliases: ['林渊'],
+      locked_glossary: ['零号灯塔'],
     });
     assert.strictEqual(patchRes.status, 200);
     assert(patchRes.data.corpus.description.includes('[online-patched]'));
-    const restoreRes = await postJson('/corpora/demo-chronicles/config', { description: origDesc });
+    const afterLockDetail = await getJson('/corpora/demo-chronicles');
+    assert.deepStrictEqual(afterLockDetail.data.config.locked_aliases, ['林渊'], 'locked_aliases must persist on server save');
+    assert.deepStrictEqual(afterLockDetail.data.config.locked_glossary, ['零号灯塔'], 'locked_glossary must persist on server save');
+    const restoreRes = await postJson('/corpora/demo-chronicles/config', {
+      description: origDesc,
+      locked_aliases: origDetail.data.config.locked_aliases || [],
+      locked_glossary: origDetail.data.config.locked_glossary || [],
+    });
     assert.strictEqual(restoreRes.status, 200);
     assert.strictEqual(restoreRes.data.corpus.description, origDesc);
+    // Verify retrievalLimits set & clear roundtrip via POST /config
+    const origSrvCfg = (await getJson('/config')).data;
+    const setLim = await postJson('/config', { retrievalLimits: { maxPerArc: 6, lowCostFullText: true } });
+    assert.strictEqual(setLim.status, 200);
+    assert.strictEqual(setLim.data.config.retrievalLimits.maxPerArc, 6);
+    assert.strictEqual(setLim.data.config.retrievalLimits.lowCostFullText, true);
+    const clrLim = await postJson('/config', { retrievalLimits: { maxPerArc: '', lowCostFullText: false } });
+    assert.strictEqual(clrLim.status, 200);
+    assert.strictEqual(clrLim.data.config.retrievalLimits.maxPerArc, undefined, 'Clearing maxPerArc must remove it');
+    assert.strictEqual(clrLim.data.config.retrievalLimits.lowCostFullText, undefined, 'Unchecking lowCostFullText must remove it');
+    await postJson('/config', { retrievalLimits: origSrvCfg.retrievalLimits || {} });
+    // Verify POST /tree-search malformed JSON returns 400 (not 500)
+    const badJsonResp = await fetch(`${BASE}/tree-search`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Connection: 'close' },
+      body: '{invalid-json',
+    });
+    assert.strictEqual(badJsonResp.status, 400, 'POST /tree-search malformed JSON must return 400');
     console.log('  PASS: POST /corpora/:id/config persisted, invalidated cache, and restored');
 
     console.log('\n[5/9] Testing web drag-upload import & build job (/corpora/import -> /jobs/:id)...');
@@ -3900,6 +4031,42 @@ async function main() {
       assert.strictEqual(delData.deleted, tmpCorpusId);
       assert(!delData.corpora.some((c) => c.id === tmpCorpusId), 'Deleted corpus must be removed from /corpora');
       assert(!fs.existsSync(tmpCorpusDir), 'Deleted corpus directory must be removed from disk');
+
+      // Direct .lorepack.json import + malformed rejection + appendTo overwrite guard
+      const badPackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: 'tmp-bad-pack',
+        filename: 'bad.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify({ format: 'lorecodex-pack-v2', indexData: {}, textsData: {} }), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(badPackRes.status, 400, 'Malformed .lorepack.json without arcs array must return 400');
+
+      const validPack = {
+        format: 'lorecodex-pack-v2',
+        config: { name: '测试整包' },
+        indexData: { arcs: [{ arc_id: 'p1', title: '测试章', order: 1, scenes: [{ node_id: 'ps1', title: '测试幕', order: 1, summary: '摘要' }] }] },
+        textsData: { ps1: { arc_id: 'p1', text: '整包导入正文校验词_LOREPACK_OK' } },
+      };
+      const overwritePackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: tmpCorpusId,
+        appendTo: 'demo-chronicles',
+        filename: 'overwrite.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify(validPack), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(overwritePackRes.status, 400, '.lorepack.json import with appendTo must be rejected with 400');
+
+      const okPackRes = await postJson('/corpora/import', {
+        kind: 'novel',
+        corpusId: tmpCorpusId,
+        filename: 'ok.lorepack.json',
+        contentBase64: Buffer.from(JSON.stringify(validPack), 'utf8').toString('base64'),
+      });
+      assert.strictEqual(okPackRes.status, 200, `Valid .lorepack.json import failed: ${JSON.stringify(okPackRes.data)}`);
+      const grepPack = await getJson(`/tree-grep?corpus=${tmpCorpusId}&q=${encodeURIComponent('LOREPACK_OK')}`);
+      assert(grepPack.data.total >= 1, 'Imported .lorepack.json must be immediately searchable');
+      await fetch(`${BASE}/corpora/${tmpCorpusId}`, { method: 'DELETE', headers: { Connection: 'close' } });
+
       console.log(`  PASS: uploaded, built, and deleted "${tmpCorpusId}" via job ${jobId} & DELETE /corpora/:id cleanly`);
     } finally {
       fs.rmSync(tmpCorpusDir, { recursive: true, force: true });

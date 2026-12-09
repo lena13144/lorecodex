@@ -426,12 +426,16 @@ export async function openSettingsModal() {
               ['rerankDocMaxChars', '#cfgLimRerankDocChars'],
             ];
             for (const [k, sel] of map) {
-              const raw = ($('#cfgLimDecisionBatch') ? ($(sel)?.value ?? '') : '').trim();
-              if (raw === '') continue;
+              if (!$(sel)) continue;
+              const raw = String($(sel).value ?? '').trim();
+              if (raw === '') {
+                out[k] = '';
+                continue;
+              }
               const n = Number(raw);
               if (Number.isFinite(n) && n >= 0) out[k] = Math.floor(n);
             }
-            if ($('#cfgLimLowCostFullText')?.checked) out.lowCostFullText = true;
+            if ($('#cfgLimLowCostFullText')) out.lowCostFullText = Boolean($('#cfgLimLowCostFullText').checked);
             return out;
           })(),
         };

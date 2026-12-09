@@ -17,19 +17,63 @@ import {
 } from './worldbook_adapter.js';
 import { buildRpQuery, sanitizeSurrogates, resolveOptionalLimit, createTimeoutAbort } from './query_builder.js';
 
+function normalizeCustomHeaders(input) {
+    if (!input) return {};
+    let obj = input;
+    if (typeof input === 'string') {
+        const raw = input.trim();
+        if (!raw) return {};
+        if (raw.startsWith('{')) {
+            try { obj = JSON.parse(raw); } catch (_) { return {}; }
+        } else {
+            obj = {};
+            for (const line of raw.split(/\r?\n/)) {
+                const s = line.trim();
+                if (!s || s.startsWith('#')) continue;
+                const idx = s.indexOf(':');
+                if (idx > 0) obj[s.slice(0, idx).trim()] = s.slice(idx + 1).trim();
+            }
+        }
+    }
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return {};
+    const out = {};
+    for (const [k, v] of Object.entries(obj)) {
+        const name = String(k || '').trim();
+        if (!name || !/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(name) || v === null || v === undefined) continue;
+        out[name] = String(v).replace(/[\r\n]+/g, ' ').trim();
+    }
+    return out;
+}
+
 const RERANK_CHUNK_SIZE = 30;
 const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
-async function runWithAutoSplit(items, runSingleBatch, signal = null) {
+function isSplittableLimitError(err) {
+    const st = Number(err?.status || 0);
+    const msg = String(err?.message || '');
+    if (st === 413) return true;
+    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
+    if (st === 400 || st === 422) {
+        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
     try {
         return [await runSingleBatch(items)];
     } catch (err) {
         if (signal?.aborted) throw err;
         const st = Number(err?.status || 0);
-        if ((st === 400 || st === 413 || st === 422) && items.length > 1) {
+        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
+        const allowedByDepth = st === 429 ? depth < 2 : true;
+        if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
             const mid = Math.ceil(items.length / 2);
             const [left, right] = await Promise.all([
-                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal),
-                runWithAutoSplit(items.slice(mid), runSingleBatch, signal),
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal, depth + 1),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal, depth + 1),
             ]);
             return [...left, ...right];
         }
@@ -246,7 +290,7 @@ export async function requestRerankApi(
         const headers = {
             'Content-Type': 'application/json',
             ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-            ...(rerankCfg.headers && typeof rerankCfg.headers === 'object' ? rerankCfg.headers : {}),
+            ...normalizeCustomHeaders(rerankCfg.headers),
         };
         const res = await runnerFetch(endpoint, {
             method: 'POST',
@@ -354,9 +398,10 @@ export async function requestDecisionApi(
         throw new Error('Decision API 未配置');
     }
 
-    const isOpenAiChat = /\/chat\/completions$/i.test(rawBase);
-    const isSysOne = !isOpenAiChat && isSystemOneProtocol(rawBase, model);
-    const url = isOpenAiChat ? rawBase : resolveDecisionEndpoint(rawBase, model);
+    const trimmedBase = rawBase.replace(/\/+$/, '');
+    const isOpenAiChat = /\/chat\/completions$/i.test(trimmedBase);
+    const isSysOne = !isOpenAiChat && isSystemOneProtocol(trimmedBase, model);
+    const url = isOpenAiChat ? trimmedBase : resolveDecisionEndpoint(trimmedBase, model);
     const effectiveModel = model || (isSysOne ? 'subq-snap-1.3' : 'gemini-decision-1');
 
     const sanitizedInput = sanitizeSurrogates(String(sharedInput || ''));
@@ -384,11 +429,24 @@ export async function requestDecisionApi(
             if (re) obj.reasoning_effort = re;
             return JSON.stringify(obj);
         }
-        return JSON.stringify(
-            schema === 'state'
-                ? { model: effectiveModel, state: sanitizedInput, questions }
-                : { model: effectiveModel, input: sanitizedInput, questions }
-        );
+        if (schema === 'state') {
+            return JSON.stringify({ model: effectiveModel, state: sanitizedInput, questions });
+        }
+        // Gemini Decisions (`input` schema) rejects object criteria `{ true, false }` on `noul` questions;
+        // fold guidance into `instructions` and omit object `criteria`.
+        const inputQuestions = {};
+        for (const [k, q] of Object.entries(questions || {})) {
+            if (q?.type === 'noul' && q.criteria && typeof q.criteria === 'object' && !Array.isArray(q.criteria)) {
+                const { criteria, ...rest } = q;
+                const hint = criteria.true ? `（是：${criteria.true}）` : '';
+                inputQuestions[k] = hint && !String(rest.instructions || '').includes(criteria.true)
+                    ? { ...rest, instructions: `${rest.instructions || ''}${hint}` }
+                    : rest;
+            } else {
+                inputQuestions[k] = q;
+            }
+        }
+        return JSON.stringify({ model: effectiveModel, input: sanitizedInput, questions: inputQuestions });
     };
     const cachedSchema = isOpenAiChat ? 'chat' : decisionSchemaCache.get(url);
     const initialSchema = cachedSchema || (isSysOne ? 'state' : 'input');
@@ -410,13 +468,14 @@ export async function requestDecisionApi(
         orderedKeys = [...ready.slice(start), ...ready.slice(0, start)];
     }
 
+    const questionCount = questions && typeof questions === 'object' ? Object.keys(questions).length : 0;
     const { signal: mergedSignal, cleanup } = createTimeoutAbort(signal, timeoutMs);
     try {
         let lastErr = null;
         for (const apiKey of orderedKeys) {
             const headers = {
                 'Content-Type': 'application/json; charset=utf-8',
-                ...(decisionCfg.headers && typeof decisionCfg.headers === 'object' ? decisionCfg.headers : {}),
+                ...normalizeCustomHeaders(decisionCfg.headers),
             };
             if (apiKey) {
                 if (!isOpenAiChat && (apiKey.startsWith('AIza') || apiKey.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !apiKey.startsWith('ya29.') && !apiKey.startsWith('sk-')))) {
@@ -427,7 +486,7 @@ export async function requestDecisionApi(
             }
 
             let hitRateLimit = false;
-            let lastSchemaErr = null;
+            let firstSchemaErr = null;
             for (let si = 0; si < schemasToTry.length; si++) {
                 const schema = schemasToTry[si];
                 const res = await runnerFetch(url, {
@@ -437,8 +496,16 @@ export async function requestDecisionApi(
                     signal: mergedSignal,
                 });
                 if (res.status === 429 && apiKey) {
+                    const raw429 = await res.text().catch(() => '');
+                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const err429 = new Error(`Decision HTTP 429: ${raw429 ? raw429.slice(0, 140) : 'rate limited'}`);
+                    err429.status = 429;
+                    err429.isTokenLimit = isTokenLimit;
+                    if (!isOpenAiChat && isTokenLimit && questionCount > 1) {
+                        throw err429;
+                    }
                     decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
-                    lastErr = new Error('Decision HTTP 429: rate limited');
+                    lastErr = err429;
                     hitRateLimit = true;
                     break;
                 }
@@ -446,19 +513,19 @@ export async function requestDecisionApi(
                     const errTxt = await res.text().catch(() => '');
                     const err = new Error(`Decision HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
                     err.status = res.status;
-                    lastSchemaErr = err;
+                    if (!firstSchemaErr) firstSchemaErr = err;
                     if (!isOpenAiChat && (res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
                         continue; // negotiate alternate state/input schema once on uncached endpoint
                     }
-                    throw err;
+                    throw firstSchemaErr;
                 }
                 if (!isOpenAiChat) decisionSchemaCache.set(url, schema);
                 return await res.json();
             }
             if (hitRateLimit) continue;
-            if (lastSchemaErr) throw lastSchemaErr;
+            if (firstSchemaErr) throw firstSchemaErr;
         }
-        throw lastErr || new Error('Decision 所有 API Key 均触发 429 限流');
+        throw lastErr || Object.assign(new Error('Decision 所有 API Key 均触发 429 限流'), { status: 429 });
     } finally {
         cleanup();
     }
@@ -528,12 +595,21 @@ function clamp01(val, fallback) {
 
 function parseDecisionAnswers(rawResponse, batch) {
     // Format A: Native Gemini Decisions / SystemOne { answers: { r_0: { score }, v_0: { noul }, n_0: { noul } } }
-    if (rawResponse && rawResponse.answers && typeof rawResponse.answers === 'object') {
+    if (rawResponse && rawResponse.answers && typeof rawResponse.answers === 'object' && Object.keys(rawResponse.answers).length > 0) {
         const ans = rawResponse.answers;
         return batch.map((_, i) => {
-            const relRaw = Number(ans[`r_${i}`]?.score ?? ans[`r_${i}`]?.noul ?? 0);
-            const safeRaw = Number.isFinite(relRaw) ? relRaw : 0;
-            const relNorm = safeRaw > 1 ? Math.min(1, safeRaw / 3) : Math.max(0, Math.min(1, safeRaw));
+            const rAns = ans[`r_${i}`];
+            let safeRaw = 0;
+            let relNorm = 0;
+            if (rAns && rAns.score !== undefined && rAns.score !== null) {
+                const n = Number(rAns.score);
+                safeRaw = Number.isFinite(n) ? n : 0;
+                relNorm = Math.max(0, Math.min(1, safeRaw / 3));
+            } else {
+                const n = Number(rAns?.noul ?? 0);
+                safeRaw = Number.isFinite(n) ? n : 0;
+                relNorm = Math.max(0, Math.min(1, safeRaw));
+            }
             const vibe = ans[`v_${i}`]?.noul !== undefined ? clamp01(ans[`v_${i}`].noul, 0.5) : 0.8;
             const need = ans[`n_${i}`]?.noul !== undefined ? clamp01(ans[`n_${i}`].noul, 0) : relNorm;
             return { rel: relNorm, relRaw: safeRaw, vibe, need, reason: '' };
@@ -544,9 +620,17 @@ function parseDecisionAnswers(rawResponse, batch) {
     const content = rawResponse?.choices?.[0]?.message?.content;
     if (typeof content === 'string') {
         try {
-            const s = content.indexOf('{');
-            const e = content.lastIndexOf('}');
-            const parsed = JSON.parse(s !== -1 && e > s ? content.slice(s, e + 1) : content);
+            const objStart = content.indexOf('{');
+            const arrStart = content.indexOf('[');
+            let slice = content;
+            if (arrStart !== -1 && (objStart === -1 || arrStart < objStart)) {
+                const arrEnd = content.lastIndexOf(']');
+                if (arrEnd > arrStart) slice = content.slice(arrStart, arrEnd + 1);
+            } else if (objStart !== -1) {
+                const objEnd = content.lastIndexOf('}');
+                if (objEnd > objStart) slice = content.slice(objStart, objEnd + 1);
+            }
+            const parsed = JSON.parse(slice);
             const list = Array.isArray(parsed?.decisions) ? parsed.decisions : Array.isArray(parsed) ? parsed : [];
             const byId = new Map();
             const byIndex = new Map();
@@ -658,11 +742,12 @@ export async function runSemanticWorldbookSearch({
         const delay = Number(normalizedEntry.delay || 0);
         if (delay > 0 && currentTurn < delay) return;
 
-        const cdUntil = Number(cooldownMap[id] || 0);
-        if (cdUntil > currentTurn) return;
-
         const stickyUntil = Number(stickyMap[id] || 0);
-        if (stickyUntil >= currentTurn) {
+        const isStickyNow = stickyUntil >= currentTurn;
+        if (!isStickyNow) {
+            const cdUntil = Number(cooldownMap[id] || 0);
+            if (cdUntil > currentTurn) return;
+        } else {
             activeStickyEntries.push(normalizedEntry);
         }
         activeEntries.push(normalizedEntry);
@@ -682,7 +767,15 @@ export async function runSemanticWorldbookSearch({
     });
 
     const requestedMode = resolveEffectiveMode(config);
-    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
+    const cfgSig = [
+        config.decisionModel || '',
+        config.decisionBase || config.decisionApiUrl || '',
+        config.rerankModel || '',
+        config.rerankBase || config.rerankApiUrl || '',
+        config.vibeFloor ?? '',
+        config.rerankThreshold ?? '',
+    ].join('|');
+    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
     if (!config.bypassCache && swipeCache.has(fullCacheKey)) {
@@ -913,6 +1006,7 @@ export async function runSemanticWorldbookSearch({
             }
         }
 
+        const droppedBeforeDecision = dropped.length;
         try {
             const nestedResponses = await Promise.all(
                 batches.map((batch) =>
@@ -984,6 +1078,7 @@ export async function runSemanticWorldbookSearch({
             evaluated = kept;
         } catch (err) {
             if (signal?.aborted) throw err;
+            dropped.length = droppedBeforeDecision;
             fallbackNote = `${formatFetchError(err, 'Decision')}，已优雅降级`;
             modeUsed = rerankScoreMap.size > 0 ? 'rerank' : 'local';
         }
@@ -1127,12 +1222,14 @@ export async function runSemanticWorldbookSearch({
         },
     };
 
-    // Store in Swipe cache
-    if (swipeCache.size >= MAX_SWIPE_CACHE_ENTRIES) {
-        const oldestKey = swipeCache.keys().next().value;
-        swipeCache.delete(oldestKey);
+    // Store in Swipe cache only when not degraded by transient API fallback
+    if (!fallbackNote) {
+        if (swipeCache.size >= MAX_SWIPE_CACHE_ENTRIES) {
+            const oldestKey = swipeCache.keys().next().value;
+            swipeCache.delete(oldestKey);
+        }
+        swipeCache.set(fullCacheKey, { ts: Date.now(), result });
     }
-    swipeCache.set(fullCacheKey, { ts: Date.now(), result });
 
     return result;
 }

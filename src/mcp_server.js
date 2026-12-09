@@ -10,7 +10,7 @@ const { createCorpusManager } = require('./corpus_manager');
 const { resolveCorpusFiles } = require('./tree_agent');
 const { normalizeCustomHeaders } = require('./llm_stream');
 const { matchLibrarianNotes } = require('./librarian_memory');
-const { detectPythonBin, formatCharCount, writeJsonAtomic } = require('./utils');
+const { detectPythonBin, formatCharCount, isOrderAllowed, writeJsonAtomic } = require('./utils');
 
 const execFileAsync = promisify(execFile);
 
@@ -299,8 +299,8 @@ const MCP_TOOLS = [
         limit: { type: 'number', description: 'Max candidate scenes to return (default 18, range 3-24)' },
         fast_engine: {
           type: 'string',
-          enum: ['auto', 'hybrid', 'decision', 'chunked-rerank', 'rerank', 'off'],
-          description: 'Optional override for fast engine ("auto", "hybrid", "decision", "chunked-rerank", "rerank", or "off" for local BM25F+Grep only)',
+          enum: ['auto', 'hybrid', 'decision', 'chunked-rerank', 'rerank', 'legacy', 'off'],
+          description: 'Optional override for fast engine ("auto", "hybrid", "decision", "chunked-rerank", "rerank", or "legacy"/"off" for local BM25F+Grep only)',
         },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
@@ -374,8 +374,8 @@ const MCP_TOOLS = [
         },
         fast_engine: {
           type: 'string',
-          enum: ['auto', 'decision', 'rerank', 'hybrid', 'off'],
-          description: 'Optional override for zero-vector fast engine ("auto", "decision", "rerank", "hybrid", or "off")',
+          enum: ['auto', 'decision', 'chunked-rerank', 'rerank', 'hybrid', 'legacy', 'off'],
+          description: 'Optional override for zero-vector fast engine ("auto", "decision", "chunked-rerank", "rerank", "hybrid", or "legacy"/"off")',
         },
         custom_retrieval_prompt: {
           type: 'string',
@@ -789,7 +789,16 @@ async function handleToolCall(name, args = {}) {
             maxOrder: effectiveMaxOrder,
             limit: Number(args.limit) > 0 ? Math.floor(Number(args.limit)) : 10,
           })
-        : allNotes;
+        : effectiveMaxOrder !== null && effectiveMaxOrder !== undefined
+          ? allNotes
+              .map((n) => {
+                const rawRefs = Array.isArray(n.refs) ? n.refs : [];
+                const visibleRefs = rawRefs.filter((r) => isOrderAllowed(r?.order, effectiveMaxOrder));
+                if (rawRefs.length > 0 && visibleRefs.length === 0) return null;
+                return { ...n, refs: visibleRefs };
+              })
+              .filter(Boolean)
+          : allNotes;
       if (!notes.length) {
         return `[${cid}] Librarian Memory: 0 ${query ? `notes matched "${query}" (total=${allNotes.length})` : 'notes stored'}.`;
       }

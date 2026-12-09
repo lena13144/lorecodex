@@ -6,6 +6,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
+const { normalizeCorpusConfig } = require('./prompt_builder');
 const { normalizeCustomHeaders, mergeRequestHeaders, resolveMaskedCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
 
@@ -645,7 +646,14 @@ async function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
     chunks.push(buf);
   }
   const body = Buffer.concat(chunks).toString('utf8');
-  return body ? JSON.parse(body) : {};
+  if (!body) return {};
+  try {
+    return JSON.parse(body);
+  } catch (e) {
+    const err = new Error(`Invalid JSON body: ${e.message}`);
+    err.statusCode = 400;
+    throw err;
+  }
 }
 
 const server = http.createServer(async (req, res) => {
@@ -825,16 +833,22 @@ const server = http.createServer(async (req, res) => {
       // Matches duplicate-download suffixes (e.g. `book.loreindex (1).json`), explicit flag, or top-level format marker.
       const fnameLower = String(payload.filename || '').toLowerCase();
       const LOREINDEX_NAME_RE = /\.loreindex(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
+      const LOREPACK_NAME_RE = /\.lorepack(?:\s*\(\d+\)|[-_]\d+)?\.json$/i;
       const headSample = fileBuffer.subarray(0, Math.min(fileBuffer.length, 8192)).toString('utf8');
       const tailSample = fileBuffer.length > 8192 ? fileBuffer.subarray(Math.max(8192, fileBuffer.length - 4096)).toString('utf8') : '';
       const hasIndexFormat = /"format"\s*:\s*"lorecodex-index-v\d+"/.test(headSample) || /"format"\s*:\s*"lorecodex-index-v\d+"/.test(tailSample);
+      const hasPackFormat = /"format"\s*:\s*"lorecodex-pack-v\d+"/.test(headSample) || /"format"\s*:\s*"lorecodex-pack-v\d+"/.test(tailSample);
       if (Boolean(payload.isLoreIndex) || LOREINDEX_NAME_RE.test(fnameLower) || Boolean(payload.sourceContentBase64) || hasIndexFormat) {
+        if (appendTo || mergeInto) {
+          return send({ error: '导入 .loreindex.json 整库包时不支持追加或合并到已有书库，请作为独立书库导入' }, 400);
+        }
         const srcB64 = String(payload.sourceContentBase64 || '').replace(/^data:[^;]+;base64,/i, '').trim();
         if (!srcB64) {
           return send({ error: '导入 .loreindex.json 仅索引包时必须同时提供本地原著文件 (.txt / .md / .epub)' }, 400);
         }
         const jobId = `job_hydrate_${Date.now()}`;
-        activeCorpusJobs.set(targetId, jobId);
+        const activeLock = { id: jobId, kind: 'loreindex', corpusId: targetId };
+        activeCorpusJobs.set(targetId, activeLock);
         try {
           const srcBuf = Buffer.from(srcB64, 'base64');
           const srcName = String(payload.sourceFilename || 'novel.txt');
@@ -847,12 +861,12 @@ const server = http.createServer(async (req, res) => {
           const hydrated = importerMod.hydrateLoreIndexWithNovel({
             indexPack: indexJson,
             rawText,
-            corpusId,
-            name: String(payload.name || '').trim() || corpusId,
+            corpusId: targetId,
+            name: String(payload.name || '').trim() || targetId,
             cleanAds: payload.cleanAds !== false,
             stripBlocks: String(payload.stripBlocks || ''),
           });
-          const outDir = path.join(CORPORA_DIR, corpusId);
+          const outDir = path.join(CORPORA_DIR, targetId);
           fs.mkdirSync(outDir, { recursive: true });
           writeJsonAtomic(path.join(outDir, 'corpus.json'), hydrated.config);
           writeJsonAtomic(path.join(outDir, 'tree_index.json'), hydrated.indexData);
@@ -864,8 +878,8 @@ const server = http.createServer(async (req, res) => {
             id: jobId,
             status: 'done',
             kind: 'loreindex',
-            corpusId,
-            filename: payload.filename || `${corpusId}.loreindex.json`,
+            corpusId: targetId,
+            filename: payload.filename || `${targetId}.loreindex.json`,
             startedAt: new Date().toISOString(),
             finishedAt: new Date().toISOString(),
             hydrationReport: hr,
@@ -878,7 +892,63 @@ const server = http.createServer(async (req, res) => {
           recordImportJob(job);
           return send({ ok: true, job }, 200);
         } finally {
-          if (activeCorpusJobs.get(targetId) === jobId) {
+          if (activeCorpusJobs.get(targetId)?.id === jobId) {
+            activeCorpusJobs.delete(targetId);
+          }
+        }
+      }
+
+      if (LOREPACK_NAME_RE.test(fnameLower) || hasPackFormat) {
+        if (appendTo || mergeInto) {
+          return send({ error: '导入 .lorepack.json 整库包时不支持追加或合并到已有书库，请作为独立书库导入' }, 400);
+        }
+        const jobId = `job_lorepack_${Date.now()}`;
+        const activeLock = { id: jobId, kind: 'lorepack', corpusId: targetId };
+        activeCorpusJobs.set(targetId, activeLock);
+        try {
+          const pack = JSON.parse(fileBuffer.toString('utf8'));
+          const indexData = pack.indexData || pack.tree_index;
+          const textsData = pack.textsData || pack.tree_texts;
+          if (!indexData || typeof indexData !== 'object' || !Array.isArray(indexData.arcs) || !textsData || typeof textsData !== 'object') {
+            return send({ error: '无效的 .lorepack.json：缺少合法的 indexData.arcs 或 textsData' }, 400);
+          }
+          const packCfg = normalizeCorpusConfig(
+            {
+              ...(pack.config && typeof pack.config === 'object' ? pack.config : {}),
+              id: targetId,
+              name: String(payload.name || '').trim() || pack.config?.name || pack.corpus_name || targetId,
+            },
+            targetId
+          );
+          const outDir = path.join(CORPORA_DIR, targetId);
+          fs.mkdirSync(outDir, { recursive: true });
+          writeJsonAtomic(path.join(outDir, 'corpus.json'), packCfg);
+          writeJsonAtomic(path.join(outDir, 'tree_index.json'), indexData);
+          writeJsonAtomic(path.join(outDir, 'tree_texts.json'), textsData);
+          if (pack.graphData || pack.graph) {
+            writeJsonAtomic(path.join(outDir, 'graph.json'), pack.graphData || pack.graph);
+          }
+          if (Array.isArray(pack.librarianMemory)) {
+            writeJsonAtomic(path.join(outDir, 'librarian_memory.json'), pack.librarianMemory);
+          }
+          corpusManager.reload();
+          const arcsCount = Array.isArray(indexData.arcs) ? indexData.arcs.length : 0;
+          const scenesCount = Object.keys(textsData).length;
+          const job = {
+            id: jobId,
+            status: 'done',
+            kind: 'lorepack',
+            corpusId: targetId,
+            filename: payload.filename || `${targetId}.lorepack.json`,
+            startedAt: new Date().toISOString(),
+            finishedAt: new Date().toISOString(),
+            logs: [`[lorepack] 完整书库包导入完成：${arcsCount} 篇章，${scenesCount} 幕 -> ${targetId}`],
+            error: '',
+          };
+          recordImportJob(job);
+          return send({ ok: true, job }, 200);
+        } finally {
+          if (activeCorpusJobs.get(targetId)?.id === jobId) {
             activeCorpusJobs.delete(targetId);
           }
         }

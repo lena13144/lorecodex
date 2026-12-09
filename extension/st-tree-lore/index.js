@@ -540,8 +540,15 @@ function applySharedApiConfig(cfg, src, {
 } = {}) {
     if (!src || typeof src !== 'object') return;
     if (includeChat) {
+        const prevBase = String(cfg.chatBase || '').trim().replace(/\/+$/, '').toLowerCase();
+        const nextBase = String(src.chatBase || '').trim().replace(/\/+$/, '').toLowerCase();
         if ((overwrite || !cfg.chatBase) && src.chatBase) cfg.chatBase = src.chatBase;
-        if ((overwrite && overwriteChatKey ? true : !cfg.chatKey) && src.chatKey && !/^\*+$/.test(src.chatKey)) {
+        if (overwrite && !overwriteChatKey && /^\*+$/.test(String(src.chatKey || '').trim())) {
+            // Server holds its own chatKey; clear stale ST-side chatKey so /tree-search doesn't override a rotated server key.
+            cfg.chatKey = '';
+        } else if (overwrite && nextBase && prevBase && nextBase !== prevBase && (!src.chatKey || /^\*+$/.test(String(src.chatKey).trim()))) {
+            cfg.chatKey = '';
+        } else if ((overwrite && overwriteChatKey ? true : !cfg.chatKey) && src.chatKey && !/^\*+$/.test(src.chatKey)) {
             cfg.chatKey = src.chatKey;
         }
         if ((overwrite || !cfg.chatModel) && src.chatModel) cfg.chatModel = src.chatModel;
@@ -583,9 +590,25 @@ function applySharedApiConfig(cfg, src, {
             if (!cfg.rerankBase && src.rerankBase) cfg.rerankBase = String(src.rerankBase).trim();
             applyMaskedKey(cfg, 'rerankKey', src.rerankKey, false);
             if (!cfg.rerankModel && src.rerankModel) cfg.rerankModel = String(src.rerankModel).trim();
+            applyMaskedKey(cfg, 'decisionKeys', src.decisionKeys, false);
+            if (!cfg.decisionBase && src.decisionBase) cfg.decisionBase = String(src.decisionBase).trim();
+            if ((!cfg.decisionModel || cfg.decisionModel === 'gemini-decision-1') && src.decisionModel) {
+                cfg.decisionModel = String(src.decisionModel).trim();
+            }
+            if ((!cfg.fastEngine || cfg.fastEngine === 'auto') && src.fastEngine) {
+                cfg.fastEngine = String(src.fastEngine).trim();
+            }
+            if (!cfg.customRetrievalPrompt && src.customRetrievalPrompt) {
+                cfg.customRetrievalPrompt = String(src.customRetrievalPrompt).trim();
+            }
+            if ((!cfg.retrievalLimits || !Object.keys(cfg.retrievalLimits).length) && src.retrievalLimits && typeof src.retrievalLimits === 'object') {
+                cfg.retrievalLimits = src.retrievalLimits;
+            }
         }
     }
     if (overwrite && src.customHeaders !== undefined) {
+        cfg.customHeaders = resolveMaskedCustomHeaders(src.customHeaders, cfg.customHeaders, true);
+    } else if (!overwrite && (!cfg.customHeaders || !Object.keys(cfg.customHeaders).length) && src.customHeaders && typeof src.customHeaders === 'object') {
         cfg.customHeaders = resolveMaskedCustomHeaders(src.customHeaders, cfg.customHeaders, true);
     }
 }
@@ -1848,7 +1871,10 @@ jQuery(async () => {
             const maxChars = normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS);
             const maxEntries = normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES);
             const limLabel = `字数=${maxChars > 0 ? maxChars : '不限'} · 条数=${maxEntries > 0 ? maxEntries : '不限'}`;
-            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · ${limLabel} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastLoreSenseSummary ? ' · ' + lastLoreSenseSummary : ''}`;
+            const lastSummary = lastLoreSenseSnapshot
+                ? `最近=${lastLoreSenseSnapshot.injectedCount ?? 0}条/${lastLoreSenseSnapshot.totalChars ?? 0}字 (${lastLoreSenseSnapshot.modeUsed || '-'})`
+                : '';
+            return `LoreSense ${cfg.loreSenseEnabled ? '已启用' : '已关闭'} · 模式=${cfg.loreSenseMode || 'auto'} · ${limLabel} · 深度=@D${LORESENSE_DEFAULT_DEPTH}${lastSummary ? ' · ' + lastSummary : ''}`;
         },
         helpString: 'LoreSense 世界书语义接管：/loresense [on|off|clear]',
     }));

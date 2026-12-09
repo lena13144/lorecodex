@@ -702,17 +702,33 @@ const DEFAULT_SYSTEMONE_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
 const DEFAULT_SYSTEMONE_MODEL = 'subq-snap-1.3';
 
-async function runWithAutoSplit(items, runSingleBatch, signal = null) {
+function isSplittableLimitError(err) {
+    const st = Number(err?.status || 0);
+    const msg = String(err?.message || '');
+    if (st === 413) return true;
+    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
+    if (st === 400 || st === 422) {
+        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
+            return false;
+        }
+        return true;
+    }
+    return false;
+}
+
+async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
     try {
         return [await runSingleBatch(items)];
     } catch (err) {
         if (signal?.aborted) throw err;
         const st = Number(err?.status || 0);
-        if ((st === 400 || st === 413 || st === 422) && items.length > 1) {
+        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
+        const allowedByDepth = st === 429 ? depth < 2 : true;
+        if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
             const mid = Math.ceil(items.length / 2);
             const [left, right] = await Promise.all([
-                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal),
-                runWithAutoSplit(items.slice(mid), runSingleBatch, signal),
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal, depth + 1),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal, depth + 1),
             ]);
             return [...left, ...right];
         }
@@ -743,7 +759,21 @@ function buildDecisionPayload(schema, model, sharedInput, questions) {
         }
         return { model, state: sharedInput, questions: stateQuestions };
     }
-    return { model, input: sharedInput, questions };
+    // Gemini Decisions (`input` schema) rejects object criteria `{ true, false }` on `noul` questions;
+    // fold criteria guidance into `instructions` and omit object `criteria`.
+    const inputQuestions = {};
+    for (const [k, q] of Object.entries(questions || {})) {
+        if (q?.type === 'noul' && q.criteria && typeof q.criteria === 'object' && !Array.isArray(q.criteria)) {
+            const { criteria, ...rest } = q;
+            const hint = criteria.true ? `（是：${criteria.true}）` : '';
+            inputQuestions[k] = hint && !String(rest.instructions || '').includes(criteria.true)
+                ? { ...rest, instructions: `${rest.instructions || ''}${hint}` }
+                : rest;
+        } else {
+            inputQuestions[k] = q;
+        }
+    }
+    return { model, input: sharedInput, questions: inputQuestions };
 }
 
 function resolveDecisionEndpoint(decisionBase = '', decisionModel = '') {
@@ -788,7 +818,7 @@ export function resolveFastEngine(cfg = {}) {
         String(cfg?.rerankKey || '').trim()
     );
 
-    if (raw === 'legacy') return 'legacy';
+    if (raw === 'legacy' || raw === 'off') return 'legacy';
     if (raw === 'hybrid') {
         if (hasRerank && hasDecision) return 'hybrid';
         if (hasDecision) return 'decision';
@@ -796,7 +826,7 @@ export function resolveFastEngine(cfg = {}) {
         return 'legacy';
     }
     if (raw === 'decision') return hasDecision ? 'decision' : 'legacy';
-    if (raw === 'chunked-rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
+    if (raw === 'chunked-rerank' || raw === 'rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
     // auto: prefer Hybrid (Rerank Top-24 -> 4D Decision) when both are configured; else whichever is set
     if (hasRerank && hasDecision) return 'hybrid';
     if (hasDecision) return 'decision';
@@ -966,7 +996,7 @@ function applyMaxPerArc(scored, limit, maxPerArc = 4, poolOfArc = null) {
 export async function requestGeminiDecisions(
     sharedInput,
     questions,
-    { apiKey, fallbackKeys = [], decisionBase = '', decisionModel = '', signal = null } = {}
+    { apiKey, fallbackKeys = [], decisionBase = '', decisionModel = '', signal = null, timeoutMs = 30000, onKeyUsed = null } = {}
 ) {
     const candidateKeys = [apiKey, ...(Array.isArray(fallbackKeys) ? fallbackKeys : [])]
         .map((k) => String(k || '').trim())
@@ -979,58 +1009,85 @@ export async function requestGeminiDecisions(
     const cachedSchema = decisionSchemaCache.get(url);
     const initialSchema = cachedSchema || (isSystemOne ? 'state' : 'input');
     const now = Date.now();
+    const questionCount = questions && typeof questions === 'object' ? Object.keys(questions).length : 0;
 
     // Try only keys not currently in 429 cooldown; fail fast so caller can fall back to chunked-rerank immediately
     const readyKeys = candidateKeys.filter((k) => (decisionKeyCooldownUntil.get(k) || 0) <= now);
     if (!readyKeys.length) {
-        throw new Error('Gemini Decisions all keys cooling down (429)');
+        const err = new Error('Gemini Decisions all keys cooling down (429)');
+        err.status = 429;
+        throw err;
     }
 
-    let lastErr = null;
-    for (const key of readyKeys) {
-        const headers = { 'Content-Type': 'application/json; charset=utf-8' };
-        if (key.startsWith('AIza') || key.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !key.startsWith('ya29.') && !key.startsWith('sk-'))) {
-            headers['x-goog-api-key'] = key;
-        } else {
-            headers.Authorization = `Bearer ${key}`;
-        }
-        const schemasToTry = cachedSchema
-            ? [cachedSchema]
-            : [initialSchema, initialSchema === 'state' ? 'input' : 'state'];
-        let hitRateLimit = false;
-        let lastSchemaErr = null;
-        for (let si = 0; si < schemasToTry.length; si++) {
-            const schema = schemasToTry[si];
-            const body = safeJsonStringify(buildDecisionPayload(schema, model, sharedInput, questions));
-            const res = await fetch(url, {
-                method: 'POST',
-                headers,
-                body,
-                signal: signal || undefined,
-            });
-            if (res.status === 429) {
-                decisionKeyCooldownUntil.set(key, Date.now() + DECISION_429_COOLDOWN_MS);
-                lastErr = new Error('Gemini Decisions rate limited (429)');
-                hitRateLimit = true;
-                break; // instant failover to next ready key, zero 15s sleep
-            }
-            if (!res.ok) {
-                const rawErr = await res.text().catch(() => '');
-                const err = new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
-                err.status = res.status;
-                lastSchemaErr = err;
-                if ((res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
-                    continue; // negotiate alternate state/input schema once on uncached endpoint
-                }
-                throw err;
-            }
-            decisionSchemaCache.set(url, schema);
-            return await res.json();
-        }
-        if (hitRateLimit) continue;
-        if (lastSchemaErr) throw lastSchemaErr;
+    const ctrl = new AbortController();
+    const onOuterAbort = () => ctrl.abort();
+    if (signal) {
+        if (signal.aborted) ctrl.abort();
+        else signal.addEventListener('abort', onOuterAbort, { once: true });
     }
-    throw lastErr || new Error('Gemini Decisions all keys rate limited (429)');
+    const timer = timeoutMs > 0 ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+
+    try {
+        let lastErr = null;
+        for (const key of readyKeys) {
+            const headers = { 'Content-Type': 'application/json; charset=utf-8' };
+            if (key.startsWith('AIza') || key.startsWith('AQ.') || (/\/v1beta\/decisions$/i.test(url) && !key.startsWith('ya29.') && !key.startsWith('sk-'))) {
+                headers['x-goog-api-key'] = key;
+            } else {
+                headers.Authorization = `Bearer ${key}`;
+            }
+            const schemasToTry = cachedSchema
+                ? [cachedSchema]
+                : [initialSchema, initialSchema === 'state' ? 'input' : 'state'];
+            let hitRateLimit = false;
+            let firstSchemaErr = null;
+            for (let si = 0; si < schemasToTry.length; si++) {
+                const schema = schemasToTry[si];
+                const body = safeJsonStringify(buildDecisionPayload(schema, model, sharedInput, questions));
+                const res = await fetch(url, {
+                    method: 'POST',
+                    headers,
+                    body,
+                    signal: ctrl.signal,
+                });
+                if (res.status === 429) {
+                    const raw429 = await res.text().catch(() => '');
+                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const err429 = new Error(`Gemini Decisions rate limited (429)${raw429 ? ': ' + raw429.slice(0, 140) : ''}`);
+                    err429.status = 429;
+                    err429.isTokenLimit = isTokenLimit;
+                    // If a multi-question batch exceeds per-minute input token cap, bubble up immediately so
+                    // runWithAutoSplit can halve the batch instead of burning and cooling down every key.
+                    if (isTokenLimit && questionCount > 1) {
+                        throw err429;
+                    }
+                    decisionKeyCooldownUntil.set(key, Date.now() + DECISION_429_COOLDOWN_MS);
+                    lastErr = err429;
+                    hitRateLimit = true;
+                    break; // instant failover to next ready key, zero 15s sleep
+                }
+                if (!res.ok) {
+                    const rawErr = await res.text().catch(() => '');
+                    const err = new Error(`Gemini Decisions HTTP ${res.status}${rawErr ? ': ' + rawErr.slice(0, 140) : ''}`);
+                    err.status = res.status;
+                    if (!firstSchemaErr) firstSchemaErr = err;
+                    if ((res.status === 400 || res.status === 422) && si + 1 < schemasToTry.length) {
+                        continue; // negotiate alternate state/input schema once on uncached endpoint
+                    }
+                    throw firstSchemaErr;
+                }
+                decisionSchemaCache.set(url, schema);
+                if (typeof onKeyUsed === 'function') onKeyUsed(key);
+                return await res.json();
+            }
+            if (hitRateLimit) continue;
+            if (firstSchemaErr) throw firstSchemaErr;
+        }
+        throw lastErr || Object.assign(new Error('Gemini Decisions all keys rate limited (429)'), { status: 429 });
+    } finally {
+        if (timer) clearTimeout(timer);
+        if (signal) signal.removeEventListener('abort', onOuterAbort);
+    }
 }
 
 export async function runDecisionPoolSearch(
@@ -1109,15 +1166,23 @@ export async function runDecisionPoolSearch(
                         lines.push(buildArcCatalogLine(arc));
                         qs[`a_${aid}`] = { type: 'noul', instructions: `[A${aid}]含答案？` };
                     }
+                    let usedKeyIdx = kIdx;
                     const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
                         apiKey: keys[kIdx],
                         fallbackKeys: keys.filter((_, i) => i !== kIdx),
                         decisionBase,
                         decisionModel,
                         signal,
+                        onKeyUsed: (usedKey) => {
+                            const foundIdx = keys.indexOf(usedKey);
+                            if (foundIdx >= 0) usedKeyIdx = foundIdx;
+                        },
                     });
+                    if (!data?.answers || typeof data.answers !== 'object' || Object.keys(data.answers).length === 0) {
+                        throw new Error('Gemini Decisions returned empty answers');
+                    }
                     const tok = Number(data?.usage?.total_input_tokens ?? data?.usage?.input_tokens ?? 0);
-                    keyToks[kIdx] += tok;
+                    keyToks[usedKeyIdx] += tok;
                     totalTokens += tok;
                     return data;
                 },
@@ -1272,8 +1337,11 @@ export async function runDecisionPoolSearch(
                         decisionModel,
                         signal,
                     });
+                    if (!r2?.answers || typeof r2.answers !== 'object' || Object.keys(r2.answers).length === 0) {
+                        throw new Error('Gemini Decisions Shot 2 returned empty answers');
+                    }
                     totalTokens += Number(r2?.usage?.total_input_tokens ?? r2?.usage?.input_tokens ?? 0);
-                    return { batch: subBatch, ans: r2?.answers || {} };
+                    return { batch: subBatch, ans: r2.answers };
                 },
                 signal
             )
@@ -1317,6 +1385,9 @@ export async function runChunkedRerankSearch(
         rerankBase = '',
         rerankKey = '',
         rerankModel = '',
+        chatBase = '',
+        chatKey = '',
+        customHeaders = null,
         aliases = [],
         grepHits = [],
         bm25Hits = [],
@@ -1344,7 +1415,7 @@ export async function runChunkedRerankSearch(
         ? `${q} (${aliasGroups.map((g) => g.join('/')).join(', ')})`
         : q;
 
-    const rrOpts = { rerankBase, rerankKey, rerankModel, retrievalLimits: lim };
+    const rrOpts = { rerankBase, rerankKey, rerankModel, chatBase, chatKey, customHeaders, retrievalLimits: lim };
 
     async function rerankInChunks(items, textFn, topPerChunk) {
         const chunks = [];
@@ -1462,7 +1533,11 @@ export async function runChunkedRerankSearch(
     // Shot 2: small-chunk high-concurrency Scene rerank (scale per-chunk keep count to satisfy requested cap)
     const scChunkCount = Math.max(1, Math.ceil(candidates.length / step));
     const scTopPerChunk = Math.max(8, Math.ceil(cap / scChunkCount));
-    const scHits = await rerankInChunks(candidates, (c) => c.text, scTopPerChunk);
+    const scHits = await rerankInChunks(
+        candidates,
+        (c) => (c.grepMeta?.snippet ? `${c.text} | [正文命中:${String(c.grepMeta.snippet).slice(0, 80)}]` : c.text),
+        scTopPerChunk
+    );
     const scoredScenes = scHits.map(({ item: c, score }) => ({
         node_id: c.node_id,
         arc_id: c.arc.arc_id,
@@ -1504,6 +1579,9 @@ export async function runHybridRerankDecisionSearch(
         rerankBase = '',
         rerankKey = '',
         rerankModel = '',
+        chatBase = '',
+        chatKey = '',
+        customHeaders = null,
         decisionKeys = '',
         decisionBase = '',
         decisionModel = '',
@@ -1537,6 +1615,9 @@ export async function runHybridRerankDecisionSearch(
         rerankBase,
         rerankKey,
         rerankModel,
+        chatBase,
+        chatKey,
+        customHeaders,
         aliases,
         grepHits,
         bm25Hits,
@@ -1629,6 +1710,9 @@ export async function runHybridRerankDecisionSearch(
                             decisionModel,
                             signal,
                         });
+                        if (!data?.answers || typeof data.answers !== 'object' || Object.keys(data.answers).length === 0) {
+                            throw new Error('Gemini Decisions 4D returned empty answers');
+                        }
                         return { batch: subBatch, data };
                     },
                     signal

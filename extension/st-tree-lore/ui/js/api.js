@@ -202,7 +202,13 @@ export async function fetchHealth() {
     treeLoaded: Boolean(active),
     treeArcs: active?.indexData?.stats?.arcs || 0,
     treeScenes: active?.indexData?.stats?.scenes || 0,
-    config: { ...cfg, chatKey: cfg.chatKey ? '***' : '' },
+    config: {
+      ...cfg,
+      chatKey: cfg.chatKey ? '***' : '',
+      rerankKey: cfg.rerankKey ? '***' : '',
+      decisionKeys: cfg.decisionKeys ? '***' : '',
+      customHeaders: maskHeadersForUi(cfg.customHeaders),
+    },
   };
 }
 
@@ -404,6 +410,8 @@ export async function fetchConfig() {
   return {
     ...cfg,
     chatKey: cfg.chatKey ? '***' : '',
+    rerankKey: cfg.rerankKey ? '***' : '',
+    decisionKeys: cfg.decisionKeys ? '***' : '',
     customHeaders: maskHeadersForUi(cfg.customHeaders),
   };
 }
@@ -420,6 +428,30 @@ export async function saveConfig(patch) {
   const cur = await getLocalApiConfig(be);
   const nextChatBase = patch.chatBase !== undefined ? String(patch.chatBase).trim() : cur.chatBase;
   const sameChatBase = normalizeLocalBaseUrl(nextChatBase) === normalizeLocalBaseUrl(cur.chatBase);
+  const nextRerankBase = patch.rerankBase !== undefined ? String(patch.rerankBase).trim() : cur.rerankBase || '';
+  const sameRerankBase = normalizeLocalBaseUrl(nextRerankBase) === normalizeLocalBaseUrl(cur.rerankBase || '');
+  const nextDecisionBase = patch.decisionBase !== undefined ? String(patch.decisionBase).trim() : cur.decisionBase || '';
+  const sameDecisionBase = normalizeLocalBaseUrl(nextDecisionBase) === normalizeLocalBaseUrl(cur.decisionBase || '');
+  const nextRetrievalLimits = (() => {
+    const prev = cur.retrievalLimits && typeof cur.retrievalLimits === 'object' ? { ...cur.retrievalLimits } : {};
+    if (!patch.retrievalLimits || typeof patch.retrievalLimits !== 'object' || Array.isArray(patch.retrievalLimits)) {
+      return patch.retrievalLimits !== undefined ? {} : prev;
+    }
+    for (const [k, v] of Object.entries(patch.retrievalLimits)) {
+      if (k === 'lowCostFullText') {
+        if (v) prev.lowCostFullText = true;
+        else delete prev.lowCostFullText;
+        continue;
+      }
+      if (v === '' || v === null || v === undefined) {
+        delete prev[k];
+      } else {
+        const n = Number(v);
+        if (Number.isFinite(n) && n >= 0) prev[k] = Math.floor(n);
+      }
+    }
+    return prev;
+  })();
   const next = {
     defaultCorpus: patch.defaultCorpus || cur.defaultCorpus,
     chatBase: nextChatBase,
@@ -452,23 +484,25 @@ export async function saveConfig(patch) {
           ? 'low-cost'
           : 'agent'
         : cur.retrievalMode || 'agent',
-    rerankBase: patch.rerankBase !== undefined ? String(patch.rerankBase).trim() : cur.rerankBase || '',
+    rerankBase: nextRerankBase,
     rerankKey:
-      patch.rerankKey === undefined || /^\*+$/.test(String(patch.rerankKey).trim())
-        ? cur.rerankKey || ''
-        : String(patch.rerankKey).trim(),
+      patch.rerankKey !== undefined && !/^\*+$/.test(String(patch.rerankKey).trim())
+        ? String(patch.rerankKey).trim()
+        : sameRerankBase
+          ? cur.rerankKey || ''
+          : '',
     rerankModel: patch.rerankModel !== undefined ? String(patch.rerankModel).trim() : cur.rerankModel || '',
     decisionKeys:
-      patch.decisionKeys === undefined || /^\*+$/.test(String(patch.decisionKeys).trim())
-        ? cur.decisionKeys || ''
-        : String(patch.decisionKeys).trim(),
-    decisionBase: patch.decisionBase !== undefined ? String(patch.decisionBase).trim() : cur.decisionBase || '',
+      patch.decisionKeys !== undefined && !/^\*+$/.test(String(patch.decisionKeys).trim())
+        ? String(patch.decisionKeys).trim()
+        : sameDecisionBase
+          ? cur.decisionKeys || ''
+          : '',
+    decisionBase: nextDecisionBase,
     decisionModel: patch.decisionModel !== undefined ? String(patch.decisionModel).trim() : cur.decisionModel || 'gemini-decision-1',
     fastEngine: patch.fastEngine !== undefined ? String(patch.fastEngine).trim() : cur.fastEngine || 'auto',
     customRetrievalPrompt: patch.customRetrievalPrompt !== undefined ? String(patch.customRetrievalPrompt).trim() : cur.customRetrievalPrompt || '',
-    retrievalLimits: patch.retrievalLimits !== undefined
-      ? (patch.retrievalLimits && typeof patch.retrievalLimits === 'object' ? patch.retrievalLimits : {})
-      : (cur.retrievalLimits && typeof cur.retrievalLimits === 'object' ? cur.retrievalLimits : {}),
+    retrievalLimits: nextRetrievalLimits,
   };
   await be.idbSetMeta('local_api_config', next);
   return {
@@ -498,12 +532,16 @@ export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   const be = await getBrowserEngine();
   const cur = await getLocalApiConfig(be);
   const cleanBase = normalizeLocalBaseUrl(baseUrl || cur.chatBase || '');
-  const key = apiKey && !/^\*+$/.test(String(apiKey).trim()) ? String(apiKey).trim() : cur.chatKey;
+  const curCleanBase = normalizeLocalBaseUrl(cur.chatBase || '');
+  const sameBase = cleanBase === curCleanBase;
+  const key = apiKey && !/^\*+$/.test(String(apiKey).trim())
+    ? String(apiKey).trim()
+    : sameBase
+      ? cur.chatKey
+      : '';
   if (!cleanBase || !key) {
     throw new Error('请先填写 API Base URL 与 API Key');
   }
-  const curCleanBase = normalizeLocalBaseUrl(cur.chatBase || '');
-  const sameBase = cleanBase === curCleanBase;
   const effHeaders =
     customHeaders !== undefined
       ? (be.resolveMaskedCustomHeaders ? be.resolveMaskedCustomHeaders(customHeaders, cur.customHeaders, sameBase) : customHeaders)

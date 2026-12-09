@@ -32,6 +32,8 @@ function normalizeCorpusConfig(raw, corpusId) {
       '完全属于与原著过往/世界观设定无关的纯日常琐事、普通闲聊且没有任何怀旧或设定查阅需求',
     aliases: Array.isArray(cfg.aliases) ? cfg.aliases : [],
     glossary: Array.isArray(cfg.glossary) ? cfg.glossary.map(String).filter(Boolean) : [],
+    ...(Array.isArray(cfg.locked_aliases) ? { locked_aliases: cfg.locked_aliases } : {}),
+    ...(Array.isArray(cfg.locked_glossary) ? { locked_glossary: cfg.locked_glossary.map(String).filter(Boolean) } : {}),
     stage_card_patterns:
       Array.isArray(cfg.stage_card_patterns) && cfg.stage_card_patterns.length
         ? cfg.stage_card_patterns
