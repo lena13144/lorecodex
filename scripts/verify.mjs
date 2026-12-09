@@ -2266,17 +2266,49 @@ async function testMcpAndBrowserEngine() {
     assert(!memListCall.result?.isError, 'lorecodex_librarian_memory list must succeed');
     assert(memListCall.result?.content?.[0]?.text.includes('Librarian Memory'));
 
-    const memListGatedCall = await callRpc(71, 'tools/call', {
-      name: 'lorecodex_librarian_memory',
-      arguments: { corpus: 'demo-chronicles', action: 'list', max_order: 2 },
-    });
-    assert(!memListGatedCall.result?.isError, 'lorecodex_librarian_memory gated list must succeed');
-    assert(
-      !memListGatedCall.result?.content?.[0]?.text.includes('0006') &&
-      !memListGatedCall.result?.content?.[0]?.text.includes('0010') &&
-      memListGatedCall.result?.content?.[0]?.text.includes('0002'),
-      'lorecodex_librarian_memory(action="list") without query must still enforce max_order spoiler gate'
-    );
+    const demoMemFile = path.join(ROOT, 'corpora', 'demo-chronicles', 'librarian_memory.json');
+    const hadDemoMemFile = fs.existsSync(demoMemFile);
+    const prevDemoMemContent = hadDemoMemFile ? fs.readFileSync(demoMemFile, 'utf8') : null;
+    try {
+      const memSeedCall = await callRpc(70, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: {
+          corpus: 'demo-chronicles',
+          action: 'upsert',
+          id: 'mem_verify_mcp_gate',
+          topic: '剧透门控验证笔记',
+          summary: '跨章节引用校验。',
+          triggers: ['剧透验证'],
+          refs: [
+            { node_id: '0002', arc_id: '0001', title: '第1章', order: 1 },
+            { node_id: '0006', arc_id: '0005', title: '第3章', order: 3 },
+            { node_id: '0010', arc_id: '0009', title: '第5章', order: 5 },
+          ],
+        },
+      });
+      assert(!memSeedCall.result?.isError, 'lorecodex_librarian_memory upsert seed must succeed');
+
+      const memListGatedCall = await callRpc(71, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: { corpus: 'demo-chronicles', action: 'list', max_order: 2 },
+      });
+      assert(!memListGatedCall.result?.isError, 'lorecodex_librarian_memory gated list must succeed');
+      assert(
+        !memListGatedCall.result?.content?.[0]?.text.includes('0006') &&
+        !memListGatedCall.result?.content?.[0]?.text.includes('0010') &&
+        memListGatedCall.result?.content?.[0]?.text.includes('0002'),
+        'lorecodex_librarian_memory(action="list") without query must still enforce max_order spoiler gate'
+      );
+
+      const memDelCall = await callRpc(72, 'tools/call', {
+        name: 'lorecodex_librarian_memory',
+        arguments: { corpus: 'demo-chronicles', action: 'delete', id: 'mem_verify_mcp_gate' },
+      });
+      assert(!memDelCall.result?.isError, 'lorecodex_librarian_memory delete cleanup must succeed');
+    } finally {
+      if (hadDemoMemFile) fs.writeFileSync(demoMemFile, prevDemoMemContent, 'utf8');
+      else fs.rmSync(demoMemFile, { force: true });
+    }
 
     const listArcsAllCall = await callRpc(8, 'tools/call', {
       name: 'lorecodex_list_arcs',
