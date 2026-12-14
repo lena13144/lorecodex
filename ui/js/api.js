@@ -978,14 +978,16 @@ export async function upgradeCorpus(id, payload = {}) {
     startedAt: new Date(startedAtMs).toISOString(),
     finishedAt: null,
     logs: [
-      plan.totalArcs > 0
-        ? `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
+      plan.totalCalls > 0
+        ? (plan.totalArcs > 0
+            ? `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
+            : `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」全卷总览与别名设定：${plan.totalSeriesMeta} 卷 / 预计 ${plan.totalCalls} 次请求（参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`)
         : `[${getStorageTag()}] 开始原地补全「${pack.config?.name || pack.id}」LLM 目录...`,
     ],
     progress: {
-      phase: 'arcs',
+      phase: plan.totalArcs > 0 ? 'arcs' : 'series_meta',
       event: 'init',
-      percent: plan.totalArcs ? 0 : 100,
+      percent: plan.totalCalls > 0 ? 0 : 100,
       doneArcs: 0,
       totalArcs: plan.totalArcs,
       doneScenes: 0,

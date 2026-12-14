@@ -7,7 +7,9 @@
 
 **Let characters consult the original work during roleplay: index a whole novel or game script as a table of contents, and before each reply a retrieval model looks up the source scenes and hands them to your main model.**
 
-> The idea comes from [PageIndex](https://github.com/VectifyAI/PageIndex): instead of chopping a document into vector chunks, have an LLM build a summarized table-of-contents tree, then let a reasoning model navigate it. LoreCodex applies that idea to long-form fiction and roleplay, implemented from scratch as a SillyTavern / TauriTavern extension.
+> Originally inspired by [PageIndex](https://github.com/VectifyAI/PageIndex), **LoreCodex v4.0 has converged on pure zero-vector Agentic Search**: a flat, high-quality scene corpus + millisecond deterministic in-RAM tools (character timelines, alias grep, scene-level `±1` character hard-pruning) + cheap parallel Decision full-scene scans with automatic multi-key sharding.
+>
+> **v4.0.0 Upgrade & Compatibility Note**: This major release removes the main-engine Hybrid (`Rerank → 4D Decision`) cascade and mandatory prose arc-summary LLM calls during building. **All existing `.lorepack` corpora and legacy configs remain 100% backward-compatible** (`hybrid` transparently resolves to `decision` / `chunked-rerank`, no re-indexing required). If you prefer the legacy Hybrid pipeline, you can roll back anytime using the **`v3.5.0`** archive on [Releases](https://github.com/lena13144/lorecodex/releases/tag/v3.5.0).
 
 [简体中文说明 (Default)](./README.md)
 
@@ -27,7 +29,7 @@ In fan cards and long roleplays, the hardest thing is keeping characters faithfu
 
 What LoreCodex does:
 
-1. **Build the index once.** Split the work into `volume → arc → scene`; an LLM writes a summary for every scene and an overview for every volume, plus a character alias table and a glossary.
+1. **Build the index once.** Split the work into `volume → arc → scene`; an LLM focuses on writing concrete event titles and detail summaries for every scene while arcs auto-aggregate `characters` and `key_items`, alongside a character alias table and a glossary.
 2. **Before each reply, the retrieval model looks things up itself.** It browses volumes, expands arcs, searches the full text by name and alias, and finally reads source scenes. Scenes handed to the main model **must have been read in full**, not guessed from summaries.
 3. **Inject complete source scenes.** Nothing is truncated or chunked, so the main model can match the original tone and details.
 4. **Living Librarian Notebook (Loria).** After verified lookups, Loria records pointer-only notes (scene refs, macro arc refs, and exponentially decaying co-access links — zero embeddings, strictly spoiler-gated). Follow-up or related queries jump straight to `read_scene`, cutting search turns and token spend; you can inspect, lock, or clear notes anytime in the workbench.
@@ -43,14 +45,14 @@ What LoreCodex does:
 | Spoiler control | None | None | Visibility locked to chapter progress (including notebook) |
 | Repeat & related lookups | Static keywords | Re-searches chunks every time | Living notebook caches source pointers & decaying co-access links |
 
-**Costs & trade-offs, stated plainly:** every turn invokes the retrieval model. While the Librarian Notebook, slimmer prompts, character timelines, and the on-demand `crossfire_search` tool cut round-trips and token spend substantially, multi-turn `agent` lookups still take 2–4 requests. If you use **strict low-RPM, per-request APIs, or want fast single-event recall**, **Low-Cost Single-Turn Mode (`low-cost`)** now ships with **pure zero-vector fast engines** (`Gemini Decision` multi-key pooled two-shot funnel and `Chunked Rerank`, with automatic 429 failover to local Domain-Trie BM25F + alias grep), then runs exactly **1** Chat turn to select complete source scenes in chronological order (the Embedding/vector layer has been removed completely; Decision and Rerank are optional). Building the index is a one-time LLM cost (or zero API cost with `cloud-builder-kit`). Spoiler gating follows reading `order`; for heavily non-linear / flashback works where you don't need spoiler gating, sorting volumes chronologically before import (while keeping original prose intact) works best. It fits settings with **a lot of source text where faithfulness matters**; for original cards or light lore, a worldbook is enough.
+**Costs & trade-offs, stated plainly:** every turn invokes the retrieval model. While the Librarian Notebook, slimmer prompts, character timelines, and the on-demand `crossfire_search` tool cut round-trips and token spend substantially, multi-turn `agent` lookups still take 2–4 requests. If you use **strict low-RPM, per-request APIs, or want fast single-event recall**, **Low-Cost Single-Turn Mode (`low-cost`)** ships with **pure zero-vector fast engines** (`auto` defaults to pure long-context Decision parallel scene scanning with deterministic `characters`/`arc_ids` hard-pruning, with automatic 429 failover to `Chunked Rerank` or local Domain-Trie BM25F + alias grep), then runs exactly **1** Chat turn to select complete source scenes in chronological order (the Embedding/vector layer and the legacy Hybrid Rerank→4D cascade have been removed completely; Decision and Rerank are optional). Building the index is a one-time LLM cost (or zero API cost with `cloud-builder-kit`). Spoiler gating follows reading `order`; for heavily non-linear / flashback works where you don't need spoiler gating, sorting volumes chronologically before import (while keeping original prose intact) works best. It fits settings with **a lot of source text where faithfulness matters**; for original cards or light lore, a worldbook is enough.
 
 ## Features
 
 1. **Pure frontend, no backend (`IndexedDB` & `st-files` cross-device storage).** The extension bundles a pure-frontend engine (`browser_engine.js`) and workbench UI (`extension/st-tree-lore/ui/`). After installing from the GitHub URL, no Node.js, Python, or Termux is needed; you can also switch storage in **酒馆设置** to SillyTavern's `/api/files` backend (`st-files`) for cross-device sync (API keys always stay local). `st-files` includes optimistic revision locking (`rev`), orthogonal auto-merge, conflict backups, 3-slot rolling pre-overwrite directory backups, tombstones for deleted corpora & librarian notes (preventing stale-device resurrection), and manifest read-back verification retries. **Upgrade note:** when syncing across multiple devices, update all devices to the latest version for full conflict detection—legacy clients write without bumping `rev` during mixed-version windows (rolling pre-overwrite backups still bound damage).
-2. **Dual retrieval modes with zero-vector fast engines (shared ESM core across browser & Node).** Both the built-in browser engine and the Node Server / MCP / `dsh` engine share the same zero-dependency ESM retrieval core: the default multi-turn `agent` mode stays free of Turn-0 vector anchoring noise, offers a **100%-coverage Character Timeline** (zero-slicing cross-era chronology via alias expansion), and exposes an on-demand `crossfire_search` tool. `low-cost` mode **uses no tool calling** (compatible with relays lacking Function Calling) and now adds two zero-vector fast engines—**`Gemini Decision` multi-key pooled two-shot funnel** and **Chunked Rerank** (with automatic 429 failover)—paired with alias grep guarantees and `±1` neighbor continuity into a single Chat decision, injecting complete chronological scenes. You can also inspect the built-in prompt and configure a **custom retrieval prompt**.
+2. **Dual retrieval modes with pure zero-vector Decision engine (shared ESM core across browser & Node).** Both the built-in browser engine and the Node Server / MCP / `dsh` engine share the same zero-dependency ESM retrieval core: the default multi-turn `agent` mode converges on pure Agentic Search—free of Turn-0 vector anchoring noise, with a **100%-coverage Character Timeline** (zero-slicing cross-era chronology via alias expansion), millisecond alias grep, deterministic `characters`/`arc_ids` hard-pruning, anti-early-stop coverage transparency, and an on-demand `crossfire_search` tool. `low-cost` mode **uses no tool calling** (compatible with relays lacking Function Calling) and defaults `auto` to **pure long-context Decision parallel scanning** (with automatic 429 failover to Chunked Rerank or local BM25F + alias grep), paired with `±1` neighbor continuity into a single Chat decision, injecting complete chronological scenes. You can also inspect the built-in prompt and configure a **custom retrieval prompt**.
 3. **Many sources, one tree.** Supports `.txt` (auto UTF-8 / GB18030), `.epub`, `.md`, SillyTavern worldbook `.json`, Character Card V2 `.json` with `character_book`, and single-file `.lorepack.json` bundles.
-4. **LLM indexing with checkpoint resume & normalized tone tags.** Generates scene summaries and volume overviews per volume in parallel, resolves pronouns to names, builds the alias table (`aliases`) and glossary (`glossary`), and enforces 6 canonical tone tags with automatic UI collapsing for legacy corpora. Progress is saved continuously so you can pause and resume.
+4. **LLM indexing with checkpoint resume & normalized tone tags.** Focuses parallel LLM calls on concrete scene event titles and detail summaries while arcs auto-aggregate `characters` and `key_items` (no mandatory prose arc summaries; 100% backward-compatible with existing corpora that include `description`), resolves pronouns to names, builds the alias table (`aliases`) and glossary (`glossary`), and enforces 6 canonical tone tags with automatic UI collapsing for legacy corpora. Progress is saved continuously so you can pause and resume.
 5. **Alias-aware full-text search.** Searching any name expands to all of that character's aliases; millions of characters usually finish in under 15 ms. Scenes where a character speaks without being credited in the TOC are flagged `[CAMEO]`.
 6. **Living Librarian Notebook (Loria).** Stores verified scene pointers, macro arc pointers, and exponentially decaying co-access links locally (zero embeddings, strictly `maxOrder`-gated). Manage, lock, search, and jump straight to source scenes from the workbench.
 7. **Spoiler gate (`maxOrder`).** Once set, the TOC, search, fast retrieval, reads, and librarian notebook never return later chapters; timeless lore with no chapter order is unaffected.
@@ -92,25 +94,21 @@ Your message + recent N turns (+ optional session recall)
 
 The tool set is close to how a coding agent (such as Claude Code) navigates a codebase: check the structure, grep, read files, and only act on what was read. The difference is that retrieval can run on every turn, so the model first decides whether looking anything up is necessary.
 
-### 2. Zero-vector fast engines (`low-cost` / `crossfire_search` backend)
+### 2. Zero-vector fast engine (`low-cost` / `crossfire_search` backend)
 
-For multi-million-character corpora or low-RPM / non-tool-calling relays, v3.3 introduces a two-shot hierarchical funnel that requires **zero pre-built embeddings** (auto-selecting `Gemini Decision` → `Chunked Rerank` → local `BM25F + Grep`):
+For multi-million-character corpora or low-RPM / non-tool-calling relays, the fast engine requires **zero pre-built embeddings** and removes the lossy legacy Hybrid (`Rerank Top-48 → 4D Decision`) cascade. `auto` defaults to pure long-context **Decision parallel scanning** (failing over automatically to `Chunked Rerank` → local `BM25F + Grep` on 429 or when no Decision key is configured):
 
 ```text
 User query + alias expansion + millisecond full-text Grep / Librarian Notebook hits
    │
-   ├──► Shot 1 (Arc-level full-tree screening)
-   │      • Gemini Decision: partitions visible arcs into balanced pools, fans out across
-   │        multiple API keys in parallel to score arc relevance
-   │      • Chunked Rerank: runs concurrent small-chunk Rerank over arc catalog lines
+   ├──► Deterministic hard-pruning (when `characters` / `arc_ids` are provided)
+   │      • Filters directly to matching scenes via alias table or arc IDs, bypassing lossy funneling
+   │        to run parallel Decision full-scene scans directly
+   │      • Reports coverage transparency (scanned vs omitted scope) to prevent premature stopping
    │
-   ├──► Candidate assembly (72 / 150 scene budget, fair per-pool quota)
-   │      • Reserves guaranteed slots for exact Grep & Librarian Notebook hits
-   │      • Splits remaining budget evenly across pools so huge arcs never crowd out side stories
-   │
-   ├──► Shot 2 (Scene-level scoring + 429 failover)
-   │      • Picks the least-used key to score scene summaries + [grep snippet] in one call
-   │      • Automatically fails over to Chunked Rerank or local BM25F + Grep if all keys hit 429
+   ├──► Unscoped corpus parallel scan (multi-key round-robin)
+   │      • Pure Decision: cheap long-context models evaluate pooled candidate scenes in parallel
+   │      • Failover chain: falls back seamlessly to Chunked Rerank or local BM25F + alias Grep on 429
    │
    ▼  Single Chat turn final selection → injects complete chronological source scenes
 ```
@@ -137,10 +135,10 @@ Runs purely in the browser by default—no backend process required on desktop o
 
 [**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) provides **4 standalone packages** so you only download what you need:
 
-1. **`lorecodex-sillytavern-tauritavern-extension-v3.3.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure zero-vector fast engines (Gemini Decision / Chunked Rerank), character timeline, Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
-2. **`lorecodex-cloud-builder-kit-v3.3.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
-3. **`lorecodex-agent-dsh-mcp-plugin-v3.3.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
-4. **`lorecodex-full-server-workbench-v3.3.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
+1. **`lorecodex-sillytavern-tauritavern-extension-v4.0.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure Agentic Search & zero-vector Decision fast engine (scene-level `±1` `characters`/`arc_ids` hard-pruning, automatic multi-key sharding, character timeline), Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
+2. **`lorecodex-cloud-builder-kit-v4.0.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
+3. **`lorecodex-agent-dsh-mcp-plugin-v4.0.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
+4. **`lorecodex-full-server-workbench-v4.0.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
 
 ```bash
 # Install directly into DeepSeek Harness (dsh)
@@ -161,7 +159,7 @@ npm run build:releases
 
 ---
 
-## From Vector RAG to Pure Tree Search—and On to Zero-Vector Fast Decision Engines
+## From Vector RAG to Pure Tree Search—and Back to Pure Agentic Search
 
 This project did not start out trying to be vectorless or serverless. It started as a textbook vector RAG pipeline, and took almost every detour along the way:
 
@@ -177,6 +175,11 @@ This project did not start out trying to be vectorless or serverless. It started
 5. **Stage 5 (v3.3): Removing the vector layer completely—zero-vector Decision engines, character timelines & Workshop.**  
    Running v3.2's TOC vectors in the wild exposed two more practical frictions: switching embedding providers or adding chapters still forced users to re-embed, and asking for a character's full multi-year biography inevitably dropped scattered side-story appearances under any Top-K cutoff.  
    So v3.3 **removed the entire Embedding & Int8 vector layer** and made the fast path genuinely zero-vector: a multi-key pooled two-shot **`Gemini Decision` funnel** (arc-level screening + grep-guaranteed scene scoring) and a **zero-vector Chunked Rerank** engine with automatic 429 failover—import a corpus and fast retrieval works immediately. Alongside it, we added a **100%-coverage Character Timeline** (zero slicing, alias-expanded across eras), the **Workshop & text-free `.loreindex.json` anchor stitching** (share indexes without distributing copyrighted text), **custom retrieval prompts with built-in prompt preview**, and lone UTF-16 surrogate sanitization.
+6. **Stage 6 (v4.0): The Bitter Lesson—returning to pure Agentic Search.**  
+   Benchmarking the engine end-to-end on an 11.29M-character multi-volume corpus (365 arcs / 2,980 scenes) delivered a clear Bitter Lesson: several hand-tuned multi-stage heuristics were doing more harm than good.
+   - **Removing the Hybrid (`Rerank Top-48 → 4D Decision`) cascade**: long-context T0 Decision models (`subq-snap-1.3`, `drex-max-v1.2`, etc.) scanning scenes directly outperformed Rerank pre-filtering followed by 4D re-scoring. The Hybrid cascade is removed from the main engine, and `auto` now defaults to pure Decision (legacy `hybrid` configs transparently fall back to `decision`, or `chunked-rerank` if no Decision key is set).
+   - **Dropping mandatory PageIndex-style prose arc summaries (`arc.description`)**: prose arc summaries caused lossy funneling during Shot 1 (compressing away concrete subplot details) and contributed 0% to macro timeline queries. Builders now focus LLM effort on concrete scene event titles and details, while arcs auto-aggregate `characters` and `key_items` (while remaining 100% backward-compatible with existing packs that have `description`).
+   - **Converging on pure Agentic Search**: flat, high-quality scenes + millisecond deterministic in-RAM tools (`get_character_timeline`, `grep_scenes`, scene-level `±1` `characters`/`arc_ids` hard-pruning) + natural-language parallel Decision full-scene scans (with automatic multi-key sharding and transient network retry) + anti-early-stop coverage transparency. Less hand-crafted scaffolding, cleaner scene data, and faster deterministic tools let the model do the reasoning.
 
 ## Inspiration & Acknowledgements
 

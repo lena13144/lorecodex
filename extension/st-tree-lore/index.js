@@ -1098,7 +1098,6 @@ function buildRetrievalInput(chat, stripTags = '') {
 
 let loreRagRunning = false;
 let activeRetrievalAbort = null;
-const RETRIEVAL_TIMEOUT_MS = 90000;
 async function runLoreRetrieval(chat) {
     const cfg = getSettings();
     if (!cfg.enabled) { clearInjection(cfg); return; }
@@ -1111,9 +1110,9 @@ async function runLoreRetrieval(chat) {
         return;
     }
     loreRagRunning = true;
+    // Do not impose a hard total timeout here: multi-turn reasoning relies on per-call idle timeouts in llm_stream.js.
     const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
     activeRetrievalAbort = ctrl;
-    const timeoutId = ctrl ? setTimeout(() => ctrl.abort(), RETRIEVAL_TIMEOUT_MS) : null;
     const clear = () => clearInjection(cfg);
     try {
         const ctx = getContext();
@@ -1153,7 +1152,6 @@ async function runLoreRetrieval(chat) {
         };
         renderLastPreview(cfg);
     } finally {
-        if (timeoutId) clearTimeout(timeoutId);
         if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
         stopRetrievalProgress();
         loreRagRunning = false;
@@ -2027,7 +2025,7 @@ jQuery(async () => {
             }
 
             const plan = estimateBrowserLlmUpgradePlan(pack, { series: '', workers: 8, limitArcs: 0 });
-            if (!plan.totalArcs) {
+            if (!plan.totalArcs && !plan.totalSeriesMeta) {
                 renderStaticLlmWidget();
                 if (typeof toastr !== 'undefined') toastr.info('当前书库已完成全部 LLM 目录构建');
                 return;
@@ -2038,7 +2036,7 @@ jQuery(async () => {
             const ctrl = localUpgAbortCtrl;
 
             let latestProg = {
-                phase: 'arcs',
+                phase: plan.totalArcs > 0 ? 'arcs' : 'series_meta',
                 doneArcs: 0,
                 totalArcs: plan.totalArcs,
                 doneScenes: 0,

@@ -287,20 +287,30 @@ const MCP_TOOLS = [
   {
     name: 'lorecodex_crossfire_search',
     description:
-      'Direct one-step Cross-Fire semantic & lexical search across all scenes (BM25F + in-RAM Grep + zero-vector Decision / Rerank multi-dimensional scoring when DECISION_KEYS or RERANK_* is configured; gracefully degrades to local BM25F + Grep RRF when no fast-engine key is set). Does NOT require CHAT_KEY or a sidecar LLM. Ideal for locating fuzzy plot events, foreshadowing, or character relationships before calling lorecodex_read_scenes.',
+      'Direct one-step Cross-Fire semantic & lexical search across scenes (BM25F + in-RAM Grep + zero-vector Decision or chunked Rerank when DECISION_KEYS or RERANK_* is configured; gracefully degrades to local BM25F + Grep RRF when no fast-engine key is set). Pass `characters` to deterministically prune arcs where those characters never appear, or `arc_ids` to direct-scan specific chapters. Does NOT require CHAT_KEY or a sidecar LLM.',
     inputSchema: {
       type: 'object',
       properties: {
         corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
         query: {
           type: 'string',
-          description: 'Clean natural-language query or keywords describing the plot event, relationship, or detail to locate',
+          description: 'Full natural-language question or scene/mood description (the underlying Decision model natively understands plot, emotion, and causality; describe what you are looking for clearly)',
+        },
+        characters: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional character names to deterministically prune unrelated arcs (expands aliases automatically; intersects multiple characters, falls back to union)',
+        },
+        arc_ids: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Optional chapter/arc IDs to direct-scan all scenes within those arcs',
         },
         limit: { type: 'number', description: 'Max candidate scenes to return (default 18, range 3-24)' },
         fast_engine: {
           type: 'string',
-          enum: ['auto', 'hybrid', 'decision', 'chunked-rerank', 'rerank', 'legacy', 'off'],
-          description: 'Optional override for fast engine ("auto", "hybrid", "decision", "chunked-rerank", "rerank", or "legacy"/"off" for local BM25F+Grep only)',
+          enum: ['auto', 'decision', 'chunked-rerank', 'rerank', 'legacy', 'off'],
+          description: 'Optional override for fast engine ("auto", "decision", "chunked-rerank", "rerank", or "legacy"/"off" for local BM25F+Grep only)',
         },
         max_order: { type: 'number', description: 'Optional spoiler-gate order ceiling' },
       },
@@ -718,21 +728,25 @@ async function handleToolCall(name, args = {}) {
     const cf = await agent.crossfireSearch(String(args.query || ''), cfg, {
       maxOrder: args.max_order,
       limit: args.limit,
+      arcIds: Array.isArray(args.arc_ids) ? args.arc_ids : null,
+      characters: Array.isArray(args.characters) ? args.characters : null,
     });
+    const prunePart = cf.charPruneInfo
+      ? ` | Pruned:[${cf.charPruneInfo.names.join('+')}]->${cf.charPruneInfo.matchedArcs}/${cf.charPruneInfo.totalArcs}arcs`
+      : '';
     if (!cf.candidates?.length) {
       return `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
         cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
-      }): 0 hits for "${args.query}"`;
+      }${prunePart}): 0 hits for "${args.query}"`;
     }
     const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
     const head = `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
       cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
-    }): ${cf.candidates.length} candidates`;
+    }${prunePart}): ${cf.candidates.length} candidates`;
     const rows = cf.candidates.map((c, idx) => {
       const tags = (c._rrf?.sources || []).map((s) =>
         s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : srcMap[s] || s
       );
-      if (c.multidim_tag) tags.unshift(c.multidim_tag);
       if (c._grep?.cameo) tags.push('客串');
       const line = `${idx + 1}. [node_id=${c.node_id} | arc_id=${c.arc_id} | order=${c.order ?? '?'}][${tags.join('+')}] ${c.text}`;
       const snip = c._grep?.snippet ? `\n   ↳ snippet: ${c._grep.snippet.slice(0, 140)}` : '';

@@ -142,7 +142,7 @@ def render_batch_md(corpus_name, bid, total, batch):
         "",
     ]
     if batch["multi_scene_arcs_complete"]:
-        lines += [f"本批结束的多幕篇章（需写 `arc_summaries`）：{', '.join(batch['multi_scene_arcs_complete'])}", ""]
+        lines += [f"本批结束的多幕篇章（`arc_summaries` 可选，留空自动由分幕标题汇总）：{', '.join(batch['multi_scene_arcs_complete'])}", ""]
     if batch["series_complete"]:
         lines += [
             f"本批结束的分卷（需写 `series_summaries`，先运行 `slice_batches.py --digest-series \"<卷名>\"` 看全卷已写摘要）：{'、'.join(batch['series_complete'])}",

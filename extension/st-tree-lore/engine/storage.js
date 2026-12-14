@@ -740,6 +740,7 @@ async function stFilesSaveCorpus(pack) {
             throw err;
         }
         const preInfo = rawPreInfo && !rawPreInfo.deleted ? rawPreInfo : {};
+        const preRawRev = Number(rawPreInfo?.rev) || 0;
         const remoteRev = Number(preInfo.rev) || 0;
         let remoteMetaCache = null;
 
@@ -867,20 +868,23 @@ async function stFilesSaveCorpus(pack) {
             await stCommitManifestEntry(cid, (latestPrev) => {
                 const latestRev = Number(latestPrev?.rev) || 0;
                 if (!pack._forceOverwrite) {
-                    if (latestPrev?.deleted && (hasBaseRev || (latestPrev.deletedAt && (!preInfo.updatedAt || Date.parse(latestPrev.deletedAt) >= Date.parse(preInfo.updatedAt))))) {
+                    // Fresh re-import (!hasBaseRev) onto an already-tombstoned ID (rawPreInfo.deleted && latestRev === preRawRev)
+                    // is an intentional user recreate; only abort if stale (_baseRev) or deleted mid-upload by another device.
+                    const deletedDuringUpload = Boolean(latestPrev?.deleted) && (hasBaseRev || !rawPreInfo?.deleted || latestRev > preRawRev);
+                    if (deletedDuringUpload) {
                         const err = new Error(`书库「${cid}」在上传期间已被其他设备删除（r${latestRev}），已中止提交以保护墓碑`);
                         err.code = 'ST_FILES_CONFLICT';
                         err.corpusId = cid;
-                        err.baseRev = hasBaseRev ? pack._baseRev : remoteRev;
+                        err.baseRev = hasBaseRev ? pack._baseRev : preRawRev;
                         err.remoteRev = latestRev;
                         err.deletedRemote = true;
                         throw err;
                     }
-                    if (latestRev > remoteRev) {
-                        const err = new Error(`书库「${cid}」在上传期间已被其他设备更新（r${latestRev} > 预检 r${remoteRev}），已中止覆盖，请刷新后重试`);
+                    if (latestRev > preRawRev) {
+                        const err = new Error(`书库「${cid}」在上传期间已被其他设备更新（r${latestRev} > 预检 r${preRawRev}），已中止覆盖，请刷新后重试`);
                         err.code = 'ST_FILES_CONFLICT';
                         err.corpusId = cid;
-                        err.baseRev = hasBaseRev ? pack._baseRev : remoteRev;
+                        err.baseRev = hasBaseRev ? pack._baseRev : preRawRev;
                         err.remoteRev = latestRev;
                         throw err;
                     }

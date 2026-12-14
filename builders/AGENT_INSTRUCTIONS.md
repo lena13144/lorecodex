@@ -28,8 +28,12 @@ Repeat until every batch is done:
 1. Run `python3 builders/slice_batches.py --corpus-dir ./out/<slug> --status` and take the `next:` batch.
 2. Read **only** that `batches/batch_NNN.md`. Never write a summary for a scene you have not read in this batch.
 3. Write `batches/meta_NNN.json`:
-   - `scene_summaries`: **exactly** the node_ids listed at the top of the batch file — one entry each, no extra ids. Each summary is 80–150 Chinese (or source-language) characters, resolves pronouns ("他/她/对方") into canonical names, names key events, places, items and turns, and explicitly notes any flashbacks or past events/relationships mentioned in dialogue. Include `characters` present/mentioned and `tone_tags` (1–2 canonical tags strictly from `["战斗/危机", "温情/日常", "心理/独白", "权谋/悬疑", "设定/档案", "叙事/剧情"]`; optional `title`).
-   - `arc_summaries`: one 1–2 sentence summary for each arc listed under "本批结束的多幕篇章" (single-scene arcs reuse their scene summary automatically; arc `tone_tags` are aggregated from scenes automatically).
+   - `scene_summaries`: **exactly** the node_ids listed at the top of the batch file — one entry each, no extra ids. Each entry must include:
+     - `title` (**required**, 6–14 chars): concrete event title naming key character(s) and irreversible plot turn/action (never generic labels like "回忆" or "第1节"; these titles are automatically aggregated into arc `key_items` so the Agent can pick arcs and milestones without reading prose).
+     - `summary`: 80–150 Chinese (or source-language) characters, resolving pronouns ("他/她/对方") into canonical names, preserving key events, places, concrete items/works/codewords/nicknames and turns, and explicitly noting any flashbacks or past events/relationships mentioned in dialogue.
+     - `characters`: characters present or explicitly mentioned.
+     - `tone_tags`: 1–2 canonical tags strictly from `["战斗/危机", "温情/日常", "心理/独白", "权谋/悬疑", "设定/档案", "叙事/剧情"]`.
+   - `arc_summaries` *(optional)*: multi-scene arc `key_items`, `characters`, `tone_tags`, and a concise milestone `description` are automatically derived from scene titles and metadata (single-scene arcs reuse their scene summary). Only include `arc_summaries` if you want to override a specific arc's description.
    - `series_summaries`: for each volume listed under "本批结束的分卷", first run `python3 builders/slice_batches.py --corpus-dir ./out/<slug> --digest-series "<卷名>"` to see all summaries written for it, then write a 60–120 character overview.
    - `aliases` / `glossary`: add what this batch introduces (they are merged across batches).
 4. Apply it right away:
@@ -43,10 +47,7 @@ Schema of `meta_NNN.json`:
 ```json
 {
   "scene_summaries": {
-    "0002": { "title": "可选短标题", "summary": "...", "characters": ["角色A", "角色B"], "tone_tags": ["温情/日常"], "keywords": ["关键词"] }
-  },
-  "arc_summaries": {
-    "0001": "..."
+    "0002": { "title": "6-14字具体事件标题（必填）", "summary": "...", "characters": ["角色A", "角色B"], "tone_tags": ["温情/日常"], "keywords": ["关键词"] }
   },
   "series_summaries": {
     "第一卷": "..."

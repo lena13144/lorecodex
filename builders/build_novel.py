@@ -1623,7 +1623,10 @@ def build_series_digest(ser_arcs, max_samples=80, max_chars=6500):
     used = 0
     for a in sampled:
         ord_tag = f"第{a.get('order')}章 " if a.get("order") is not None else ""
-        desc = str(a.get("description") or "").replace("\n", " ").strip()[:65]
+        desc = str(a.get("description") or "").replace("\n", " ").strip()
+        if not desc and a.get("key_items"):
+            desc = " · ".join(str(x).strip() for x in a["key_items"] if str(x).strip())
+        desc = desc[:65]
         line = f"- {ord_tag}{a.get('title', '')}: {desc}"
         if used + len(line) + 1 > max_chars and lines:
             break
@@ -1944,7 +1947,7 @@ def main():
                             sc["_llm_done"] = True
                         else:
                             all_sc_done = False
-                    if all_sc_done and a.get("_llm_done") is not False and (len(sc_list) == 1 or str(a.get("description") or "").strip()):
+                    if all_sc_done and a.get("_llm_done") is not False:
                         a["_llm_done"] = True
             node_counter = max_num_id + 1
         else:
@@ -2142,8 +2145,8 @@ def main():
                     arc_tones[t] += 1
             a["characters"] = [k for k, _ in arc_chars.most_common(8)]
             a["tone_tags"] = [k for k, _ in arc_tones.most_common(3)]
-            a["description"] = "；".join(s["summary"][:60] for s in a["scenes"][:2])[:140]
-            a["key_items"] = [s["title"] for s in a["scenes"][:8] if s["title"]]
+            a["key_items"] = [s["title"] for s in a["scenes"] if s.get("title")]
+            a["description"] = " · ".join(a["key_items"]) or "；".join(s["summary"][:60] for s in a["scenes"][:2])[:140]
     else:
         rate_limiter = _RateLimitCoordinator(args.workers)
         scope_arcs = new_arcs if args.append else arcs
@@ -2185,8 +2188,8 @@ def main():
             txt = _get_leaf_text(sc["node_id"])[:7000]
             prompt = (
                 f"你是《{args.name}》文本目录索引员。请为下面这段完整场景生成检索索引（注意把人称代词消解为具体人名）：\n"
-                "1. title: 6-14字场景标题，概括地点/人物或核心事件；\n"
-                "2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n"
+                "1. title: 6-14字具体事件标题，必须写清核心人物与关键动作/状态转折（勿用泛化词或纯序号）；\n"
+                "2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、暗号/作品名、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n"
                 "3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n"
                 f"4. tone_tags: 仅能从 [{', '.join(ALLOWED_TONE_TAGS)}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n"
                 "只输出严格 JSON：{\"title\":\"...\",\"summary\":\"...\",\"characters\":[],\"tone_tags\":[]}\n\n"
@@ -2261,16 +2264,19 @@ def main():
             if leaf_ok == 0 and leaf_fail == len(todo_leaves):
                 raise RuntimeError(f"All {leaf_fail} LLM scene summarizations failed (last error: {last_leaf_err})")
 
-        todo_arcs = []
+        derived_arcs = 0
         for a in target_arcs:
             scenes = a.get("scenes") or []
+            if not scenes:
+                continue
+
             if len(scenes) == 1:
                 sc = scenes[0]
-                if not args.force and args.upgrade and a.get("_llm_done") and str(a.get("description") or "").strip():
+                if not args.force and args.upgrade and a.get("_llm_done"):
                     continue
                 if sc.get("_llm_done") and str(sc.get("summary") or "").strip():
                     a["description"] = sc["summary"]
-                    a["characters"] = list(sc.get("_chars") or a.get("characters") or [])[:8]
+                    a["characters"] = list(dict.fromkeys(list(sc.get("_chars") or []) + list(a.get("characters") or [])))
                     a["tone_tags"] = normalize_tone_tags(sc.get("tone_tags"), fallback=a.get("tone_tags"))
                     a["key_items"] = [sc["title"]] if sc.get("title") else []
                     a["_llm_done"] = True
@@ -2278,156 +2284,58 @@ def main():
                     if not str(a.get("description") or "").strip():
                         a["description"] = sc.get("summary", "")
                     if not a.get("characters"):
-                        a["characters"] = list(sc.get("_chars") or [])[:8]
+                        a["characters"] = list(sc.get("_chars") or [])
                     if not a.get("tone_tags"):
                         a["tone_tags"] = normalize_tone_tags(sc.get("tone_tags"))
                     if not a.get("key_items") and sc.get("title"):
                         a["key_items"] = [sc["title"]]
                 usage_stats["reused_single_arcs"] += 1
+                derived_arcs += 1
                 continue
 
-            if not scenes:
-                continue
+            # Multi-scene arc: derive key_items, characters, tone_tags, and concise milestone description
+            # deterministically from scene titles/metadata (zero prose arc-summary LLM calls).
+            scene_chars = []
+            seen_fc = set()
+            for sc in scenes:
+                for ch in sc.get("_chars") or []:
+                    if ch not in seen_fc:
+                        seen_fc.add(ch)
+                        scene_chars.append(ch)
+            key_items = list(dict.fromkeys(str(s.get("title") or "").strip() for s in scenes if str(s.get("title") or "").strip()))
+            sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
 
-            # Do not mark multi-scene arc done if any child scene fell back to heuristic.
             if not all(s.get("_llm_done") is True for s in scenes):
                 a["_llm_done"] = False
                 skipped_incomplete_arcs += 1
-                fb_chars = []
-                seen_fc = set()
-                for sc in scenes:
-                    for ch in sc.get("_chars") or []:
-                        if ch not in seen_fc:
-                            seen_fc.add(ch)
-                            fb_chars.append(ch)
+                if key_items:
+                    a["key_items"] = key_items
                 if not str(a.get("description") or "").strip():
-                    a["description"] = "；".join(s.get("summary", "")[:60] for s in scenes[:2] if s.get("summary"))[:140]
-                if not a.get("characters"):
-                    a["characters"] = fb_chars[:8]
+                    a["description"] = " · ".join(key_items) or "；".join(s.get("summary", "")[:60] for s in scenes[:2] if s.get("summary"))[:140]
+                if not a.get("characters") and scene_chars:
+                    a["characters"] = scene_chars
                 if not a.get("tone_tags"):
-                    sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
-                    a["tone_tags"] = [k for k, _ in sc_tone_counts.most_common(2)] or ["叙事/剧情"]
-                if not a.get("key_items"):
-                    a["key_items"] = [s["title"] for s in scenes[:8] if s.get("title")]
+                    a["tone_tags"] = [k for k, _ in sc_tone_counts.most_common(3)] or ["叙事/剧情"]
                 continue
 
-            if not args.force and args.upgrade and a.get("_llm_done") and str(a.get("description") or "").strip():
+            if not args.force and args.upgrade and a.get("_llm_done"):
                 continue
 
-            key = f"arc:{a['arc_id']}"
-            arc_hash = _sha256_text(
-                "\n".join(f"{s['node_id']}:{s.get('title', '')}:{s.get('summary', '')}" for s in scenes)
-            )
-            if not args.force and key in ckpt and ckpt[key].get("scenes_sha256") == arc_hash and str(ckpt[key].get("description") or "").strip():
-                a["description"] = ckpt[key].get("description", "")
-                a["characters"] = ckpt[key].get("characters", [])
-                sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
-                a["tone_tags"] = normalize_tone_tags(ckpt[key].get("tone_tags"), fallback=[k for k, _ in sc_tone_counts.most_common(2)])
-                a["key_items"] = ckpt[key].get("key_items", [])
-                a["_llm_done"] = True
-            else:
-                todo_arcs.append((a, key, arc_hash))
+            a["key_items"] = key_items
+            if scene_chars:
+                a["characters"] = list(dict.fromkeys(scene_chars + list(a.get("characters") or [])))
+            a["tone_tags"] = [k for k, _ in sc_tone_counts.most_common(3)] or normalize_tone_tags(a.get("tone_tags"))
+            # Auto-derive concise milestone description from scene titles unless already set by an explicit arc summary
+            if not (a.get("_llm_done") and str(a.get("description") or "").strip()):
+                a["description"] = " · ".join(key_items) or str(a.get("description") or "").strip()
+            a["_llm_done"] = True
+            derived_arcs += 1
 
-        if usage_stats["reused_single_arcs"]:
+        if derived_arcs:
             print(
-                f"[build_novel] reused leaf summaries for {usage_stats['reused_single_arcs']} single-scene arcs "
-                f"(saved {usage_stats['reused_single_arcs']} LLM calls)"
+                f"[build_novel] derived metadata for {derived_arcs} arcs from scene titles/summaries "
+                f"(0 arc-summary LLM calls)"
             )
-
-        def _run_arc(item):
-            a, key, arc_hash = item
-            sc_lines = "\n".join(f"- [{s['node_id']}] {s['title']}: {s['summary']}" for s in a["scenes"])
-            prompt = (
-                f"根据《{args.name}》篇章的子场景摘要提炼篇章总目信息：\n"
-                "1. description: 1-2句话（60-120字）概括全章核心人物与事件，必须保留团队/势力/身份变动（如队长交接、更名、分队重组、吸纳新成员）与重要往事揭秘；\n"
-                "2. characters: 核心出场及关键提及人物数组（最多8人）；\n"
-                f"3. tone_tags: 仅能从 [{', '.join(ALLOWED_TONE_TAGS)}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n"
-                "只输出 JSON：{\"description\":\"...\",\"characters\":[],\"tone_tags\":[]}\n\n"
-                f"篇章：{a.get('series', '')} / {a['title']}\n子场景：\n{sc_lines}"
-            )
-            parsed, usage = llm_json(cfg, prompt, rate_limiter=rate_limiter)
-            record_usage(usage)
-            desc_str = str(parsed.get("description", "")).strip()
-            if not desc_str:
-                raise ValueError("LLM returned empty arc description")
-            sc_tone_counts = collections.Counter(t for s in a["scenes"] for t in normalize_tone_tags(s.get("tone_tags")))
-            rec = {
-                "key": key,
-                "scenes_sha256": arc_hash,
-                "description": desc_str,
-                "characters": [str(x).strip() for x in (parsed.get("characters") or []) if str(x).strip()][:8],
-                "tone_tags": normalize_tone_tags(parsed.get("tone_tags"), fallback=[k for k, _ in sc_tone_counts.most_common(2)]),
-                "key_items": [s["title"] for s in a["scenes"][:8] if s.get("title")],
-            }
-            save_ckpt(rec)
-            return a, rec
-
-        if todo_arcs:
-            print(f"[build_novel] summarizing {len(todo_arcs)} multi-scene arcs with LLM...")
-            arc_done = 0
-            arc_ok = 0
-            arc_fail = 0
-            last_arc_err = None
-            with concurrent.futures.ThreadPoolExecutor(max_workers=args.workers) as ex:
-                fut_map = {ex.submit(_run_arc, it): it for it in todo_arcs}
-                for fut in concurrent.futures.as_completed(fut_map):
-                    a, key, _arc_hash = fut_map[fut]
-                    arc_done += 1
-                    try:
-                        a, rec = fut.result()
-                        a["description"] = rec["description"]
-                        a["characters"] = rec["characters"]
-                        a["tone_tags"] = rec["tone_tags"]
-                        a["key_items"] = rec["key_items"]
-                        a["_llm_done"] = True
-                        arc_ok += 1
-                    except _LlmHttpError as err:
-                        if err.code in (401, 403):
-                            for f in fut_map:
-                                f.cancel()
-                            raise RuntimeError(f"LLM authentication failed ({err})") from err
-                        arc_fail += 1
-                        last_arc_err = err
-                        print(f"[build_novel] warn arc {a['arc_id']} fallback ({err})")
-                        fb_chars = []
-                        seen_fc = set()
-                        for sc in a["scenes"]:
-                            for ch in sc.get("_chars") or []:
-                                if ch not in seen_fc:
-                                    seen_fc.add(ch)
-                                    fb_chars.append(ch)
-                        if not str(a.get("description") or "").strip():
-                            a["description"] = "；".join(s["summary"][:60] for s in a["scenes"][:2])[:140]
-                        if not a.get("characters"):
-                            a["characters"] = fb_chars[:8]
-                        if not a.get("tone_tags"):
-                            a["tone_tags"] = ["叙事/剧情"]
-                        if not a.get("key_items"):
-                            a["key_items"] = [s["title"] for s in a["scenes"][:8] if s.get("title")]
-                    except Exception as err:
-                        arc_fail += 1
-                        last_arc_err = err
-                        print(f"[build_novel] warn arc {a['arc_id']} fallback ({err})")
-                        fb_chars = []
-                        seen_fc = set()
-                        for sc in a["scenes"]:
-                            for ch in sc.get("_chars") or []:
-                                if ch not in seen_fc:
-                                    seen_fc.add(ch)
-                                    fb_chars.append(ch)
-                        if not str(a.get("description") or "").strip():
-                            a["description"] = "；".join(s["summary"][:60] for s in a["scenes"][:2])[:140]
-                        if not a.get("characters"):
-                            a["characters"] = fb_chars[:8]
-                        if not a.get("tone_tags"):
-                            a["tone_tags"] = ["叙事/剧情"]
-                        if not a.get("key_items"):
-                            a["key_items"] = [s["title"] for s in a["scenes"][:8] if s.get("title")]
-                    if arc_done % 50 == 0 or arc_done == len(todo_arcs):
-                        print(f"[build_novel] arc progress: {arc_done}/{len(todo_arcs)}")
-            llm_arc_failures += arc_fail
-            if arc_ok == 0 and arc_fail == len(todo_arcs):
-                raise RuntimeError(f"All {arc_fail} LLM arc summarizations failed (last error: {last_arc_err})")
 
         if not args.skip_meta and target_arcs:
             touched_series = list(
@@ -2521,10 +2429,7 @@ def main():
                 else:
                     all_sc_done = False
             if sc_list:
-                is_arc = bool(
-                    (a.get("_llm_done") and str(a.get("description") or "").strip())
-                    or (all_sc_done and (len(sc_list) == 1 or f"arc:{a['arc_id']}" in ckpt_keys))
-                )
+                is_arc = bool(a.get("_llm_done") or all_sc_done)
                 if is_arc:
                     arc_done += 1
         return sc_done, arc_done

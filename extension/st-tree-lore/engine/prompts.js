@@ -22,7 +22,7 @@ export function buildAgentTools({
     const readText = resolveCapText(lim.maxReadScenes, 10, '个');
     const catDesc = categories.length ? categories.join(' / ') : '全部分类';
     const toneDesc = toneTags.length ? toneTags.join(' / ') : '战斗/危机 / 温情/日常 / 设定/档案 / 心理/独白 / 权谋/悬疑';
-    const isSemanticFast = fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank';
+    const isSemanticFast = fastEngine === 'decision' || fastEngine === 'chunked-rerank';
     const tools = [];
 
     if (hasSeriesTool) {
@@ -131,12 +131,19 @@ export function buildAgentTools({
             function: {
                 name: 'crossfire_search',
                 description: isSemanticFast
-                    ? '全库跨卷语义定位与正文证据初筛，直接返回最相关的候选幕 node_id 与摘要（适合模糊情景、跨卷事件与无名暗指）。'
+                    ? '跨卷语义与词法初筛雷达（基于摘要与局部正文线索，非全文穷举），用于发现候选幕 node_id 与摘要；若涉及特定人物的跨卷模糊查询，强烈建议传 characters 自动剔除人物未出场的无关卷并直扫剩余全幕；若已锁定大卷可传 arc_ids。结果须配合 read_scene 及其他工具交叉核验。'
                     : '本地 BM25F + 正文 Grep 综合速查，返回综合排序候选幕 node_id 与摘要（纯词法无语义模型，适合辅助关键词初筛）。',
                 parameters: {
                     type: 'object',
                     properties: {
-                        query: { type: 'string', description: '提炼后的干净查询意图（消解代词、带上角色名或核心事件）' },
+                        query: {
+                            type: 'string',
+                            description: isSemanticFast
+                                ? '完整自然语言问题或场景描述（底层为原生语义判别模型，能直接理解情节、情绪、氛围与因果，推荐直接用自然语言说清想找的内容并消解代词）'
+                                : '提炼后的干净查询词或短语（消解代词、带上角色名或核心事件）',
+                        },
+                        characters: { type: 'array', items: { type: 'string' }, description: '可选（推荐）：限定只扫描这些角色实际出场的卷（自动展开别名并剔除无关卷、跳过大卷有损初筛、直扫全幕；多人时优先交集、无交集自动退回并集）' },
+                        arc_ids: { type: 'array', items: { type: 'string' }, description: '可选：限定只在这几个大卷 arc_id 内直扫全部幕（精准高效、零漏卷）' },
                         limit: { type: 'integer', description: '返回候选条数（3~24，默认 18）' },
                     },
                     required: ['query'],
@@ -196,7 +203,7 @@ export function buildAgentSystemPrompt({
     customRetrievalPrompt = '',
 } = {}) {
     const name = corpusConfig.name || 'LoreCodex';
-    const isSemanticFast = fastEngine === 'hybrid' || fastEngine === 'decision' || fastEngine === 'chunked-rerank';
+    const isSemanticFast = fastEngine === 'decision' || fastEngine === 'chunked-rerank';
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
     const readCapText = resolveCapText(lim.maxReadScenes, 10, '幕');
     const autoThreshold = corpusConfig?.hierarchy?.auto_series_threshold || 250;
@@ -229,7 +236,7 @@ export function buildAgentSystemPrompt({
         ? '`list_series` / 带过滤的 `list_story_arcs` → `get_arc_scenes`'
         : (hasSeriesTool ? '`list_series` / `list_story_arcs` → `get_arc_scenes`' : '`list_story_arcs` → `get_arc_scenes`');
     const eventRouting = isSemanticFast
-        ? `- 跨卷事件 / 模糊情景 / 无名暗指：用 \`crossfire_search\`（单主题 1 次，仅存在独立第二子主题或首轮未命中时补 1 次）与 \`grep_scenes\`（专有名词/别名/原句）按需并行；命中关键幕后如需补全同卷前后衔接，调 \`get_arc_scenes\` 展开整卷。`
+        ? `- 跨卷事件 / 模糊情景 / 无名暗指：若涉及特定人物，优先传 \`characters\`（如 \`["M16A1"]\`）调 \`crossfire_search\` 确定性剔除无关卷并直扫全幕；若已从目录圈定若干大卷，可传 \`arc_ids\`；无明确范围时直接调 \`crossfire_search\`（有损摘要雷达，非全文穷举）与 \`grep_scenes\`（专有名词/别名/原句）按需并行；命中关键幕后如需补全同卷前后衔接，调 \`get_arc_scenes\` 展开整卷。`
         : `- 跨卷事件 / 情景细节 / 原句台词：以翻树（${treeEntry}）与 \`grep_scenes\`（别名/原句精确扫）为主，按需辅以 \`crossfire_search\` 做本地词法速查。`;
 
     const fallbackLine = hasFallback ? '\n- 兜底：前序工具均未命中时再调 `fallback_search`。' : '';
@@ -250,7 +257,7 @@ ${gateRule}
 - 人物全书/跨卷完整过往与弧光：优先 \`get_character_timeline\` 拿全量出场脉络，再批量 \`read_scene\` 关键幕。
 - 指定卷/章全貌、时间线脉络，或命中某卷后需核对同卷前后幕因果：直接 ${treeEntry} 查看整卷分幕结构。
 ${eventRouting}${fallbackLine}
-- 精读铁律：定位后尽量将同卷或多幕合并为一次批量 \`read_scene\`（单次 ${readCapText}），避免逐幕串行单发或对同一幕先窗口读再全文重读；为全面核查可跨轮读超过 ${maxScenes} 幕，核心证据齐备即停搜。\`selected_nodes\` 必须经 \`read_scene\` 实际读过，严禁编造。
+- 精读与防早停铁律：定位后尽量将同卷或多幕合并为一次批量 \`read_scene\`（单次 ${readCapText}），避免逐幕串行单发或对同一幕先窗口读再全文重读；为全面核查可跨轮读超过 ${maxScenes} 幕。**严禁盲信单次 \`crossfire_search\` 已穷举全库**：精读命中原文后，若发现命中集中于早期时间线、正文提及未解释的前因/后续/新人物，或问题涉及“全过程/现状/后续反转”，须再用 \`get_arc_scenes\`（看同卷邻幕）、\`grep_scenes\`（追关键台词或实体）或 \`get_character_timeline\`（核对最新进展）交叉查漏，确认无遗漏后再停搜。\`selected_nodes\` 必须经 \`read_scene\` 实际读过，严禁编造。
 3. 选幕与导读（原文注入上限 ${maxScenes} 幕${maxChars ? ` / ${maxChars.toLocaleString()} 字` : ''}）：紧扣当前焦点，从全部已读幕中精选最核心、最具代表性的幕填入 \`selected_nodes\`（定点查证 1~3 幕并注意连读相邻幕；宏观/群像跨阶段覆盖）；**已读但未入选 \`selected_nodes\` 的相关幕，须在 \`guide\` 中精炼概括其关键事实并标注 \`[node_id]\`**，让正文模型不丢失次要脉络；宏观背景可填 \`selected_arcs\`${toneRoutingExtra}。
 4. 原作未载：若翻目录与扫描均无结果即停搜，最多再 \`read_scene\` 一次补原作背景（无背景则 skip）；\`guide\` 只写“此事原作未载”及原作能对上的部分，不编造、不纠正用户。
 5. 停止调工具后按「短 JSON + <guide> 标签」格式输出（把长导读写在 JSON 外的 <guide> 中，无需转义引号与换行；skip=true 时省略 <guide>）：
@@ -287,13 +294,11 @@ export function buildLowCostSystemPrompt({
         }).slice(0, 12);
     const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
     const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).trim()}\n` : '';
-    const prefilterDesc = fastEngine === 'hybrid'
-        ? '外部 Rerank 广筛 + 四维并行 Decision（相关/氛围/一手正文/需读原文）+ 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
-        : (fastEngine === 'decision'
-            ? '决策模型两枪精筛 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
-            : (fastEngine === 'chunked-rerank'
-                ? '零向量分块 Rerank + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
-                : '领域词法 BM25F + 正文精确扫描 + 司书手账 + 邻幕脉络'));
+    const prefilterDesc = fastEngine === 'decision'
+        ? '决策模型两枪精筛 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
+        : (fastEngine === 'chunked-rerank'
+            ? '零向量分块 Rerank + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
+            : '领域词法 BM25F + 正文精确扫描 + 司书手账 + 邻幕脉络');
     const customPromptText = String(customRetrievalPrompt || '').trim();
     const customBlock = customPromptText
         ? `\n【用户自定义检索指令（在不破坏严格 JSON 输出与候选 node_id 约束的前提下优先遵循）】\n${customPromptText}\n`
@@ -324,8 +329,8 @@ export function getBuiltinPromptPreview() {
    - 司书手账命中且相关：首轮直接 read_scene 核实；
    - 人物全书/跨卷弧光：优先 get_character_timeline 拿全量出场脉络；
    - 指定卷/章全貌，或命中某卷后补全同卷前后因果：用 list_series / list_story_arcs → get_arc_scenes 展开整卷；
-   - 跨卷事件 / 模糊情景 / 原句台词：启用 Decision/Rerank 时优先 crossfire_search + grep_scenes 并行；纯本地模式以翻树 + grep_scenes 为主；
-   - 精读与导读：同卷多幕合并批量 read_scene，避免逐幕串行或重复读；可多读核查，最终精选最核心幕进 selected_nodes，已读但未入选原文的相关幕同样在 guide 中概括并标 [node_id]。
+   - 跨卷事件 / 模糊情景 / 原句台词：启用 Decision/Rerank 时优先 crossfire_search（摘要有损雷达，非全文穷举）+ grep_scenes 并行；纯本地模式以翻树 + grep_scenes 为主；
+   - 精读与防早停：同卷多幕合并批量 read_scene，避免逐幕串行或重复读；勿盲信单次初筛即穷举全库，读完原文若时间线偏早或有因果/后续缺口，须补查邻幕、grep 或人物时间线后再停搜；最终精选最核心幕进 selected_nodes，已读未入选的相关幕在 guide 中概括并标 [node_id]。
 3. 选幕与原作未载：紧扣焦点够答即停；找不到即停搜，guide 如实标注“此事原作未载”，不编造不纠正用户。
 4. 停止调工具后仅输出单个严格 JSON。
 

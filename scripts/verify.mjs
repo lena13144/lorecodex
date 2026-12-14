@@ -499,7 +499,7 @@ with zipfile.ZipFile(epub_path, "w") as zf:
           } else {
             mockCounts.leaf += 1;
             replyObj = {
-              title: '观测站异动',
+              title: content.includes('闪烁蓝光') ? '深夜蓝光异动' : '观测站异动',
               summary: '白川澄在北境星环观测站校准旧历信标，记录到异常电波脉冲并联系林夜复核。',
               characters: ['白川澄', '林夜'],
               tone_tags: ['设定/档案'],
@@ -578,7 +578,7 @@ with zipfile.ZipFile(epub_path, "w") as zf:
       assert.strictEqual(preIdx.arcs[2].scenes.length, 1, 'Ch.3 must have 1 scene');
       const ch3OfflineSummary = preIdx.arcs[2].scenes[0].summary;
 
-      // Upgrade Vol 1 only: 3 leaf calls + 1 multi-scene arc call (Ch.1 single-scene skipped!) + 1 series_meta = 5
+      // Upgrade Vol 1 only: 3 leaf calls + 0 arc-summary calls (auto-derived from scene titles) + 1 series_meta = 4
       await execFileAsync(PYTHON_BIN, [
         path.join(ROOT, 'builders', 'build_novel.py'),
         '--upgrade',
@@ -594,13 +594,16 @@ with zipfile.ZipFile(epub_path, "w") as zf:
         '2',
       ]);
       assert(pyStreamed > 0, 'build_novel.py must send streaming LLM requests by default');
-      assert.deepStrictEqual(mockCounts, { leaf: 3, arc: 1, seriesMeta: 1 }, `Unexpected Vol 1 LLM call counts: ${JSON.stringify(mockCounts)}`);
+      assert.deepStrictEqual(mockCounts, { leaf: 3, arc: 0, seriesMeta: 1 }, `Unexpected Vol 1 LLM call counts: ${JSON.stringify(mockCounts)}`);
 
       const midIdx = JSON.parse(fs.readFileSync(path.join(outDir, 'llm-upgrade-smoke', 'tree_index.json'), 'utf8'));
       const midCfg = JSON.parse(fs.readFileSync(path.join(outDir, 'llm-upgrade-smoke', 'corpus.json'), 'utf8'));
       assert(midIdx.series_summaries?.['第1卷']?.includes('LLM总览'), 'Vol 1 series_summary saved');
       assert.strictEqual(midIdx.stats.llm_scenes, 3);
       assert.strictEqual(midIdx.stats.llm_arcs, 2);
+      assert.strictEqual(midIdx.arcs[1]._llm_done, true, 'Multi-scene arc must be marked done without extra LLM prose arc summary');
+      assert(Array.isArray(midIdx.arcs[1].key_items) && midIdx.arcs[1].key_items.length === 2, 'Multi-scene arc key_items must auto-aggregate scene titles');
+      assert(midIdx.arcs[1].description && midIdx.arcs[1].description.includes(midIdx.arcs[1].key_items[0]), 'Multi-scene arc description must auto-derive from scene titles');
       assert.strictEqual(midIdx.arcs[2].scenes[0].summary, ch3OfflineSummary, 'Vol 2 Ch.3 must stay untouched after Vol 1 upgrade');
       assert(midCfg.aliases.some((g) => g.includes('白川澄') && g.includes('澄博士')), 'Aliases merged into corpus.json');
       assert(midCfg.glossary.some((g) => g.includes('星环观测站')), 'Glossary merged into corpus.json');
@@ -1885,6 +1888,24 @@ async function testMcpAndBrowserEngine() {
       chatModel: 'mock-model',
     });
     assert.strictEqual(resumeRes.upgradedArcs, 0, 'Resume run must skip already completed chapters');
+    assert.strictEqual(resumeRes.synthesizedSeries, 0, 'Resume run must skip already synthesized series');
+
+    // Phase 2 pause/resume regression: all arcs done, series_summaries missing -> must resume Phase 2 with 0 arc re-runs
+    delete builtNovelPack.indexData.series_summaries['第一卷 星港篇'];
+    const phase2Plan = browserMod.estimateBrowserLlmUpgradePlan(builtNovelPack, {});
+    assert.strictEqual(phase2Plan.totalArcs, 0, 'Phase 2 resume plan must have 0 pending arcs');
+    assert.strictEqual(phase2Plan.totalSeriesMeta, 1, 'Phase 2 resume plan must detect 1 missing series summary');
+    const phase2Res = await browserMod.upgradeBrowserCorpusWithLLM(builtNovelPack, {
+      chatBase: `http://127.0.0.1:${bPort}/v1`,
+      chatKey: 'mock-key',
+      chatModel: 'mock-model',
+    });
+    assert.strictEqual(phase2Res.upgradedArcs, 0, 'Phase 2 resume must not re-run completed arcs');
+    assert.strictEqual(phase2Res.synthesizedSeries, 1, 'Phase 2 resume must synthesize missing series summary');
+    assert(
+      builtNovelPack.indexData.series_summaries['第一卷 星港篇'].includes('Zero-7'),
+      'Phase 2 resume must persist recovered series summary'
+    );
 
     // v2.5 locked_aliases & locked_glossary preservation during Browser LLM upgrade
     const lockedPack = browserMod.buildNovelCorpusInBrowser({
@@ -2772,6 +2793,11 @@ async function testMcpAndBrowserEngine() {
           resurrectErr = e;
         }
         assert(resurrectErr && resurrectErr.code === 'ST_FILES_CONFLICT' && resurrectErr.deletedRemote, 'stale save must not resurrect tombstoned corpus');
+        // Fresh user re-import (no _baseRev) onto a previously deleted ID must succeed and clear the tombstone
+        const freshReimport = { id: 'st_book_guard', config: { id: 'st_book_guard', name: '重导测试书' }, indexData: { arcs: [] }, textsData: { '0001': '重导正文' }, graphData: [] };
+        await beMod.idbSaveCorpus(freshReimport);
+        const reimported = await beMod.idbGetCorpus('st_book_guard');
+        assert(reimported && reimported.id === 'st_book_guard' && reimported.textsData?.['0001'] === '重导正文', 'fresh re-import onto previously deleted ID must succeed');
 
         // 8d. Importer single-regex strip rule must only remove matching line & preserve _baseRev on append
         const impMod = await import(new URL('../extension/st-tree-lore/engine/importer.js', import.meta.url).href);
@@ -3637,7 +3663,17 @@ async function testMcpAndBrowserEngine() {
         const lcFullPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fullText: true, maxScenes: 6 });
         assert(lcFullPrompt.includes('完整无损原文') && lcFullPrompt.includes('最多 6 幕'), 'low-cost fullText prompt must reflect full-text mode and user maxScenes');
 
-        // 5q) Hybrid pipeline: Rerank Top-24 -> 4D parallel Decision + graceful Stage-2 fallback
+        // 5q) Slimmed fastEngine: legacy 'hybrid' transparently resolves to decision (or chunked-rerank), pure Agentic Search guards
+        assert.strictEqual(
+          shared.retrieval.runHybridRerankDecisionSearch,
+          undefined,
+          'runHybridRerankDecisionSearch must be removed from main retrieval engine'
+        );
+        assert.strictEqual(
+          shared.retrieval.formatMultidimTag,
+          undefined,
+          'formatMultidimTag must be removed from main retrieval engine'
+        );
         assert.strictEqual(
           shared.retrieval.resolveFastEngine({
             rerankBase: 'https://mock.local/v1',
@@ -3645,192 +3681,211 @@ async function testMcpAndBrowserEngine() {
             rerankModel: 'BAAI/bge-reranker-v2-m3',
             decisionKeys: 'sk-dec',
           }),
-          'hybrid',
-          'auto must pick hybrid when both rerank and decision are configured'
+          'decision',
+          'auto must prefer pure decision over rerank pre-filter even when both are configured'
+        );
+        assert.strictEqual(
+          shared.retrieval.resolveFastEngine({
+            fastEngine: 'hybrid',
+            rerankBase: 'https://mock.local/v1',
+            rerankKey: 'sk-rr',
+            rerankModel: 'BAAI/bge-reranker-v2-m3',
+            decisionKeys: 'sk-dec',
+          }),
+          'decision',
+          'legacy fastEngine="hybrid" must transparently resolve to decision when decisionKeys is set'
         );
         assert.strictEqual(
           shared.retrieval.resolveFastEngine({ decisionKeys: 'sk-dec', fastEngine: 'hybrid' }),
           'decision',
-          'explicit hybrid without rerank must fall back to decision'
+          'legacy fastEngine="hybrid" without rerank must resolve to decision'
+        );
+        assert.strictEqual(
+          shared.retrieval.resolveFastEngine({
+            fastEngine: 'hybrid',
+            rerankBase: 'https://mock.local/v1',
+            rerankKey: 'sk-rr',
+            rerankModel: 'BAAI/bge-reranker-v2-m3',
+          }),
+          'chunked-rerank',
+          'legacy fastEngine="hybrid" without decisionKeys must transparently fall back to chunked-rerank'
+        );
+        assert.strictEqual(
+          shared.retrieval.resolveFastEngine({ fastEngine: 'hybrid' }),
+          'legacy',
+          'legacy fastEngine="hybrid" with no keys must fall back to legacy'
+        );
+        // Anti-early-stop prompt & crossfire_search boundary / arc_ids scoping guards
+        const antiEarlyTools = shared.prompts.buildAgentTools({ corpusName: '测试书库', fastEngine: 'decision' });
+        const cfTool = antiEarlyTools.find((t) => t.function?.name === 'crossfire_search');
+        assert(cfTool && cfTool.function.description.includes('非全文穷举'), 'crossfire_search tool description must warn that it is a lossy non-exhaustive prefilter');
+        assert(cfTool.function.parameters?.properties?.arc_ids?.type === 'array', 'crossfire_search tool must expose optional arc_ids scoping array');
+        assert(cfTool.function.parameters?.properties?.characters?.type === 'array', 'crossfire_search tool must expose optional characters hard-pruning array');
+        // Exact alias expansion must not bleed 1-char codes (e.g. "M") into "M4A1"
+        const bleedTerms = shared.retrieval.expandCharacterTerms('M4A1', [['M4A1', '露尼西亚'], ['M1919A4', 'M', '卡米拉']]);
+        assert(bleedTerms.includes('露尼西亚') && !bleedTerms.includes('卡米拉'), 'exact alias match must not bleed 1-char alias group');
+        const prunedByChar = shared.retrieval.filterArcsByCharacters(mockVisibleArcs, ['阿斯缇亚'], [['阿斯缇亚', 'AR15']]);
+        assert(prunedByChar.matchedArcs.length >= 1 && prunedByChar.matchedArcs.length < mockVisibleArcs.length, 'filterArcsByCharacters must prune unrelated arcs deterministically');
+        // Scene-level ±1 neighbor pruning inside a large arc must drop distant unrelated scenes
+        const largeArcMock = [{
+          arc: { arc_id: 'big1', title: '大活卷', characters: ['M16A1', '路人甲'] },
+          scenes: [
+            { node_id: 'b0', title: '开场路人', summary: '无关', characters: ['路人甲'] },
+            { node_id: 'b1', title: '前置铺垫', summary: '铺垫', characters: ['路人甲'] },
+            { node_id: 'b2', title: 'M16A1登场', summary: '核心剧情', characters: ['M16A1'] },
+            { node_id: 'b3', title: '后续收尾', summary: '收尾', characters: ['路人甲'] },
+            { node_id: 'b4', title: '远端无关', summary: '无关', characters: ['路人甲'] },
+            { node_id: 'b5', title: '更远无关', summary: '无关', characters: ['路人甲'] },
+          ],
+        }];
+        const scenePruned = shared.retrieval.filterArcsByCharacters(largeArcMock, ['M16A1'], []);
+        assert.deepStrictEqual(
+          scenePruned.matchedArcs[0].scenes.map((s) => s.node_id),
+          ['b1', 'b2', 'b3'],
+          'filterArcsByCharacters must keep matched scenes plus ±1 neighbors and drop distant scenes'
+        );
+        const antiEarlyPrompt = shared.prompts.buildAgentSystemPrompt({ corpusConfig: { name: '测试书库' }, fastEngine: 'decision' });
+        assert(antiEarlyPrompt.includes('严禁盲信单次') && antiEarlyPrompt.includes('交叉查漏'), 'system prompt must guard against premature stopping after single crossfire_search');
+
+        // Direct full-scene Decision scan (skipArcPrefilter=true) must skip Shot 1 and include chitchat 0-score rule
+        let directNoulCalls = 0;
+        let directScoreCalls = 0;
+        let directSawChitchatRule = false;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const firstQ = Object.values(qs)[0];
+          if (firstQ?.type === 'noul') {
+            directNoulCalls += 1;
+          } else {
+            directScoreCalls += 1;
+            const sharedText = String(body.state || body.input || '');
+            if (sharedText.includes('纯寒暄/闲聊必须评0')) directSawChitchatRule = true;
+          }
+          const answers = {};
+          for (const qk of Object.keys(qs)) answers[qk] = { type: firstQ?.type || 'score', score: 2.5, noul: 0.9 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 80 } }) };
+        };
+        const directOut = await shared.retrieval.runDecisionPoolSearch('阿斯缇亚 山顶告白', prunedByChar.matchedArcs, {
+          decisionKeys: 'sk-dec',
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionModel: 'subq-snap-1.3',
+          skipArcPrefilter: true,
+          limit: 5,
+        });
+        assert.strictEqual(directNoulCalls, 0, 'skipArcPrefilter=true must skip Shot 1 arc noul prefilter');
+        assert.strictEqual(directScoreCalls, 1, 'skipArcPrefilter=true must directly score all scenes in character-pruned arcs');
+        assert(directSawChitchatRule, 'Decision Shot 2 must include explicit chitchat=0 scoring rule in shared state');
+        assert.strictEqual(directOut.coverage?.directFullScene, true, 'coverage.directFullScene must be true on direct full-scene scan');
+
+        // Transient network glitch ("fetch failed") in Decision must retry once before failing over
+        let glitchAttempts = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          glitchAttempts += 1;
+          if (glitchAttempts === 1) throw new TypeError('fetch failed');
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const answers = {};
+          for (const qk of Object.keys(qs)) answers[qk] = { type: 'score', score: 2.6 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 60 } }) };
+        };
+        const retryOut = await shared.retrieval.runDecisionPoolSearch('阿斯缇亚 山顶告白', prunedByChar.matchedArcs, {
+          decisionKeys: 'sk-dec',
+          decisionBase: 'https://api.subq.ai/v1/systemone',
+          decisionModel: 'subq-snap-1.3',
+          skipArcPrefilter: true,
+          limit: 5,
+        });
+        assert.strictEqual(glitchAttempts, 2, 'requestDecision must retry once on transient fetch failed');
+        assert(retryOut.candidates.length > 0, 'requestDecision retry must recover candidates cleanly');
+
+        // Multi-key Shot 1 rotation must distribute evenly across all 4 keys (no even-index collision)
+        const fourKeyMockArcs = Array.from({ length: 4 }, (_, i) => ({
+          arc: { arc_id: `fk_${i}`, title: `卷${i}`, series: `系列${i}`, description: `剧情${i}` },
+          scenes: [{ node_id: `fs_${i}`, title: `幕${i}`, summary: `内容${i}` }],
+        }));
+        const usedKeys = new Set();
+        globalThis.fetch = async (url, init = {}) => {
+          const authKey = init.headers?.['x-goog-api-key'] || init.headers?.Authorization || '';
+          usedKeys.add(authKey);
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const answers = {};
+          for (const qk of Object.keys(qs)) answers[qk] = { type: Object.values(qs)[0]?.type || 'noul', noul: 0.8, score: 2.2 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 100 } }) };
+        };
+        await shared.retrieval.runDecisionPoolSearch('测试四卡均匀轮询', fourKeyMockArcs, {
+          decisionKeys: 'AQ.k0,AQ.k1,AQ.k2,AQ.k3',
+          decisionBase: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+          decisionModel: 'gemini-decision-1',
+          limit: 4,
+        });
+        assert.strictEqual(usedKeys.size, 4, `4 parallel pools with 4 keys must hit all 4 keys evenly, got ${usedKeys.size}`);
+
+        // Shot 2 direct full-scene scan with 4 keys & 40 scenes must auto-shard evenly across all 4 keys
+        const fortyScenesArc = [{
+          arc: { arc_id: 's40', title: '大卷', series: '主线', description: '' },
+          scenes: Array.from({ length: 40 }, (_, i) => ({ node_id: `sn_${i}`, title: `幕${i}`, summary: `内容${i}` })),
+        }];
+        const shot2Keys = new Set();
+        globalThis.fetch = async (url, init = {}) => {
+          shot2Keys.add(init.headers?.['x-goog-api-key'] || init.headers?.Authorization || '');
+          const body = JSON.parse(String(init.body || '{}'));
+          const qs = body.questions || {};
+          const answers = {};
+          for (const qk of Object.keys(qs)) answers[qk] = { type: 'score', score: 2.3 };
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { total_input_tokens: 100 } }) };
+        };
+        await shared.retrieval.runDecisionPoolSearch('测试Shot2四卡均摊', fortyScenesArc, {
+          decisionKeys: 'AQ.k0,AQ.k1,AQ.k2,AQ.k3',
+          decisionBase: 'https://generativelanguage.googleapis.com/v1beta/decisions',
+          decisionModel: 'gemini-decision-1',
+          skipArcPrefilter: true,
+          limit: 8,
+        });
+        assert.strictEqual(shot2Keys.size, 4, `Shot 2 with 4 keys and 40 scenes must auto-shard across all 4 keys, got ${shot2Keys.size}`);
+
+        // End-to-end crossfireSearch(characters) must scope chunked-rerank to effectiveArcs and preserve metadata/charPruneInfo
+        const e2ePack = {
+          id: 'e2e-prune-test',
+          config: { id: 'e2e-prune-test', name: '剪枝回归测试', aliases: [['阿斯缇亚', 'AR15']] },
+          indexData: { arcs: mockVisibleArcs.map((x) => ({ ...x.arc, scenes: x.scenes })) },
+          textsData: Object.fromEntries(mockVisibleArcs.flatMap((x) => x.scenes.map((s) => [s.node_id, { text: s.summary || s.title }]))),
+          graphData: [],
+        };
+        const e2eCore = shared.treeAgent.createTreeAgentCore(e2ePack);
+        let rerankDocsCount = 0;
+        globalThis.fetch = async (url, init = {}) => {
+          const body = JSON.parse(String(init.body || '{}'));
+          const docs = Array.isArray(body.documents) ? body.documents : [];
+          rerankDocsCount = docs.length;
+          const payload = JSON.stringify({ results: docs.map((_, i) => ({ index: i, relevance_score: 0.9 - i * 0.05 })) });
+          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+        };
+        const e2ePruned = await e2eCore.crossfireSearch('山顶告白', {
+          fastEngine: 'chunked-rerank',
+          rerankBase: 'https://api.example.com/v1',
+          rerankKey: 'sk-rr',
+          rerankModel: 'BAAI/bge-reranker-v2-m3',
+        }, { characters: ['AR15'], limit: 5 });
+        const totalMockScenes = mockVisibleArcs.reduce((s, x) => s + x.scenes.length, 0);
+        assert(rerankDocsCount > 0 && rerankDocsCount < totalMockScenes, `chunked-rerank must receive only pruned scenes (${rerankDocsCount} < ${totalMockScenes})`);
+        assert.strictEqual(e2ePruned.charPruneInfo?.matchedArcs, prunedByChar.matchedArcs.length, 'chunked-rerank must preserve charPruneInfo');
+        assert(e2ePruned.candidates.every((c) => Boolean(c.arc_title)), 'chunked-rerank scoped candidates must retain arc_title metadata');
+
+        // Offline un-upgraded arc with heuristic key_items must NOT be misclassified as LLM-done
+        const upgraderMod = await import('../extension/st-tree-lore/engine/llm_upgrader.js');
+        assert.strictEqual(
+          upgraderMod.isArcLlmDone(
+            { arc_id: 'a-off', title: '未升级卷', description: '', key_items: ['原始分幕标题'], scenes: [{ node_id: 's1', title: '原始分幕标题' }] },
+            { arcs: [{}], stats: {} }
+          ),
+          false,
+          'offline arc with heuristic key_items and no _llm_done must not be treated as LLM-done'
         );
 
-        let hybridDecCalls = 0;
-        let hybridQuestionCount = 0;
-        globalThis.fetch = async (url, init = {}) => {
-          const u = String(url);
-          const body = JSON.parse(String(init.body || '{}'));
-          if (u.endsWith('/rerank')) {
-            const docs = Array.isArray(body.documents) ? body.documents : [];
-            const payload = JSON.stringify({ results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('山顶告白') ? 0.88 : (d.includes('莫科什') ? 0.92 : 0.45) })) });
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
-          }
-          if (u.includes('/systemone')) {
-            hybridDecCalls += 1;
-            const qs = body.questions || {};
-            hybridQuestionCount = Object.keys(qs).length;
-            const answers = {};
-            for (const [k, qDef] of Object.entries(qs)) {
-              const [dim, idxStr] = k.split('_');
-              const m = body.state.match(new RegExp(`\\[S${idxStr}\\][^\\n]*`));
-              const isConfession = Boolean(m && m[0].includes('山顶告白'));
-              if (dim === 'r') {
-                answers[k] = { type: 'score', score: isConfession ? 2.8 : 0.9 };
-              } else {
-                assert(qDef.criteria?.true && qDef.criteria?.false, `Hybrid 4D noul question ${k} must carry true/false criteria`);
-                answers[k] = { type: 'noul', noul: isConfession ? 0.95 : (dim === 't' ? 0.25 : 0.3) };
-              }
-            }
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 410 } }) };
-          }
-          throw new Error('Unexpected fetch URL in 5q: ' + u);
-        };
-        const hybOut = await shared.retrieval.runHybridRerankDecisionSearch('阿斯缇亚 告白', mockVisibleArcs, {
-          rerankBase: 'https://mock.local/v1',
-          rerankKey: 'sk-rr',
-          rerankModel: 'BAAI/bge-reranker-v2-m3',
-          decisionBase: 'https://api.subq.ai/v1',
-          decisionKeys: 'sk-subq',
-          decisionModel: 'subq-snap-1.2',
-          contextHint: '轻松甜蜜日常氛围',
-          limit: 5,
-        });
-        assert.strictEqual(hybridDecCalls, 1, 'Hybrid Stage 2 must issue exactly 1 parallel Decision call');
-        assert.strictEqual(hybridQuestionCount, 12, 'Hybrid Stage 2 must send 4 questions per candidate (3 * 4 = 12)');
-        assert.strictEqual(hybOut.vectorStatus, 'hybrid');
-        assert.strictEqual(hybOut.candidates[0]?.node_id, 's3', 'Hybrid 4D composite must promote tone-aligned READ_FULL scene to #1');
-        assert.strictEqual(hybOut.candidates[0]?._multidim?.tier, 'READ_FULL');
-        assert(shared.retrieval.formatMultidimTag(hybOut.candidates[0]._multidim).includes('推荐读原文'), 'formatMultidimTag must render tier label');
-
-        // Verify default 256-question Snap 1.3 budget fits 30 Stage-1 scenes (120 questions) in 1 single call,
-        // and explicit decisionBatchSize: 96 fans out into 2 parallel batches (24 + 6 scenes)
-        const manyArcs = Array.from({ length: 10 }, (_, ai) => ({
-          arc: { arc_id: `ha_${ai}`, category: ai % 2 === 0 ? '主线' : '密会剧情', title: `卷${ai}`, characters: ['测试角色'], description: '测试描述' },
-          scenes: Array.from({ length: 3 }, (_, si) => ({
-            node_id: `hs_${ai}_${si}`,
-            title: ai === 9 && si === 2 ? '深藏伏笔真相幕' : `常规幕_${ai}_${si}`,
-            summary: ai === 9 && si === 2 ? '隐藏在第30幕的核心暗号真相' : '普通过渡剧情',
-            order: ai * 3 + si + 1,
-          })),
-        }));
-        let batchCalls = 0;
-        const batchQCounts = [];
-        globalThis.fetch = async (url, init = {}) => {
-          const u = String(url);
-          const body = JSON.parse(String(init.body || '{}'));
-          if (u.endsWith('/rerank')) {
-            const docs = Array.isArray(body.documents) ? body.documents : [];
-            const payload = JSON.stringify({
-              results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('深藏伏笔真相幕') ? 0.31 : (0.95 - i * 0.01) })),
-            });
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
-          }
-          if (u.includes('/systemone')) {
-            batchCalls += 1;
-            const qs = body.questions || {};
-            batchQCounts.push(Object.keys(qs).length);
-            const answers = {};
-            for (const k of Object.keys(qs)) {
-              const [dim, idxStr] = k.split('_');
-              const m = body.state.match(new RegExp(`\\[S${idxStr}\\][^\\n]*`));
-              const isHidden = Boolean(m && m[0].includes('深藏伏笔真相幕'));
-              answers[k] = dim === 'r'
-                ? { type: 'score', score: isHidden ? 2.95 : 0.7 }
-                : { type: 'noul', noul: isHidden ? 0.96 : 0.4 };
-            }
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 500 } }) };
-          }
-          throw new Error('Unexpected fetch URL in 5q-2batch: ' + u);
-        };
-        const hyb1Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
-          rerankBase: 'https://mock.local/v1',
-          rerankKey: 'sk-rr',
-          rerankModel: 'BAAI/bge-reranker-v2-m3',
-          decisionBase: 'https://api.subq.ai/v1',
-          decisionKeys: 'sk-subq-1,sk-subq-2',
-          decisionModel: 'subq-snap-1.3',
-          limit: 10,
-        });
-        assert.strictEqual(batchCalls, 1, '30 Stage-1 candidates (120 questions) must fit in 1 call under default 256-question Snap 1.3 budget');
-        assert.strictEqual(batchQCounts[0], 120, 'Single Stage-2 batch must send all 30 * 4 = 120 questions');
-        assert.strictEqual(hyb1Batch.candidates[0]?.node_id, 'hs_9_2', 'Hidden gem must be promoted to #1');
-
-        batchCalls = 0;
-        batchQCounts.length = 0;
-        const hyb2Batch = await shared.retrieval.runHybridRerankDecisionSearch('隐藏核心暗号真相', manyArcs, {
-          rerankBase: 'https://mock.local/v1',
-          rerankKey: 'sk-rr',
-          rerankModel: 'BAAI/bge-reranker-v2-m3',
-          decisionBase: 'https://api.subq.ai/v1',
-          decisionKeys: 'sk-subq-1,sk-subq-2',
-          decisionModel: 'subq-snap-1.2',
-          retrievalLimits: { decisionBatchSize: 96 },
-          limit: 10,
-        });
-        assert.strictEqual(batchCalls, 2, 'decisionBatchSize=96 must fan out 30 Stage-1 candidates into 2 parallel Stage-2 Decision batches');
-        assert(batchQCounts.every((n) => n <= 96), `Each Stage-2 batch must stay <=96 questions, got ${batchQCounts.join(',')}`);
-        assert.strictEqual(hyb2Batch.candidates[0]?.node_id, 'hs_9_2', 'Second-batch hidden gem must be promoted to #1 after merged 4D scoring');
-        assert.strictEqual(hyb2Batch.inputTokens, 1000, 'Token usage across both parallel batches must be summed');
-
-        // Graceful fallback when Stage 2 Decision fails (e.g. HTTP 500) -> returns Stage 1 Rerank without failing
-        globalThis.fetch = async (url, init = {}) => {
-          const u = String(url);
-          const body = JSON.parse(String(init.body || '{}'));
-          if (u.endsWith('/rerank')) {
-            const docs = Array.isArray(body.documents) ? body.documents : [];
-            const payload = JSON.stringify({ results: docs.map((d, i) => ({ index: i, relevance_score: d.includes('莫科什') ? 0.95 : 0.4 })) });
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
-          }
-          return { ok: false, status: 500, headers: new Headers({ 'content-type': 'text/plain' }), text: async () => 'upstream error' };
-        };
-        const hybFallback = await shared.retrieval.runHybridRerankDecisionSearch('阿斯缇亚 莫科什', mockVisibleArcs, {
-          rerankBase: 'https://mock.local/v1',
-          rerankKey: 'sk-rr',
-          rerankModel: 'BAAI/bge-reranker-v2-m3',
-          decisionBase: 'https://api.subq.ai/v1',
-          decisionKeys: 'sk-subq',
-          decisionModel: 'subq-snap-1.2',
-          limit: 5,
-        });
-        assert.strictEqual(hybFallback.vectorStatus, 'hybrid-fallback', 'Stage 2 error must gracefully fall back to Stage 1 Rerank');
-        assert.strictEqual(hybFallback.candidates[0]?.node_id, 's2', 'Fallback must preserve Stage 1 top candidate');
-
-        // Low-confidence Rerank gate (top1 < 0.15, e.g. entity-less ensemble/mood query) -> escalate to full Decision pool search
-        let escalatedShot1 = 0;
-        globalThis.fetch = async (url, init = {}) => {
-          const u = String(url);
-          const body = JSON.parse(String(init.body || '{}'));
-          if (u.endsWith('/rerank')) {
-            const docs = Array.isArray(body.documents) ? body.documents : [];
-            const payload = JSON.stringify({ results: docs.map((_, i) => ({ index: i, relevance_score: 0.04 })) });
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
-          }
-          if (u.includes('/systemone')) {
-            const qs = body.questions || {};
-            const answers = {};
-            if (Object.keys(qs).some((k) => k.startsWith('a_'))) {
-              escalatedShot1 += 1;
-              for (const k of Object.keys(qs)) answers[k] = { type: 'noul', noul: 0.9 };
-            } else {
-              for (const k of Object.keys(qs)) answers[k] = { type: 'score', score: k === 's_0' ? 2.8 : 1.0 };
-            }
-            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), json: async () => ({ answers, usage: { input_tokens: 260 } }) };
-          }
-          throw new Error('Unexpected fetch URL in 5q-escalate: ' + u);
-        };
-        const hybEsc = await shared.retrieval.runHybridRerankDecisionSearch('恍惚中听见不同氛围的呼唤', mockVisibleArcs, {
-          rerankBase: 'https://mock.local/v1',
-          rerankKey: 'sk-rr',
-          rerankModel: 'BAAI/bge-reranker-v2-m3',
-          decisionBase: 'https://api.subq.ai/v1',
-          decisionKeys: 'sk-subq',
-          decisionModel: 'subq-snap-1.2',
-          limit: 5,
-        });
-        assert.strictEqual(escalatedShot1, 1, 'Low-confidence Rerank (top1 < 0.15) must escalate to full Decision Shot 1');
-        assert.strictEqual(hybEsc.vectorStatus, 'hybrid-escalated');
-
-        const hybPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fastEngine: 'hybrid' });
-        assert(hybPrompt.includes('四维并行 Decision'), 'low-cost prompt must describe hybrid 4D Decision pipeline');
+        const decLowPrompt = shared.prompts.buildLowCostSystemPrompt({ corpusConfig: { name: '测试书库' }, fastEngine: 'decision' });
+        assert(decLowPrompt.includes('决策模型两枪精筛'), 'low-cost prompt must describe pure Decision pipeline');
       } finally {
         globalThis.fetch = origFetch;
       }
@@ -3979,6 +4034,8 @@ async function main() {
     console.log('  PASS: cross-origin write guard (LAN + TauriTavern allowed, foreign blocked) & API key exfiltration guard verified');
 
     console.log('\n[4/9] Testing online corpus config update & reload...');
+    const demoCorpusCfgPath = path.join(ROOT, 'corpora', 'demo-chronicles', 'corpus.json');
+    const origDemoCorpusCfgRaw = fs.readFileSync(demoCorpusCfgPath, 'utf8');
     const origDetail = await getJson('/corpora/demo-chronicles');
     const origDesc = origDetail.data.config.description;
     const patchRes = await postJson('/corpora/demo-chronicles/config', {
@@ -3998,6 +4055,7 @@ async function main() {
     });
     assert.strictEqual(restoreRes.status, 200);
     assert.strictEqual(restoreRes.data.corpus.description, origDesc);
+    fs.writeFileSync(demoCorpusCfgPath, origDemoCorpusCfgRaw, 'utf8');
     // Verify retrievalLimits set & clear roundtrip via POST /config
     const origSrvCfg = (await getJson('/config')).data;
     const setLim = await postJson('/config', { retrievalLimits: { maxPerArc: 6, lowCostFullText: true } });

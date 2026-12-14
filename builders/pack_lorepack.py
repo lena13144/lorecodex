@@ -226,6 +226,8 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                     arc_updated_desc = True
                 if isinstance(val.get("characters"), list):
                     arc["characters"] = [str(x).strip() for x in val["characters"] if str(x).strip()]
+                if isinstance(val.get("key_items"), list):
+                    arc["key_items"] = [str(x).strip() for x in val["key_items"] if str(x).strip()]
                 if val.get("tone_tags"):
                     arc["tone_tags"] = normalize_tone_tags(val.get("tone_tags"), fallback=arc.get("tone_tags"), limit=3)
                 arc_hits += 1
@@ -270,10 +272,14 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
             arc["characters"] = list(dict.fromkeys(scene_chars + list(arc.get("characters") or [])))
         if tone_counter and not (isinstance(arc_updates.get(aid), dict) and arc_updates[aid].get("tone_tags")):
             arc["tone_tags"] = [k for k, _ in tone_counter.most_common(3)]
+        if not (isinstance(arc_updates.get(aid), dict) and arc_updates[aid].get("key_items")):
+            scene_titles = [str(sc.get("title") or "").strip() for sc in scenes if str(sc.get("title") or "").strip()]
+            if scene_titles:
+                arc["key_items"] = list(dict.fromkeys(scene_titles))
 
         if all_done and scenes:
+            arc["_llm_done"] = True
             if len(scenes) == 1:
-                arc["_llm_done"] = True
                 arc.pop("_llm_desc", None)
                 # Single-scene arcs: the scene summary is the arc description (same as build_novel.py --upgrade).
                 if aid not in arc_updates:
@@ -282,8 +288,11 @@ def apply_meta_file(index_data, corpus_cfg, meta_path):
                         arc["characters"] = list(scenes[0]["characters"])
                     if scenes[0].get("tone_tags"):
                         arc["tone_tags"] = list(scenes[0]["tone_tags"])
-            elif (arc_updated_desc or arc.get("_llm_desc") or arc.get("_llm_done")) and str(arc.get("description") or "").strip():
-                arc["_llm_done"] = True
+            else:
+                # Multi-scene arcs: description is optional; auto-derive concise milestone string from key_items unless explicitly provided.
+                if aid not in arc_updates and not arc_updated_desc and not arc.get("_llm_desc"):
+                    if arc.get("key_items"):
+                        arc["description"] = " · ".join(str(x).strip() for x in arc["key_items"] if str(x).strip())
                 arc.pop("_llm_desc", None)
 
     if isinstance(series_updates, dict) and series_updates:
@@ -355,11 +364,8 @@ def recompute_stats(index_data, texts_data, allow_legacy_promote=True):
             else:
                 arc_done = False
         if arc_done and scenes:
-            has_desc = bool(str(arc.get("description") or "").strip())
-            if len(scenes) == 1 or (legacy_pre_flag and arc.get("_llm_done") is not False and has_desc):
+            if len(scenes) == 1 or arc.get("_llm_done") or not legacy_pre_flag or arc.get("_llm_done") is not False:
                 arc["_llm_done"] = True
-                llm_arcs += 1
-            elif arc.get("_llm_done") and has_desc:
                 llm_arcs += 1
 
     stats = index_data.setdefault("stats", {})

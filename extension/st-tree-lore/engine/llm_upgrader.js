@@ -212,7 +212,11 @@ function buildSeriesDigestInBrowser(serArcs, maxSamples = 80, maxChars = 6500) {
     let used = 0;
     for (const a of sampled) {
         const ordTag = a.order != null ? `第${a.order}章 ` : '';
-        const desc = String(a.description || '').replace(/\s+/g, ' ').trim().slice(0, 65);
+        let desc = String(a.description || '').replace(/\s+/g, ' ').trim();
+        if (!desc && Array.isArray(a.key_items) && a.key_items.length) {
+            desc = a.key_items.map((x) => String(x || '').trim()).filter(Boolean).join(' · ');
+        }
+        desc = desc.slice(0, 65);
         const line = `- ${ordTag}${a.title || ''}: ${desc}`;
         if (used + line.length + 1 > maxChars && lines.length) break;
         lines.push(line);
@@ -437,7 +441,10 @@ export function isArcLlmDone(arc, indexData) {
     if (typeof stats.llm_arcs === 'number' && stats.llm_arcs < (indexData?.arcs?.length || 0)) {
         return false;
     }
-    return Boolean(String(arc.description || '').trim());
+    return Boolean(
+        String(arc.description || '').trim() ||
+        (Array.isArray(arc.scenes) && arc.scenes.length > 0 && arc.scenes.every((s) => s._llm_done))
+    );
 }
 
 /**
@@ -469,6 +476,7 @@ export function estimateBrowserLlmUpgradePlan(pack, opts = {}) {
     if (!pack || !pack.indexData) {
         return {
             targetArcs: [],
+            targetSeries: [],
             totalArcs: 0,
             totalScenes: 0,
             arcSummaryCalls: 0,
@@ -489,16 +497,16 @@ export function estimateBrowserLlmUpgradePlan(pack, opts = {}) {
 
     const allArcs = pack.indexData.arcs || [];
     const textsData = pack.textsData || {};
-    let targetArcs = allArcs.filter((a) => !seriesFilter || String(a.series || a.category || '').trim() === seriesFilter);
-    if (!force) {
-        targetArcs = targetArcs.filter((a) => !isArcLlmDone(a, pack.indexData));
-    }
+    const scopedArcs = allArcs.filter((a) => !seriesFilter || String(a.series || a.category || '').trim() === seriesFilter);
+    let targetArcs = force
+        ? [...scopedArcs]
+        : scopedArcs.filter((a) => !isArcLlmDone(a, pack.indexData));
     if (limitArcs > 0) {
         targetArcs = targetArcs.slice(0, limitArcs);
     }
 
     let totalScenes = 0;
-    let arcSummaryCalls = 0;
+    const arcSummaryCalls = 0;
     const touchedSeries = new Set();
 
     for (const arc of targetArcs) {
@@ -510,13 +518,30 @@ export function estimateBrowserLlmUpgradePlan(pack, opts = {}) {
             if (!rawText.trim()) continue;
             totalScenes += 1;
         }
-        if (scenes.length > 1) {
-            arcSummaryCalls += 1;
-        }
         touchedSeries.add(String(arc.series || arc.category || '正文卷').trim());
     }
 
-    const totalSeriesMeta = skipMeta ? 0 : touchedSeries.size;
+    // Also include series in scope that already finished Phase 1 arcs but are missing Phase 2 series_summaries
+    const existingSeriesSummaries = pack.indexData.series_summaries || {};
+    const targetSeries = [];
+    if (!skipMeta) {
+        const seenSer = new Set();
+        for (const s of touchedSeries) {
+            seenSer.add(s);
+            targetSeries.push(s);
+        }
+        for (const arc of scopedArcs) {
+            if (!isArcLlmDone(arc, pack.indexData)) continue;
+            const serName = String(arc.series || arc.category || '正文卷').trim();
+            if (seenSer.has(serName)) continue;
+            if (force || !String(existingSeriesSummaries[serName] || '').trim()) {
+                seenSer.add(serName);
+                targetSeries.push(serName);
+            }
+        }
+    }
+
+    const totalSeriesMeta = targetSeries.length;
     const phase1Calls = totalScenes + arcSummaryCalls;
     const totalCalls = phase1Calls + totalSeriesMeta;
     const effectiveWorkers = Math.min(workers, Math.max(1, phase1Calls || targetArcs.length));
@@ -525,6 +550,7 @@ export function estimateBrowserLlmUpgradePlan(pack, opts = {}) {
 
     return {
         targetArcs,
+        targetSeries,
         totalArcs: targetArcs.length,
         totalScenes,
         arcSummaryCalls,
@@ -540,7 +566,7 @@ export function estimateBrowserLlmUpgradePlan(pack, opts = {}) {
 
 /**
  * In-Browser LLM Corpus Directory Builder & In-Place Upgrader (100% parity with build_novel.py --upgrade)
- * Uses global scene-level pool (Phase 1A) + multi-scene arc summary pool (Phase 1B) + series synthesis (Phase 2).
+ * Uses global scene-level pool (Phase 1) + deterministic arc derivation from scene titles + series synthesis (Phase 2).
  */
 export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
     if (!apiCfg?.chatBase || !apiCfg?.chatKey) {
@@ -566,7 +592,7 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
     const targetArcs = plan.targetArcs;
     const totalTargetArcs = plan.totalArcs;
 
-    if (!totalTargetArcs) {
+    if (!totalTargetArcs && !plan.totalSeriesMeta) {
         return {
             upgradedArcs: 0,
             upgradedScenes: 0,
@@ -731,16 +757,47 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
         await saveInFlight;
     };
 
-    const finalizeSingleSceneArc = (arc) => {
+    const finalizeArcFromScenes = (arc) => {
         const scenes = arc.scenes || [];
-        if (scenes.length !== 1 || scenes[0]._llm_done !== true) return false;
-        const sc = scenes[0];
-        arc.description = sc.summary || arc.description;
-        if (sc._chars?.length) arc.characters = sc._chars.slice(0, 8);
-        arc.tone_tags = normalizeToneTags(sc.tone_tags, arc.tone_tags);
-        arc.key_items = sc.title ? [sc.title] : [];
+        if (!scenes.length || !scenes.every((s) => s._llm_done === true)) return false;
+        if (scenes.length === 1) {
+            const sc = scenes[0];
+            arc.description = sc.summary || arc.description;
+            if (sc._chars?.length) {
+                arc.characters = [...new Set([...sc._chars, ...(arc.characters || [])])];
+            }
+            arc.tone_tags = normalizeToneTags(sc.tone_tags, arc.tone_tags);
+            arc.key_items = sc.title ? [sc.title] : [];
+            arc._llm_done = true;
+            delete sc._chars;
+            completedArcs += 1;
+            return true;
+        }
+        const keyItems = [...new Set(scenes.map((s) => String(s.title || '').trim()).filter(Boolean))];
+        const sceneChars = [];
+        const seenChars = new Set();
+        const scToneCounts = new Map();
+        for (const sc of scenes) {
+            for (const ch of sc._chars || []) {
+                const cs = String(ch || '').trim();
+                if (cs && !seenChars.has(cs)) {
+                    seenChars.add(cs);
+                    sceneChars.push(cs);
+                }
+            }
+            for (const t of normalizeToneTags(sc.tone_tags)) {
+                scToneCounts.set(t, (scToneCounts.get(t) || 0) + 1);
+            }
+        }
+        const scTopTones = [...scToneCounts.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t).slice(0, 3);
+        arc.key_items = keyItems;
+        if (sceneChars.length) {
+            arc.characters = [...new Set([...sceneChars, ...(arc.characters || [])])];
+        }
+        arc.tone_tags = scTopTones.length ? scTopTones : normalizeToneTags(arc.tone_tags);
+        arc.description = keyItems.join(' · ') || arc.description;
         arc._llm_done = true;
-        delete sc._chars;
+        for (const sc of scenes) delete sc._chars;
         completedArcs += 1;
         return true;
     };
@@ -748,7 +805,6 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
     // Pre-collect global scene tasks & pre-ready arcs (supports resume where leaves finished earlier)
     const sceneTasks = [];
     const arcPendingScenes = new Map();
-    const readyMultiArcs = [];
     let preReadyFinalized = 0;
 
     for (const arc of targetArcs) {
@@ -764,21 +820,17 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
             sceneTasks.push({ arc, sc, scIdx: i, sceneCount: scenes.length });
         }
         arcPendingScenes.set(arc.arc_id, pendingForArc);
-        if (pendingForArc === 0) {
-            if (scenes.length === 1) {
-                if (finalizeSingleSceneArc(arc)) preReadyFinalized += 1;
-            } else if (scenes.length > 1 && scenes.every((s) => s._llm_done === true)) {
-                readyMultiArcs.push(arc);
-            }
+        if (pendingForArc === 0 && scenes.length > 0) {
+            if (finalizeArcFromScenes(arc)) preReadyFinalized += 1;
         }
     }
 
     onProgress(
         buildProgressPayload({
-            phase: 'arcs',
+            phase: totalTargetArcs > 0 ? 'arcs' : 'series_meta',
             event: 'start',
             arcTitle: targetArcs[0]?.title || '',
-            series: targetArcs[0]?.series || '',
+            series: targetArcs[0]?.series || plan.targetSeries?.[0] || '',
         })
     );
 
@@ -799,8 +851,8 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                         const rawText = String(textsData[sc.node_id]?.text || '').slice(0, 7000);
                         const leafPrompt =
                             `你是《${bookName}》文本目录索引员。请为下面这段完整场景生成检索索引（注意把人称代词消解为具体人名）：\n` +
-                            `1. title: 6-14字场景标题，概括地点/人物或核心事件；\n` +
-                            `2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n` +
+                            `1. title: 6-14字具体事件标题，必须写清核心人物与关键动作/状态转折（勿用泛化词或纯序号）；\n` +
+                            `2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、暗号/作品名、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n` +
                             `3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n` +
                             `4. tone_tags: 仅能从 [${ALLOWED_TONE_TAGS.join(', ')}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n` +
                             `只输出严格 JSON：{"title":"...","summary":"...","characters":[],"tone_tags":[]}\n\n` +
@@ -828,24 +880,21 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                         arcPendingScenes.set(arc.arc_id, remForArc);
 
                         if (remForArc === 0) {
-                            if ((arc.scenes || []).length <= 1) {
-                                finalizeSingleSceneArc(arc);
-                                void persistStatsAndCheckpoint(false).catch(() => {});
-                                onProgress(
-                                    buildProgressPayload({
-                                        phase: 'arcs',
-                                        event: 'arc',
-                                        arcCompleted: true,
-                                        arcTitle: arc.title,
-                                        series: arc.series || '',
-                                        sceneTitle: sc.title,
-                                        sceneIdx: scIdx + 1,
-                                        sceneCount,
-                                    })
-                                );
-                                continue;
-                            }
-                            readyMultiArcs.push(arc);
+                            finalizeArcFromScenes(arc);
+                            void persistStatsAndCheckpoint(false).catch(() => {});
+                            onProgress(
+                                buildProgressPayload({
+                                    phase: 'arcs',
+                                    event: 'arc',
+                                    arcCompleted: true,
+                                    arcTitle: arc.title,
+                                    series: arc.series || '',
+                                    sceneTitle: sc.title,
+                                    sceneIdx: scIdx + 1,
+                                    sceneCount,
+                                })
+                            );
+                            continue;
                         }
 
                         if (unsavedCounter >= Math.max(8, workers)) {
@@ -880,102 +929,15 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
             throw new Error(signal?.aborted ? '用户已暂停/终止 LLM 建库' : (firstFatalErr?.message || 'LLM 构建已中断'));
         }
 
-        // Phase 1B: Concurrent multi-scene arc summary synthesis (all scenes fed, no 25-scene cap)
-        if (readyMultiArcs.length > 0) {
-            let aCursor = 0;
-            const arcWorkerCount = Math.min(workers, readyMultiArcs.length);
-            const arcLoops = Array.from({ length: arcWorkerCount }, async () => {
-                try {
-                    while (aCursor < readyMultiArcs.length) {
-                        if (runSignal.aborted) break;
-                        const idx = aCursor++;
-                        const arc = readyMultiArcs[idx];
-                        const scenes = arc.scenes || [];
-                        const scLines = scenes
-                            .map((s) => `- [${s.node_id}] ${s.title}: ${s.summary}`)
-                            .join('\n');
-                        const arcPrompt =
-                            `根据《${bookName}》篇章的子场景摘要提炼篇章总目信息：\n` +
-                            `1. description: 1-2句话（60-120字）概括全章核心人物与事件，必须保留团队/势力/身份变动（如队长交接、更名、分队重组、吸纳新成员）与重要往事揭秘；\n` +
-                            `2. characters: 核心出场及关键提及人物数组（最多8人）；\n` +
-                            `3. tone_tags: 仅能从 [${ALLOWED_TONE_TAGS.join(', ')}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n` +
-                            `只输出 JSON：{"description":"...","characters":[],"tone_tags":[]}\n\n` +
-                            `篇章：${arc.series || ''} / ${arc.title}\n子场景：\n${scLines}`;
-                        const tArc = Date.now();
-                        const parsedArc = await callLlmJsonInBrowser(apiCfg, arcPrompt, runSignal, 3, rateGate);
-                        if (runSignal.aborted) break;
-                        const dtArc = Math.max(1, Date.now() - tArc);
-                        arc.description = String(parsedArc.description || '').trim() || arc.description;
-                        const chars = Array.isArray(parsedArc.characters)
-                            ? parsedArc.characters.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 8)
-                            : [];
-                        if (chars.length) arc.characters = chars;
-                        const scToneCounts = new Map();
-                        for (const sc of scenes) {
-                            for (const t of normalizeToneTags(sc.tone_tags)) {
-                                scToneCounts.set(t, (scToneCounts.get(t) || 0) + 1);
-                            }
-                        }
-                        const scTopTones = [...scToneCounts.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t);
-                        arc.tone_tags = normalizeToneTags(parsedArc.tone_tags, scTopTones.length ? scTopTones : arc.tone_tags);
-                        arc.key_items = scenes
-                            .slice(0, 8)
-                            .map((s) => s.title)
-                            .filter(Boolean);
-                        arc._llm_done = true;
-                        for (const sc of scenes) delete sc._chars;
-                        completedArcs += 1;
-                        doneCalls += 1;
-                        donePhase1Calls += 1;
-                        unsavedCounter += 1;
-                        totalCallMs += dtArc;
-                        phase1CallMs += dtArc;
-                        if (unsavedCounter >= Math.max(4, Math.ceil(workers / 2))) {
-                            await persistStatsAndCheckpoint(true);
-                        }
-                        onProgress(
-                            buildProgressPayload({
-                                phase: 'arcs',
-                                event: 'arc',
-                                arcCompleted: true,
-                                arcTitle: arc.title,
-                                series: arc.series || '',
-                            })
-                        );
-                    }
-                } catch (err) {
-                    if (!firstFatalErr && !signal?.aborted) {
-                        firstFatalErr = err;
-                    }
-                    runAbortCtrl.abort();
-                }
-            });
-            await Promise.allSettled(arcLoops);
-            if (signal?.aborted) throw new Error('用户已暂停/终止 LLM 建库');
-            if (firstFatalErr) throw firstFatalErr;
-            await persistStatsAndCheckpoint(true);
-        }
-
-        if (runSignal.aborted) {
-            throw new Error(signal?.aborted ? '用户已暂停/终止 LLM 建库' : (firstFatalErr?.message || 'LLM 构建已中断'));
-        }
-
-        // Phase 2: Series summary + character aliases + glossary synthesis per touched series
-        if (!skipMeta) {
+        // Phase 2: Series summary + character aliases + glossary synthesis per pending/touched series
+        if (!skipMeta && Array.isArray(plan.targetSeries) && plan.targetSeries.length > 0) {
             phase2StartedAtMs = Date.now();
-            const groupedSeries = new Map();
-            for (const a of targetArcs) {
-                if (!isArcLlmDone(a, pack.indexData)) continue;
-                const serName = String(a.series || a.category || '正文卷').trim();
-                if (!groupedSeries.has(serName)) groupedSeries.set(serName, []);
-                groupedSeries.get(serName).push(a);
-            }
-
             pack.indexData.series_summaries = pack.indexData.series_summaries || {};
 
-            for (const [serName] of groupedSeries.entries()) {
+            for (const serName of plan.targetSeries) {
                 if (runSignal.aborted) throw new Error('用户已暂停/终止 LLM 建库');
                 const fullSerArcs = allArcs.filter((a) => String(a.series || a.category || '正文卷').trim() === serName);
+                if (!fullSerArcs.some((a) => isArcLlmDone(a, pack.indexData))) continue;
                 const { digestText, topChars } = buildSeriesDigestInBrowser(fullSerArcs);
                 onProgress(
                     buildProgressPayload({

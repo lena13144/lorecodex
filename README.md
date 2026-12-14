@@ -7,7 +7,9 @@
 
 **让角色在扮演中翻阅原作：把整部小说或游戏剧情建成目录树，每轮对话前由检索模型查到原文场景，再交给正文模型。**
 
-> 思路来自 [PageIndex](https://github.com/VectifyAI/PageIndex)：不把文档切成向量碎片，而是先用 LLM 建一棵带摘要的目录树，再让推理模型沿着目录往下翻。LoreCodex 把这个思路用在长篇叙事和角色扮演上，并从零实现为 SillyTavern / TauriTavern 扩展。
+> 早期思路受 [PageIndex](https://github.com/VectifyAI/PageIndex) 启发（无向量目录检索）；经千万字实测演进，**v4.0 已彻底收敛为纯粹的零向量 Agentic Search**：扁平高质量分幕底盘 + 内存确定性工具（角色时间线、别名 Grep、幕级 `±1` 人物硬剪枝）+ 便宜并行 Decision 全幕扫描（多 Key 自动均摊）。
+>
+> **v4.0.0 升级与兼容说明**：本版本移除了主引擎的旧版 Hybrid（Rerank→4D Decision）级联与建库端大卷散文 LLM 调用。**所有旧 `.lorepack` 书库与旧配置均 100% 向后兼容**（原 `hybrid` 配置自动透明切换至 `decision` / `chunked-rerank`，无需重做书包）。如仍偏好旧版 Hybrid 级联，可直接从 [Releases](https://github.com/lena13144/lorecodex/releases/tag/v3.5.0) 下载 **`v3.5.0`** 压缩包回退。
 
 [English Documentation](./README.en.md)
 
@@ -27,7 +29,7 @@
 
 LoreCodex 的做法是：
 
-1. **建一次目录。** 把原作切成 `卷 → 篇 → 幕` 三级，由 LLM 为每一幕写摘要、为每一卷写总览，并整理出人物别名表和专有名词表。
+1. **建一次目录。** 把原作切成 `卷 → 篇 → 幕` 三级，由 LLM 专注为每一幕提炼具体事件标题与细节摘要，篇章层自动聚合出场人物（`characters`）与关键事件（`key_items`），并整理出人物别名表和专有名词表。
 2. **每轮对话前，检索模型自己翻。** 它用工具查卷目录、展开篇章、按人名和别名全文搜索，最后读原文场景。最终交给正文模型的场景**必须是它真正读过原文的**，不是凭摘要猜的。
 3. **把完整原文场景注入正文模型。** 不截断、不切碎，正文模型能直接参考原作的语气和细节。
 4. **会成长的司书手账（笺语 / Loria）。** 每次成功查证后，司书「笺语」会在本地手账记下主题线索、原文节点指针、宏观卷路标与共现关联边（零向量、严格遵守防剧透门控）。下次再聊到同一或关联事件，首轮即可直达原文，大幅减少检索轮数与 token 消耗；你也可以在工作台「司书手账」里随时查看、锁定或清理。
@@ -43,14 +45,14 @@ LoreCodex 的做法是：
 | 防剧透 | 无 | 无 | 按章节进度锁定可见范围（含手账联动过滤） |
 | 重复与关联查询 | 静态关键词 | 每次重搜切片 | 司书手账沉淀原文指针与关联边，二次命中直达原文 |
 
-**代价与局限也要说清楚：** 每轮对话都会调用检索模型；深度多轮翻树模式（`agent`）在查原文时会产生 2~4 次工具往返请求（通过司书手账、提示词瘦身、角色编年史时间线与按需 `crossfire_search` 交火工具已大幅压低轮数与 token 消耗）。如果你的接口 **RPM 限流极严、按次计费或追求单点查证极速响应**，**低成本单轮终审模式（`low-cost`）**现已内置**纯零向量快速引擎**（`Gemini Decision` 多 Key 分池两枪漏斗 / `分块 Rerank` 零向量精排，撞 429 自动降级至本地领域 Trie BM25F + 别名正文 Grep），再固定 **1 次** Chat 终审挑幕并按原著时间线注入完整原文（已彻底移除 Embedding 向量库，不配 Decision/Rerank 也可纯本地运行）。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
+**代价与局限也要说清楚：** 每轮对话都会调用检索模型；深度多轮翻树模式（`agent`）在查原文时会产生 2~4 次工具往返请求（通过司书手账、提示词瘦身、角色编年史时间线与按需 `crossfire_search` 交火工具已大幅压低轮数与 token 消耗）。如果你的接口 **RPM 限流极严、按次计费或追求单点查证极速响应**，**低成本单轮终审模式（`low-cost`）**现已内置**纯零向量快速引擎**（`auto` 默认走纯长上下文 Decision 并行全幕扫描，支持 `characters` / `arc_ids` 确定性硬剪枝；可选降级至 `分块 Rerank` 或本地领域 Trie BM25F + 别名正文 Grep），再固定 **1 次** Chat 终审挑幕并按原著时间线注入完整原文（已彻底移除 Embedding 向量库与旧版 Rerank→4D 级联，不配 Decision/Rerank 也可纯本地运行）。建目录需要一次性 LLM 费用（或使用 `cloud-builder-kit` 交给网页版 AI 建库）。此外，目前防剧透基于阅读章节序 `order`；如果是强倒叙/多线乱序且不防剧透的作品，建议建库前先按时间线排好分卷顺序（保留原文不改写）。它适合**有大量原作文本、在意原作忠实度**的场景；原创卡或设定很少的卡，世界书就够了。
 
 ## 主要功能
 
 1. **纯前端，免后台（支持 `IndexedDB` 与 `st-files` 跨设备存储）。** 插件内置纯前端引擎（`browser_engine.js`）和书阁工作台（`extension/st-tree-lore/ui/`）。在酒馆里通过 GitHub URL 安装后，不需要启动 Node.js、Python 或 Termux，手机 TauriTavern 和桌面浏览器都能直接建库、检索、查看检索过程；还可在「酒馆设置」中切换将书库与司书手账存到 SillyTavern 后端文件目录（`/api/files`）实现跨设备同步（API Key 始终保留在本地，不上传）。`st-files` 模式内置乐观锁（`rev`）、正交自动合并、冲突备份、目录覆写前 3 份滚动预覆盖备份、书库与司书手账软删除墓碑（防止旧设备并集复活）以及 `manifest` 回读校验重试；**升级提示**：多设备混用时需全部升级至新版后跨设备冲突检测才完整生效（过渡期内旧版盲写不递增 `rev`，但新版覆写前的滚动备份仍可兜底）。
-2. **双检索模式 + 零向量快速引擎（纯前端与 Node 服务端共享 ESM 核心）：** 内置浏览器引擎与 Node 服务端 / MCP / `dsh` 引擎共享同一套零依赖 ESM 检索核心：默认「深度多轮翻树（`agent`）」开局零向量锚定干扰，提供 **100% 覆盖的角色编年史时间线**（零切片串起角色跨卷/跨时代全部登场脉络）与按需 **`crossfire_search`** 工具；「低成本单轮终审（`low-cost`）」**不走工具调用**（兼容无 Function Calling 渠道），v3.3 新增 **`Gemini Decision` 多 Key 分池两枪漏斗**与**分块 Rerank** 两套零向量快速引擎（无需预建向量，全 Key 撞 429 自动降级），配合别名正文 Grep 保底与 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（也支持查看内置提示词并配置**自定义检索提示词**）。
+2. **双检索模式 + 零向量纯 Decision 快速引擎（纯前端与 Node 服务端共享 ESM 核心）：** 内置浏览器引擎与 Node 服务端 / MCP / `dsh` 引擎共享同一套零依赖 ESM 检索核心：默认「深度多轮翻树（`agent`）」回归纯粹的 Agentic Search——开局零向量锚定干扰，提供 **100% 覆盖的角色编年史时间线**（零切片串起角色跨卷/跨时代全部登场脉络）、毫秒级别名正文 Grep、确定性 `characters` / `arc_ids` 硬剪枝与反早停覆盖率透明提示，以及按需 **`crossfire_search`** 工具；「低成本单轮终审（`low-cost`）」**不走工具调用**（兼容无 Function Calling 渠道），`auto` 默认直走**纯长上下文 Decision 并行扫描**（撞 429 或未配 Key 时自动降级至分块 Rerank 或本地 BM25F + 别名 Grep），配合 `±1` 邻幕脉络，固定 **1 次** Chat 终审并按时间线注入完整原文（也支持查看内置提示词并配置**自定义检索提示词**）。
 3. **多种来源合成一棵树。** 支持 `.txt`（自动识别 UTF-8 / GB18030）、`.epub`、`.md`、SillyTavern 世界书 `.json`、带 `character_book` 的 V2 角色卡 `.json`，以及单文件书库包 `.lorepack.json`。
-4. **LLM 建目录，可断点续传与标准标签约束。** 按卷并发生成分幕摘要和卷总览，把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`），并将氛围标签严格约束归一化至 6 类标准标签（旧书过多野生标签在目录栏自动折叠）。进度实时持久化，暂停后可以接着建。
+4. **LLM 建目录，可断点续传与标准标签约束。** 按卷并发将 LLM 算力集中在每一幕的具体事件标题与细节摘要上，篇章层自动聚合 `characters` 与 `key_items`（不再强制撰写散文式篇章总览，同时 100% 兼容含旧版 `description` 的书库包）；把代词还原成人名，自动整理人物别名表（`aliases`）和词汇表（`glossary`），并将氛围标签严格约束归一化至 6 类标准标签（旧书过多野生标签在目录栏自动折叠）。进度实时持久化，暂停后可以接着建。
 5. **别名全文搜索。** 搜任一称呼会自动展开同一人物的所有别名，数百万字通常在 15 毫秒内完成；正文中出场但目录没署名的场景会标记为 `[CAMEO]`。
 6. **会成长的司书手账（笺语 / Loria）。** 每次经 `read_scene` 核实后，在本地沉淀主题线索、原文节点指针、宏观卷路标与指数衰减的共现关联边（零向量，严格遵守 `maxOrder` 防剧透门控）。工作台「司书手账」支持检索、锁定、删除与点击直达原文。
 7. **防剧透进度锁（`maxOrder`）。** 设置后，目录、搜索、快速检索、读取与司书手账都不会返回之后的章节；不属于任何章节的通用设定不受影响。
@@ -94,22 +96,18 @@ LoreCodex 的做法是：
 
 ### 2. 零向量快速引擎原理（`low-cost` 单轮终审 / `crossfire_search` 底层）
 
-面对超长篇书库或低 RPM / 不支持工具调用的渠道，v3.3 引入了**无需预建 Embedding 向量库**的两枪式层级筛选漏斗（自动按配置优先选择 `Gemini Decision` → `分块 Rerank` → 本地 `BM25F + Grep`）：
+面对超长篇书库或低 RPM / 不支持工具调用的渠道，快速引擎**无需预建 Embedding 向量库**，且已移除容易引入漏斗损耗的旧版 Hybrid（`Rerank Top-48 → 4D Decision`）级联。`auto` 模式默认优先走纯长上下文 **Decision 并行扫描**（全 Key 撞 429 或未配置时自动降级至 `分块 Rerank` → 本地 `BM25F + Grep`）：
 
 ```text
 用户查询 + 别名表展开 + 毫秒级正文 Grep / 司书手账命中
    │
-   ├──► Shot 1（卷级全树海选）
-   │      • Gemini Decision：将所有可见卷按分区/体量拆为多池，多 Key 轮询并发判定各卷相关性
-   │      • 分块 Rerank：将可见卷目录按小块高并发送入 Rerank，按池保留胜出卷
+   ├──► 确定性硬剪枝（当提供 `characters` / `arc_ids` 时）
+   │      • 直接按别名表或篇章 ID 过滤出目标幕，跳过粗筛漏斗，直连 Decision 并行全幕扫描
+   │      • 同步输出覆盖率统计（已扫/未扫范围），避免检索 Agent 过早停止
    │
-   ├──► 候选幕装填（预算上限 72 / 150 幕，防大卷挤占）
-   │      • 先为正文 Grep 命中与司书手账留出保底席位
-   │      • 剩余名额按池公平分配，确保支线/不同分区不被超大卷淹没
-   │
-   ├──► Shot 2（幕级精判打分 + 429 自动降级）
-   │      • 选用累计消耗最少的 Key，将候选幕书腰与 [正文命中] 一次精判打分并去重
-   │      • 全 Key 撞 429 时自动降级至分块 Rerank 或本地 BM25F + Grep，不中断对话
+   ├──► 无限定范围时的全库并行扫描（多 Key 轮询）
+   │      • 纯 Decision：优先用长上下文便宜模型直接并行评估分池候选幕
+   │      • 自动降级链路：全 Key 撞 429 时无缝切至分块 Rerank 或本地 BM25F + 别名 Grep，不中断对话
    │
    ▼  固定 1 轮 Chat 终审挑幕 → 按原著顺序注入完整原文场景（不切碎）
 ```
@@ -152,10 +150,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v3.3.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、纯零向量快速引擎（Gemini Decision / 分块 Rerank）与角色时间线、创意工坊与 `.loreindex.json` 锚点缝合、自定义检索提示词、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v3.3.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v3.3.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v3.3.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v4.0.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、纯 Agentic Search 与零向量 Decision 快速引擎（含幕级 `±1` `characters`/`arc_ids` 硬剪枝、多 Key 自动均摊与角色时间线）、创意工坊与 `.loreindex.json` 锚点缝合、自定义检索提示词、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v4.0.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v4.0.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v4.0.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 
@@ -271,7 +269,7 @@ npm run build:releases
 
 ---
 
-## 从向量 RAG 到纯树检索，再到“零向量快速决策引擎”的演进
+## 从向量 RAG 到纯树检索，最终回归纯粹 Agentic Search 的演进
 
 这个项目一开始并不是冲着“无向量、免后台”去的——恰恰相反，最开始做的就是一套标准的向量 RAG，弯路几乎一条没落：
 
@@ -297,6 +295,11 @@ npm run build:releases
    v3.2 的书腰向量交火跑起来后，很快又撞上了两道现实墙：第一，每换一个 Embedding 渠道或增补新章节，用户都得重新跑一遍向量化，对手机端和即导即用的书库包来说还是多了一道门槛；第二，一旦玩家问“某角色这十年的完整经历”，任何 Top-K 召回天生都会漏掉零散分布在支线里的关键出场。
    - 于是 v3.3 索性**彻底移除了整套 Embedding 与 Int8 向量层**，把快速引擎也做成纯零向量：引入 **`Gemini Decision` 多 Key 分池两枪决策漏斗**（先全树分池挑卷、再结合正文 Grep 保底精判幕）和 **零向量分块 Rerank**，并内置全 Key 撞 429 自动降级链路——不用建向量库，导入书库打开就能直接快检。
    - 针对跨卷人物考据，补上 **100% 覆盖的角色编年史时间线（零切片）**，按别名表一次串起角色在不同时代与卷章里的完整脉络；同时顺带补齐了 **创意工坊与 `.loreindex.json` 仅索引包锚点缝合**（分享目录索引而不分发原著正文，配对本地原著即可恢复完整书库）、**自定义检索提示词与内置提示词预览**，以及孤立 UTF-16 代理对清洗。
+6. **第六阶段（v4.0）：Bitter Lesson——回归纯粹的 Agentic Search**  
+   真正把引擎放到 1,129 万字的跨时代多卷长篇全集书库（365 篇 / 2,980 幕）上跑了一轮端到端实测后，结果给了我们一次很诚实的教训：很多精心设计的多级手工编排，反而是瓶颈本身。
+   - **去掉 Hybrid（`Rerank Top-48 → 4D Decision`）级联**：实测表明，长上下文便宜决策模型（如 `subq-snap-1.3`、`drex-max-v1.2` 等）直接并行扫幕的召回与精度优于先用 Rerank 预过滤再 4D 重打分的复杂级联。主引擎移除了 Hybrid 管线，`auto` 默认直走纯 Decision（旧配置里的 `hybrid` 会透明兼容回落到 `decision` 或 `chunked-rerank`）。
+   - **砍掉强制性的 PageIndex 散文式篇章总览（`arc.description`）**：在 Shot 1 里，压缩成几句话的篇章大纲会造成有损漏斗（把具体支线细节压没了）；而在宏观时间线问题里，它对最终答案的贡献率是 0%。建库器因此把 LLM 算力全部收回，集中在每一幕的**具体事件标题与细节摘要**上，篇章层则由脚本自动聚合 `characters` 与 `key_items`（保留对旧书库 `description` 字段的完全兼容）。
+   - **主引擎收敛为纯粹的 Agentic Search**：扁平高质量分幕 + 毫秒级内存确定性工具（`get_character_timeline`、`grep_scenes`、幕级 `±1` 邻幕 `characters` / `arc_ids` 硬剪枝）+ 原生自然语言便宜并行 Decision 全幕扫描（多 Key 自动均摊与瞬断重试）+ 反早停覆盖率透明化。与其在检索链路里层层套壳，不如把数据打磨干净、把确定性工具做快，把判断还给模型本身。
 
 ## 灵感来源与致谢
 

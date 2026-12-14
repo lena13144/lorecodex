@@ -38,21 +38,21 @@ function isArcDoneInIndex(arc, indexData) {
   if (typeof stats.llm_arcs === 'number' && stats.llm_arcs < (indexData?.arcs?.length || 0)) {
     return false;
   }
-  return Boolean(String(arc.description || '').trim());
+  return Boolean(
+    String(arc.description || '').trim() ||
+    (Array.isArray(arc.scenes) && arc.scenes.length > 0 && arc.scenes.every((s) => s._llm_done))
+  );
 }
 
 function estimateIndexUpgradePlan(indexData, { series = '', limitArcs = 0, workers = 8, force = false, skipMeta = false } = {}) {
   const allArcs = indexData?.arcs || [];
   const serFilter = String(series || '').trim();
-  let targetArcs = allArcs.filter((a) => !serFilter || String(a.series || a.category || '').trim() === serFilter);
-  if (!force) {
-    targetArcs = targetArcs.filter((a) => !isArcDoneInIndex(a, indexData));
-  }
+  const scopedArcs = allArcs.filter((a) => !serFilter || String(a.series || a.category || '').trim() === serFilter);
+  let targetArcs = force ? [...scopedArcs] : scopedArcs.filter((a) => !isArcDoneInIndex(a, indexData));
   const lim = Number(limitArcs) > 0 ? Math.floor(Number(limitArcs)) : 0;
   if (lim > 0) targetArcs = targetArcs.slice(0, lim);
 
   let totalScenes = 0;
-  let arcSummaryCalls = 0;
   const touchedSeries = new Set();
   for (const arc of targetArcs) {
     const scenes = arc.scenes || [];
@@ -61,11 +61,22 @@ function estimateIndexUpgradePlan(indexData, { series = '', limitArcs = 0, worke
       if (!force && (sc._llm_done || arcDone) && sc.summary) continue;
       totalScenes += 1;
     }
-    if (scenes.length > 1) arcSummaryCalls += 1;
     touchedSeries.add(String(arc.series || arc.category || '正文卷').trim());
   }
-  const totalSeriesMeta = skipMeta ? 0 : touchedSeries.size;
-  const phase1Calls = totalScenes + arcSummaryCalls;
+  const existingSeriesSummaries = indexData?.series_summaries || {};
+  const targetSeries = new Set();
+  if (!skipMeta) {
+    for (const s of touchedSeries) targetSeries.add(s);
+    for (const arc of scopedArcs) {
+      if (!isArcDoneInIndex(arc, indexData)) continue;
+      const serName = String(arc.series || arc.category || '正文卷').trim();
+      if (force || !String(existingSeriesSummaries[serName] || '').trim()) {
+        targetSeries.add(serName);
+      }
+    }
+  }
+  const totalSeriesMeta = targetSeries.size;
+  const phase1Calls = totalScenes;
   const totalCalls = phase1Calls + totalSeriesMeta;
   const parsedWorkers = Math.min(Math.max(Number(workers) || 8, 1), 24);
   const effectiveWorkers = Math.min(parsedWorkers, Math.max(1, phase1Calls || targetArcs.length));
@@ -74,6 +85,7 @@ function estimateIndexUpgradePlan(indexData, { series = '', limitArcs = 0, worke
   return {
     totalArcs: targetArcs.length,
     totalScenes,
+    totalSeriesMeta,
     totalCalls,
     effectiveWorkers,
     estMinMs,
@@ -172,8 +184,7 @@ export async function openSettingsModal() {
               <div class="fld-group">
                 <label class="fld">零向量高速检索内核</label>
                 <select id="cfgFastEngine" class="fld-sel">
-                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' ? 'selected' : ''}>自动选择（双配走 Rerank→多维 Decision 流水线，单配走各自高速引擎）</option>
-                  <option value="hybrid" ${cfg.fastEngine === 'hybrid' ? 'selected' : ''}>Rerank 广筛 → 多维 Decision 精分流（超大书库适用）</option>
+                  <option value="auto" ${(cfg.fastEngine || 'auto') === 'auto' || cfg.fastEngine === 'hybrid' ? 'selected' : ''}>自动选择（推荐 · 有 Decision 时优先纯决策语义精筛，仅配 Rerank 时走分块 Rerank）</option>
                   <option value="decision" ${cfg.fastEngine === 'decision' ? 'selected' : ''}>Decision 动态分池并行（全局语义精筛）</option>
                   <option value="chunked-rerank" ${cfg.fastEngine === 'chunked-rerank' ? 'selected' : ''}>小分块高并发 Rerank（兼容各类 /rerank 端点）</option>
                   <option value="legacy" ${cfg.fastEngine === 'legacy' ? 'selected' : ''}>纯本地词法 + grep（离线）</option>
@@ -1099,11 +1110,13 @@ export async function openCorpusModal(initialTab = 'basic') {
         force: Boolean($('#ccUpgForce')?.checked),
         skipMeta: !$('#ccUpgSynthMeta')?.checked,
       });
-      if (!est.totalArcs) {
+      if (!est.totalArcs && !est.totalCalls) {
         estEl.textContent = '所选范围均已完成 LLM 目录构建（如需重跑请勾选“强制重生成已有摘要”）';
         return;
       }
-      estEl.textContent = `本次待补全 ${est.totalArcs} 章 / ${est.totalScenes} 幕 · 预计 ${est.totalCalls} 次请求（并发 ${est.effectiveWorkers}）· 启动前参考耗时约 ${formatDurationZh(est.estMinMs)} ~ ${formatDurationZh(est.estMaxMs)}`;
+      estEl.textContent = est.totalArcs > 0
+        ? `本次待补全 ${est.totalArcs} 章 / ${est.totalScenes} 幕 · 预计 ${est.totalCalls} 次请求（并发 ${est.effectiveWorkers}）· 启动前参考耗时约 ${formatDurationZh(est.estMinMs)} ~ ${formatDurationZh(est.estMaxMs)}`
+        : `本次待补全 ${est.totalSeriesMeta} 卷全卷总览与别名设定 · 预计 ${est.totalCalls} 次请求 · 启动前参考耗时约 ${formatDurationZh(est.estMinMs)} ~ ${formatDurationZh(est.estMaxMs)}`;
     };
     updateUpgEstimate();
     $('#ccUpgSeries')?.addEventListener('change', updateUpgEstimate);

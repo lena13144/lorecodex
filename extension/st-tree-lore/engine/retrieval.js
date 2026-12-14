@@ -735,11 +735,9 @@ async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0)
         throw err;
     }
 }
-const DECISION_SCENE_CRITERIA = ['无关', '客串', '相关', '核心'];
+const DECISION_SCENE_CRITERIA = ['无关', '弱', '中', '核'];
+const DECISION_SCORE_RULE = '打分标尺：0=无关或纯日常闲聊(纯寒暄/闲聊必须评0)；1=仅边缘提及；2=同事件/伏笔/氛围；3=直接包含所问情节、原句、关键因果或核心氛围。';
 const SYSTEMONE_NOUL_CRITERIA = { true: '该篇章包含回答用户查询的核心剧情或细节', false: '无关或仅泛化提及' };
-const MULTIDIM_TONE_CRITERIA = { true: '情绪氛围契合当前对话或查询意图', false: '氛围违和、过重/过轻或出戏' };
-const MULTIDIM_PRIMARY_CRITERIA = { true: '第一手正史剧情或人物直接对话原貌', false: '图鉴、设定集、杂项档案或高度概括旁白' };
-const MULTIDIM_VERBATIM_CRITERIA = { true: '含具体台词、暗号或细节，需展开原文才能准确还原', false: '仅靠大纲摘要即可涵盖，无需展开全文' };
 
 function isSystemOneProtocol(decisionBase = '', decisionModel = '') {
     const b = String(decisionBase || '').trim().toLowerCase();
@@ -819,16 +817,15 @@ export function resolveFastEngine(cfg = {}) {
     );
 
     if (raw === 'legacy' || raw === 'off') return 'legacy';
+    // Legacy 'hybrid' config transparently resolves to pure Decision (or chunked-rerank if no decision key)
     if (raw === 'hybrid') {
-        if (hasRerank && hasDecision) return 'hybrid';
         if (hasDecision) return 'decision';
         if (hasRerank) return 'chunked-rerank';
         return 'legacy';
     }
     if (raw === 'decision') return hasDecision ? 'decision' : 'legacy';
     if (raw === 'chunked-rerank' || raw === 'rerank') return hasRerank ? 'chunked-rerank' : 'legacy';
-    // auto: prefer Hybrid (Rerank Top-24 -> 4D Decision) when both are configured; else whichever is set
-    if (hasRerank && hasDecision) return 'hybrid';
+    // auto: prefer full-catalog Decision over Rerank pre-filter when configured
     if (hasDecision) return 'decision';
     if (hasRerank) return 'chunked-rerank';
     return 'legacy';
@@ -863,19 +860,19 @@ export function partitionArcsIntoPools(visibleArcs = [], maxPools = 3) {
             }
             basePools = basePools.filter((p) => p.entries.length > 0);
         }
-    } else if (list.length <= 60) {
+    } else if (list.length <= 1 || cap <= 1) {
         return [{ name: 'pool1_all', entries: list }];
     } else {
-        const poolCount = Math.min(cap, Math.ceil(list.length / 50));
+        const poolCount = Math.min(cap, list.length);
         const buckets = Array.from({ length: poolCount }, (_, i) => ({ name: `pool${i + 1}`, entries: [] }));
         list.forEach((v, i) => buckets[i % poolCount].entries.push(v));
         return buckets.filter((b) => b.entries.length > 0);
     }
 
-    // If caller provides more keys/pools than base semantic pools, split the largest pool (>50 arcs) to balance TPM & latency
+    // Split the largest pool until pool count matches available keys/cap (no hardcoded 50-arc floor)
     while (basePools.length < cap) {
         let largestIdx = -1;
-        let largestLen = 50;
+        let largestLen = 1;
         for (let i = 0; i < basePools.length; i++) {
             if (basePools[i].entries.length > largestLen) {
                 largestLen = basePools[i].entries.length;
@@ -1044,12 +1041,29 @@ export async function requestGeminiDecisions(
             for (let si = 0; si < schemasToTry.length; si++) {
                 const schema = schemasToTry[si];
                 const body = safeJsonStringify(buildDecisionPayload(schema, model, sharedInput, questions));
-                const res = await fetch(url, {
-                    method: 'POST',
-                    headers,
-                    body,
-                    signal: ctrl.signal,
-                });
+                let res = null;
+                for (let netTry = 0; netTry < 2; netTry++) {
+                    try {
+                        res = await fetch(url, {
+                            method: 'POST',
+                            headers,
+                            body,
+                            signal: ctrl.signal,
+                        });
+                        if (netTry === 0 && (res.status === 502 || res.status === 503 || res.status === 504)) {
+                            await res.text().catch(() => '');
+                            await new Promise((r) => setTimeout(r, 300));
+                            continue;
+                        }
+                        break;
+                    } catch (netErr) {
+                        if (netTry === 0 && !ctrl.signal.aborted && !signal?.aborted) {
+                            await new Promise((r) => setTimeout(r, 300));
+                            continue;
+                        }
+                        throw netErr;
+                    }
+                }
                 if (res.status === 429) {
                     const raw429 = await res.text().catch(() => '');
                     const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
@@ -1101,6 +1115,7 @@ export async function runDecisionPoolSearch(
         grepHits = [],
         bm25Hits = [],
         retrievalLimits = null,
+        skipArcPrefilter = false,
         limit = 10,
         maxPerArc = 4,
         signal = null,
@@ -1146,18 +1161,22 @@ export async function runDecisionPoolSearch(
     const keyToks = new Array(keys.length).fill(0);
     let totalTokens = 0;
 
-    // Shot 1: parallel noul across pools (with automatic binary-split fallback on 400/413/422)
+    const directFullScene = Boolean(skipArcPrefilter);
+
+    // Shot 1: parallel noul across pools (skipped when caller scoped arc_ids or small catalog on SystemOne)
     let splitRot = 0;
-    const poolResults = await Promise.all(
+    const poolResults = directFullScene
+        ? []
+        : await Promise.all(
         pools.map(async (pool, idx) => {
             const subResults = await runWithAutoSplit(
                 pool.entries,
                 async (entries) => {
-                    const kIdx = (idx + rot + splitRot++) % keys.length;
+                    const kIdx = (rot + splitRot++) % keys.length;
                     const lines = [
                         `用户查询：${q}`,
                         aliasHint,
-                        '规则：以查询中的核心人物、专有名词、事件为首要锚点，判断各篇章是否包含答案。勿因泛化标题误判。',
+                        '规则：以查询中的核心人物、专有名词、事件为首要锚点，判断各篇章是否包含答案。纯日常闲聊全部判否，勿因泛化标题误判。',
                         '',
                     ];
                     const qs = {};
@@ -1260,6 +1279,29 @@ export async function runDecisionPoolSearch(
         ? Math.max(16, Math.floor((totalShot2Budget - candMap.size) / Math.max(1, poolResults.length)))
         : Infinity;
 
+    const shortlistedArcIds = new Set();
+    if (directFullScene) {
+        for (const entry of visibleArcs) {
+            shortlistedArcIds.add(String(entry.arc.arc_id));
+            for (const sc of entry.scenes || []) {
+                const nid = String(sc.node_id);
+                if (!candMap.has(nid)) {
+                    candMap.set(nid, {
+                        node_id: nid,
+                        arc: entry.arc,
+                        sc,
+                        text: buildSceneObiText(entry.arc, sc),
+                        grepNote: '',
+                        grepMeta: null,
+                        sources: ['decision'],
+                        prio: 10,
+                    });
+                } else {
+                    candMap.get(nid).sources.push('decision');
+                }
+            }
+        }
+    }
     for (const { data } of poolResults) {
         const ans = data?.answers || {};
         const scored = Object.entries(ans)
@@ -1270,6 +1312,7 @@ export async function runDecisionPoolSearch(
         const arcQuota = Math.max(12, Math.floor(perPoolBudget / Math.max(1, picks.length)));
         let addedForPool = 0;
         for (const [p, aid] of picks) {
+            shortlistedArcIds.add(String(aid));
             if (addedForPool >= perPoolBudget) break;
             const entry = arcEntryMap.get(aid);
             if (!entry) continue;
@@ -1302,15 +1345,24 @@ export async function runDecisionPoolSearch(
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: decisionModel || DEFAULT_DECISION_MODEL, rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
     }
 
-    // Shot 2: score merged candidates (auto-splits on HTTP 400/413/422 if unbatched exceeds endpoint cap)
+    // Shot 2: score merged candidates (auto-shard evenly across multiple keys when unbatched; auto-split on 400/413/422)
     const shot2Idx = keyToks.indexOf(Math.min(...keyToks));
     const shot2Batches = [];
-    if (!Number.isFinite(effectiveBatch) || candidates.length <= effectiveBatch) {
-        shot2Batches.push(candidates);
-    } else {
-        for (let i = 0; i < candidates.length; i += effectiveBatch) {
-            shot2Batches.push(candidates.slice(i, i + effectiveBatch));
+    if (hasUserBatch) {
+        if (!Number.isFinite(effectiveBatch) || candidates.length <= effectiveBatch) {
+            shot2Batches.push(candidates);
+        } else {
+            for (let i = 0; i < candidates.length; i += effectiveBatch) {
+                shot2Batches.push(candidates.slice(i, i + effectiveBatch));
+            }
         }
+    } else if (keys.length > 1 && candidates.length >= keys.length * 8) {
+        const perKey = Math.ceil(candidates.length / keys.length);
+        for (let i = 0; i < candidates.length; i += perKey) {
+            shot2Batches.push(candidates.slice(i, i + perKey));
+        }
+    } else {
+        shot2Batches.push(candidates);
     }
     let shot2SplitRot = 0;
     const shot2Nested = await Promise.all(
@@ -1321,15 +1373,15 @@ export async function runDecisionPoolSearch(
                     const scLines = [
                         `用户查询：${q}`,
                         aliasHint,
-                        '规则：逐一评估各候选幕是否直接包含回答用户问题所需的具体剧情与人物刻画。',
+                        DECISION_SCORE_RULE,
                         '',
                     ];
                     const scQs = {};
                     subBatch.forEach((c, i) => {
                         scLines.push(`[S${i}] ${c.text}${c.grepNote ? ' | ' + c.grepNote : ''}`);
-                        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]相关度`, criteria: DECISION_SCENE_CRITERIA };
+                        scQs[`s_${i}`] = { type: 'score', instructions: `[S${i}]`, criteria: DECISION_SCENE_CRITERIA };
                     });
-                    const kIdx = (shot2Idx + bIdx + shot2SplitRot++) % keys.length;
+                    const kIdx = (shot2Idx + shot2SplitRot++) % keys.length;
                     const r2 = await requestGeminiDecisions(scLines.filter(Boolean).join('\n'), scQs, {
                         apiKey: keys[kIdx],
                         fallbackKeys: keys.filter((_, i) => i !== kIdx),
@@ -1375,6 +1427,13 @@ export async function runDecisionPoolSearch(
         bm25Hits: bm25ScoreMap.size,
         grepHits: Array.isArray(grepHits) ? grepHits.length : 0,
         inputTokens: totalTokens,
+        coverage: {
+            totalArcs: visibleArcs.length,
+            shortlistedArcs: shortlistedArcIds.size,
+            scoredScenes: scoredScenes.length,
+            topScore: scoredScenes[0]?._score ?? 0,
+            directFullScene,
+        },
     };
 }
 
@@ -1559,233 +1618,137 @@ export async function runChunkedRerankSearch(
     };
 }
 
-export function formatMultidimTag(md) {
-    if (!md || typeof md !== 'object') return '';
-    const tierMap = { READ_FULL: '推荐读原文', OUTLINE: '仅放概要', DROP: '低优' };
-    const tierLabel = tierMap[md.tier] || md.tier || '';
-    const parts = [
-        tierLabel,
-        Number.isFinite(md.rel) ? `相关${md.rel.toFixed(1)}` : '',
-        Number.isFinite(md.tone) ? `氛围${Math.round(md.tone * 100)}%` : '',
-        Number.isFinite(md.prim) ? `一手${Math.round(md.prim * 100)}%` : '',
-    ].filter(Boolean);
-    return parts.join('|');
-}
-
-export async function runHybridRerankDecisionSearch(
-    rawQuery,
-    visibleArcs,
-    {
-        rerankBase = '',
-        rerankKey = '',
-        rerankModel = '',
-        chatBase = '',
-        chatKey = '',
-        customHeaders = null,
-        decisionKeys = '',
-        decisionBase = '',
-        decisionModel = '',
-        aliases = [],
-        grepHits = [],
-        bm25Hits = [],
-        retrievalLimits = null,
-        contextHint = '',
-        chunkSize = 30,
-        limit = 18,
-        maxPerArc = 4,
-        signal = null,
-    } = {}
-) {
-    const t0 = Date.now();
-    const q = String(rawQuery || '').trim();
-    const cap = Math.min(Math.max(Math.floor(Number(limit) || 18), 3), 24);
-    const keys = parseDecisionKeys(decisionKeys);
-    if (!q || !rerankModel || !keys.length || !Array.isArray(visibleArcs) || !visibleArcs.length) {
-        return { took_ms: 0, candidates: [], vectorStatus: 'hybrid', rerankStatus: 'off', bm25Hits: 0, grepHits: 0, inputTokens: 0 };
-    }
-
-    // Stage 1: Chunked Rerank wide sweep -> Top-48; Stage 2 sends all in one call unless user sets decisionBatchSize (auto-splits on 400/413/422)
-    const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
-    const maxQuestionsPerCall = resolveOptionalLimit(lim.decisionBatchSize, Infinity);
-    const stage2BatchScenes = Number.isFinite(maxQuestionsPerCall)
-        ? Math.max(1, Math.floor(maxQuestionsPerCall / 4))
-        : Infinity;
-    const stage1Cap = 48;
-    const rrRes = await runChunkedRerankSearch(q, visibleArcs, {
-        rerankBase,
-        rerankKey,
-        rerankModel,
-        chatBase,
-        chatKey,
-        customHeaders,
-        aliases,
-        grepHits,
-        bm25Hits,
-        retrievalLimits,
-        chunkSize,
-        limit: stage1Cap,
-        maxPerArc,
-        signal,
-    });
-    const stage1Candidates = Array.isArray(rrRes.candidates) ? rrRes.candidates.slice(0, stage1Cap) : [];
-    if (!stage1Candidates.length) {
-        return { ...rrRes, took_ms: Date.now() - t0, vectorStatus: 'hybrid', inputTokens: 0 };
-    }
-
-    // Confidence gate: if Stage 1 Rerank is blind-guessing (e.g. entity-less mood/ensemble query, top1 < 0.15),
-    // escalate directly to full-catalog Decision pool search so low-signal Rerank never starves Decision.
-    const stage1TopScore = Number(stage1Candidates[0]?._score ?? stage1Candidates[0]?._rrf?.rerankScore ?? 0);
-    if (stage1TopScore < 0.15) {
-        try {
-            const decRes = await runDecisionPoolSearch(q, visibleArcs, {
-                decisionKeys,
-                decisionBase,
-                decisionModel,
-                aliases,
-                grepHits,
-                bm25Hits,
-                retrievalLimits,
-                limit: cap,
-                maxPerArc,
-                signal,
-            });
-            if (decRes.candidates.length) {
-                return {
-                    ...decRes,
-                    took_ms: Date.now() - t0,
-                    vectorStatus: 'hybrid-escalated',
-                    rerankStatus: `hybrid-escalated:${decRes.rerankStatus}`,
-                    stage1Ms: rrRes.took_ms || 0,
-                };
-            }
-        } catch (err) {
-            if (signal?.aborted) throw err;
-            // If full Decision fails (e.g. 429), fall through to Stage 1 graceful fallback below
-        }
-    }
-
-    // Stage 2: Parallel 4D Decision (batch size driven by decisionBatchSize; default 64 scenes/call = 256 questions)
-    const aliasGroups = buildAliasHint(q, aliases);
-    const aliasHint = aliasGroups.length ? '别名对照：' + aliasGroups.map((g) => g.join('=')).join('；') : '';
-    const ctxText = String(contextHint || '').trim().slice(0, 320);
-    const batches = [];
-    if (!Number.isFinite(stage2BatchScenes) || stage1Candidates.length <= stage2BatchScenes) {
-        batches.push(stage1Candidates);
-    } else {
-        for (let i = 0; i < stage1Candidates.length; i += stage2BatchScenes) {
-            batches.push(stage1Candidates.slice(i, i + stage2BatchScenes));
-        }
-    }
-
-    const rot = decisionKeyRot++;
-    let hybridSplitRot = 0;
-    let batchResponses;
-    try {
-        const nestedResponses = await Promise.all(
-            batches.map((batch, bIdx) =>
-                runWithAutoSplit(
-                    batch,
-                    async (subBatch) => {
-                        const lines = [
-                            `用户查询：${q}`,
-                            ctxText ? `当前对话语境：${ctxText}` : '',
-                            aliasHint,
-                            '规则：对各候选幕同时评估 4 个独立维度——(1)与查询相关度(0-3)、(2)情绪氛围是否契合当前对话/意图、(3)是否为第一手剧情正文/对话(排除图鉴/大纲/杂项档案)、(4)是否含必须展开原文才能还原的具体台词或细节。',
-                            '',
-                        ];
-                        const qs = {};
-                        subBatch.forEach((c, i) => {
-                            const grepSnippet = c._grep?.snippet ? ` | [正文命中:${String(c._grep.snippet).slice(0, 48)}]` : '';
-                            lines.push(`[S${i}] ${c.text}${grepSnippet}`);
-                            qs[`r_${i}`] = { type: 'score', instructions: `[S${i}]与查询的相关度`, criteria: DECISION_SCENE_CRITERIA };
-                            qs[`t_${i}`] = { type: 'noul', instructions: `[S${i}]情绪氛围是否契合当前对话或查询意图？`, criteria: MULTIDIM_TONE_CRITERIA };
-                            qs[`p_${i}`] = { type: 'noul', instructions: `[S${i}]是否为第一手剧情正文或人物对话原貌（非图鉴/档案/大纲）？`, criteria: MULTIDIM_PRIMARY_CRITERIA };
-                            qs[`v_${i}`] = { type: 'noul', instructions: `[S${i}]是否含必须展开原文才能还原的具体台词、暗号或细节？`, criteria: MULTIDIM_VERBATIM_CRITERIA };
-                        });
-                        const kIdx = (rot + bIdx + hybridSplitRot++) % keys.length;
-                        const data = await requestGeminiDecisions(lines.filter(Boolean).join('\n'), qs, {
-                            apiKey: keys[kIdx],
-                            fallbackKeys: keys.filter((_, i) => i !== kIdx),
-                            decisionBase,
-                            decisionModel,
-                            signal,
-                        });
-                        if (!data?.answers || typeof data.answers !== 'object' || Object.keys(data.answers).length === 0) {
-                            throw new Error('Gemini Decisions 4D returned empty answers');
-                        }
-                        return { batch: subBatch, data };
-                    },
-                    signal
-                )
-            )
-        );
-        batchResponses = nestedResponses.flat();
-    } catch (err) {
-        if (signal?.aborted) throw err;
-        // Graceful degradation: preserve Stage 1 Rerank results without repeating any API call
-        return {
-            ...rrRes,
-            took_ms: Date.now() - t0,
-            candidates: stage1Candidates.slice(0, cap),
-            vectorStatus: 'hybrid-fallback',
-            rerankStatus: `hybrid-fallback:${rerankModel}`,
-            inputTokens: 0,
-        };
-    }
-
-    let totalTokens = 0;
-    const scored = [];
-    for (const { batch, data } of batchResponses) {
-        totalTokens += Number(data?.usage?.total_input_tokens ?? data?.usage?.input_tokens ?? 0);
-        const ans = data?.answers || {};
-        batch.forEach((c, i) => {
-            const rel = Number(ans[`r_${i}`]?.score || 0);
-            const tone = Number(ans[`t_${i}`]?.noul || 0);
-            const prim = Number(ans[`p_${i}`]?.noul || 0);
-            const verb = Number(ans[`v_${i}`]?.noul || 0);
-            const bgeScore = Number(c._score ?? c._rrf?.rerankScore ?? 0);
-            const composite = rel * (0.60 + 0.25 * tone + 0.15 * prim) + 0.25 * verb;
-            const tier = (rel >= 1.5 && tone >= 0.5 && prim >= 0.45 && verb >= 0.5)
-                ? 'READ_FULL'
-                : ((rel >= 0.65 && tone >= 0.35) ? 'OUTLINE' : 'DROP');
-            const multidim = { rel, tone, prim, verb, tier, composite, bgeScore };
-            const prevSources = Array.isArray(c._rrf?.sources) ? c._rrf.sources : ['rerank'];
-            scored.push({
-                ...c,
-                _score: composite,
-                _multidim: multidim,
-                _rrf: {
-                    ...(c._rrf || {}),
-                    sources: [...new Set([...prevSources, 'rerank', 'decision'])],
-                    rerankScore: composite,
-                    score: composite,
-                    multidim,
-                },
-            });
-        });
-    }
-    scored.sort((a, b) => (b._score !== a._score ? b._score - a._score : (b._multidim.bgeScore - a._multidim.bgeScore)));
-
-    const kept = scored.filter((x) => x._multidim.tier !== 'DROP');
-    const minFloor = Math.min(cap, 6);
-    const finalList = kept.length >= minFloor
-        ? kept.slice(0, cap)
-        : [...kept, ...scored.filter((x) => x._multidim.tier === 'DROP')].slice(0, minFloor);
-
-    const effDecModel = String(decisionModel || '').trim() || (isSystemOneProtocol(decisionBase, decisionModel) ? DEFAULT_SYSTEMONE_MODEL : DEFAULT_DECISION_MODEL);
-    return {
-        took_ms: Date.now() - t0,
-        candidates: finalList,
-        vectorStatus: 'hybrid',
-        rerankStatus: `hybrid:${rerankModel}+${effDecModel}`,
-        bm25Hits: rrRes.bm25Hits || 0,
-        grepHits: rrRes.grepHits || 0,
-        inputTokens: totalTokens,
-        stage1Ms: rrRes.took_ms || 0,
-    };
-}
-
 // ---- 100%-Coverage Character Timeline (Entity Chronology, zero slicing) ----
+
+export function expandCharacterTerms(rawCharacter, aliases = []) {
+    const q = String(rawCharacter || '').trim();
+    if (!q) return [];
+    const ql = q.toLowerCase();
+    const termSet = new Set([q]);
+    const list = Array.isArray(aliases) ? aliases : [];
+    let exactHit = false;
+    for (const g of list) {
+        if (!Array.isArray(g)) continue;
+        if (g.some((a) => String(a || '').trim().toLowerCase() === ql)) {
+            exactHit = true;
+            for (const a of g) {
+                const s = String(a || '').trim();
+                if (s) termSet.add(s);
+            }
+        }
+    }
+    // Fallback to substring match only when no exact alias group matched, ignoring 1-char codes (e.g. "M", "K")
+    if (!exactHit) {
+        for (const g of list) {
+            if (!Array.isArray(g)) continue;
+            const hit = g.some((a) => {
+                const al = String(a || '').trim().toLowerCase();
+                return al.length >= 2 && ql.includes(al);
+            });
+            if (hit) {
+                for (const a of g) {
+                    const s = String(a || '').trim();
+                    if (s) termSet.add(s);
+                }
+            }
+        }
+    }
+    return [...termSet];
+}
+
+function compileTermRegexes(terms) {
+    return terms.map((t) => {
+        const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return /^[A-Za-z0-9_-]+$/.test(t)
+            ? new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'i')
+            : new RegExp(esc, 'i');
+    });
+}
+
+/**
+ * Deterministic scene-level (±1 neighbor) hard-pruning by character presence (0 LLM cost).
+ * Eliminates arcs and unrelated scenes within large arcs where requested characters never appear.
+ * For multiple characters, intersects arcs first (keeping matched scenes ±1), falling back to union.
+ */
+export function filterArcsByCharacters(visibleArcs = [], characters = [], aliases = []) {
+    const names = (Array.isArray(characters) ? characters : [characters])
+        .map((x) => String(x || '').trim())
+        .filter(Boolean);
+    if (!names.length || !Array.isArray(visibleArcs) || !visibleArcs.length) {
+        return { matchedArcs: visibleArcs, mode: 'none', names: [], totalArcs: visibleArcs.length, matchedCount: visibleArcs.length };
+    }
+    const perCharHits = names.map((name) => {
+        const terms = expandCharacterTerms(name, aliases);
+        const regexes = compileTermRegexes(terms);
+        const hitStr = (s) => Boolean(s) && regexes.some((re) => re.test(String(s)));
+        const hitArr = (arr) => Array.isArray(arr) && arr.some((x) => hitStr(x));
+        const arcSceneMap = new Map(); // arcIdx -> Set<sceneIdx> (or null if arc-level-only hit)
+        for (let i = 0; i < visibleArcs.length; i++) {
+            const { arc, scenes } = visibleArcs[i];
+            const list = Array.isArray(scenes) ? scenes : [];
+            const directIdx = new Set();
+            for (let j = 0; j < list.length; j++) {
+                const sc = list[j];
+                if (hitArr(sc?.characters) || hitStr(sc?.title) || hitStr(sc?.summary)) {
+                    directIdx.add(j);
+                }
+            }
+            if (directIdx.size > 0) {
+                arcSceneMap.set(i, directIdx);
+            } else if (hitArr(arc?.characters) || hitStr(arc?.title)) {
+                arcSceneMap.set(i, null);
+            }
+        }
+        return arcSceneMap;
+    });
+
+    const buildPrunedEntries = (arcIndices) => {
+        const out = [];
+        for (const i of arcIndices) {
+            const { arc, scenes } = visibleArcs[i];
+            const list = Array.isArray(scenes) ? scenes : [];
+            if (!list.length) continue;
+            const keepIdx = new Set();
+            let hasDirect = false;
+            for (const m of perCharHits) {
+                if (!m.has(i)) continue;
+                const sSet = m.get(i);
+                if (sSet && sSet.size > 0) {
+                    hasDirect = true;
+                    for (const j of sSet) {
+                        if (j > 0) keepIdx.add(j - 1);
+                        keepIdx.add(j);
+                        if (j + 1 < list.length) keepIdx.add(j + 1);
+                    }
+                }
+            }
+            const prunedScenes = hasDirect
+                ? list.filter((_, j) => keepIdx.has(j))
+                : (list.length <= 4 ? list : list.slice(0, 2));
+            if (prunedScenes.length) out.push({ arc, scenes: prunedScenes });
+        }
+        return out;
+    };
+
+    if (perCharHits.length === 1) {
+        const matched = buildPrunedEntries([...perCharHits[0].keys()]);
+        return { matchedArcs: matched, mode: 'single', names, totalArcs: visibleArcs.length, matchedCount: matched.length };
+    }
+    const interIdx = [];
+    for (const i of perCharHits[0].keys()) {
+        if (perCharHits.every((m) => m.has(i))) interIdx.push(i);
+    }
+    if (interIdx.length) {
+        const matched = buildPrunedEntries(interIdx);
+        return { matchedArcs: matched, mode: 'intersection', names, totalArcs: visibleArcs.length, matchedCount: matched.length };
+    }
+    const unionIdx = new Set();
+    for (const m of perCharHits) {
+        for (const i of m.keys()) unionIdx.add(i);
+    }
+    const matched = buildPrunedEntries([...unionIdx].sort((a, b) => a - b));
+    return { matchedArcs: matched, mode: 'union', names, totalArcs: visibleArcs.length, matchedCount: matched.length };
+}
 
 export function buildCharacterTimeline(
     rawCharacter,
@@ -1799,24 +1762,9 @@ export function buildCharacterTimeline(
         return { text: '未指定角色或书库为空。', totalArcs: 0, totalScenes: 0, aliasesUsed: [], arcIds: [], nodeIds: [], took_ms: 0 };
     }
 
-    // Expand character name via corpus alias table
-    const ql = q.toLowerCase();
-    const termSet = new Set([q]);
-    for (const g of Array.isArray(aliases) ? aliases : []) {
-        if (Array.isArray(g) && g.some((a) => String(a || '').toLowerCase() === ql || ql.includes(String(a || '').toLowerCase()))) {
-            for (const a of g) {
-                const s = String(a || '').trim();
-                if (s) termSet.add(s);
-            }
-        }
-    }
-    const terms = [...termSet];
-    const termRegexes = terms.map((t) => {
-        const esc = t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-        return /^[A-Za-z0-9_-]+$/.test(t)
-            ? new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'i')
-            : new RegExp(esc, 'i');
-    });
+    // Expand character name via corpus alias table (exact-match first to prevent 1-char bleed)
+    const terms = expandCharacterTerms(q, aliases);
+    const termRegexes = compileTermRegexes(terms);
     const catFilter = String(category || '').trim();
 
     const matchesStr = (s) => {
