@@ -775,7 +775,7 @@ export async function runSemanticWorldbookSearch({
         config.vibeFloor ?? '',
         config.rerankThreshold ?? '',
     ].join('|');
-    const fullCacheKey = `${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${activeEntries.length}|${[...mutedSet].sort().join(',')}`;
+    const fullCacheKey = `${String(context.chatId || '')}|${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${entries.length}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
     if (!config.bypassCache && swipeCache.has(fullCacheKey)) {

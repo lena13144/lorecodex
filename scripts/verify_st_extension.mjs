@@ -336,8 +336,17 @@ export async function testStExtension() {
       await run([u]);
       assert.strictEqual(lc.payloads.length, 1, 'reuseOnReroll=false searches every time');
       settings.reuseOnReroll = true;
-      // A failed search leaves nothing to reuse.
+      // A skipped (no-hit) retrieval should also be reused on reroll instead of searching again.
       const okResult = lc.searchResult;
+      lc.searchResult = () => ({ skip: true, reason: '无相关条目', took_ms: 1, turns: 1, scenes: [], chunks: [], outlines: [] });
+      const s = userMsg('今天天气真不错');
+      await run([s]);
+      assert.strictEqual(lc.payloads.length, 1, 'initial skip searches once');
+      await run([s, aiMsg('是啊')], 'swipe');
+      assert.strictEqual(lc.payloads.length, 0, 'reroll after a skipped retrieval must reuse the skip instead of searching again');
+      assert(lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text === ''), 'reused skip keeps injection cleared');
+      lc.searchResult = okResult;
+      // A failed search leaves nothing to reuse.
       lc.searchResult = () => { throw new Error('boom'); };
       const v = userMsg('失败之后再重roll');
       await run([v]);
@@ -363,6 +372,35 @@ export async function testStExtension() {
       const lsSnap = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
       assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
       assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
+
+      // 10a) LoreSense swipe cache must hit even when ctx.chat still holds the AI reply being swiped AND entry has sticky/cooldown.
+      lc.worldbooks = {
+        demo_wb: {
+          entries: {
+            '0': { uid: 0, comment: '霜鸣刃', key: ['霜鸣刃'], content: '寒铁锻造的长剑，能斩断以太屏障。', constant: false, disable: false, order: 100, sticky: 2, cooldown: 2 },
+          },
+        },
+      };
+      const lsUser = userMsg('再试一次拔出霜鸣刃！');
+      await run([lsUser], 'normal');
+      const lsSnapFirst = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapFirst && !lsSnapFirst.reused && lsSnapFirst.selected.length === 1, 'first LoreSense turn must not be marked reused');
+      // Simulate real ST swipe: ctx.chat still has the old AI reply at tail while interceptor `chat` has popped it.
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+      lc.context.chat = [lsUser, aiMsg('第一次生成的回复，准备向右滑重roll')];
+      await interceptor([lsUser], 8192, () => {}, 'swipe');
+      const lsSnapSwipe = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapSwipe && lsSnapSwipe.reused === true && lsSnapSwipe.selected.length === 1, 'LoreSense swipe with trailing AI reply in ctx.chat and sticky/cooldown must reuse cache');
+      // Also verify reuseOnReroll=false bypasses LoreSense swipe cache.
+      settings.reuseOnReroll = false;
+      lc.prompts.length = 0;
+      lc.payloads.length = 0;
+      lc.context.chat = [lsUser, aiMsg('第二次生成的回复')];
+      await interceptor([lsUser], 8192, () => {}, 'swipe');
+      const lsSnapNoReuse = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapNoReuse && lsSnapNoReuse.reused === false, 'reuseOnReroll=false must bypass LoreSense swipe cache');
+      settings.reuseOnReroll = true;
 
       // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
       const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);

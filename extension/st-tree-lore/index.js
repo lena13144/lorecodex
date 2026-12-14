@@ -130,6 +130,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         (cfg.corpus || serverDefaultCorpus || '').trim(),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
+        cfg.chatBase || '',
         cfg.chatModel || '',
         cfg.rerankModel || '',
         cfg.rerankBase || '',
@@ -139,6 +140,7 @@ function retrievalCacheKey(cfg, ctx, msgs) {
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
+        Math.max(1, Number(cfg.recentTurns) || 5),
         cfg.pov || '',
         cfg.customXmlTag || '',
         cfg.customHeader || '',
@@ -851,7 +853,7 @@ function renderLastPreview(cfg) {
     const lmMatched = Array.isArray(lm.matched) ? lm.matched : [];
     const lmSaved = lm.saved || null;
     const statusPill = snap.skip
-        ? `<span class="lorecodex-pill skip">跳过注入</span>`
+        ? `<span class="lorecodex-pill skip">跳过注入</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`
         : `<span class="lorecodex-pill ok">命中 ${snap.scenes.length} 幕${snap.outlines?.length ? ` · ${snap.outlines.length}大纲` : ''}</span>${snap.reused ? '<span class="lorecodex-pill" title="用户消息未变，沿用上次检索结果">复用</span>' : ''}`;
     const memPill = lmMatched.length
         ? `<span class="lorecodex-pill accent" title="司书笺语直达索引命中">笺语×${lmMatched.length}</span>`
@@ -1004,6 +1006,7 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             outlines: [],
         };
         renderLastPreview(cfg);
+        lastRetrievalCache = cacheKey ? { key: cacheKey, promptText: '', skip: true, snapshot: lastInjectionSnapshot } : null;
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
         clear();
         return;
@@ -1126,7 +1129,11 @@ async function runLoreRetrieval(chat) {
             // 用户消息没变（重roll、继续、删掉回复后重发）：沿用上次注入，不再调用旁路模型。
             lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true };
             renderLastPreview(cfg);
-            setExtensionPrompt(PROMPT_TAG, lastRetrievalCache.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
+            if (lastRetrievalCache.skip || !lastRetrievalCache.promptText) {
+                clear();
+            } else {
+                setExtensionPrompt(PROMPT_TAG, lastRetrievalCache.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
+            }
             console.log('[LoreCodex] Reused the previous retrieval (same user message)');
             return;
         }
@@ -1355,7 +1362,23 @@ async function loadActiveStWorldbookEntries(ctx) {
     return entries;
 }
 
-async function runLoreSenseWorldbook(chat) {
+function resolveRawMessagesForTurn(ctx, chat, type) {
+    const raw = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+    // Swipe/regenerate: ST's interceptor `chat` already excludes the AI reply being replaced,
+    // while `ctx.chat` still holds it at the tail. Trim to match the pre-reply turn so swipe cache hits.
+    if (Array.isArray(ctx?.chat) && ctx.chat.length && Array.isArray(chat) && chat.length > 0 && chat.length < ctx.chat.length) {
+        return ctx.chat.slice(0, chat.length);
+    }
+    if ((type === 'swipe' || type === 'regenerate') && raw.length > 1) {
+        const tail = raw[raw.length - 1];
+        if (tail && !tail.is_user && !tail.is_system) {
+            return raw.slice(0, -1);
+        }
+    }
+    return raw;
+}
+
+async function runLoreSenseWorldbook(chat, type = 'normal') {
     const cfg = getSettings();
     if (!cfg.loreSenseEnabled) {
         clearLoreSenseInjection();
@@ -1376,7 +1399,7 @@ async function runLoreSenseWorldbook(chat) {
 
         const stateKey = `loresense_state:${chatId}`;
         const runtimeState = await idbGetMeta(stateKey, {});
-        const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+        const msgs = resolveRawMessagesForTurn(ctx, chat, type);
 
         const result = await runSemanticWorldbookSearch({
             entries,
@@ -1385,6 +1408,7 @@ async function runLoreSenseWorldbook(chat) {
             config: {
                 mode: cfg.loreSenseMode || 'auto',
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
+                bypassCache: cfg.reuseOnReroll === false,
                 rerankBase: cfg.rerankBase || '',
                 rerankKey: cfg.rerankKey || '',
                 rerankModel: cfg.rerankModel || '',
@@ -1495,7 +1519,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
     if (type === 'quiet') return;
     await Promise.allSettled([
         runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
-        runLoreSenseWorldbook(chat),
+        runLoreSenseWorldbook(chat, type),
     ]);
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
@@ -2309,7 +2333,6 @@ jQuery(async () => {
                 if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
             }
         }
-        lastRetrievalCache = null;
         saveSettingsDebounced();
         renderConnStatus(ok);
         renderCorpusDropdown();

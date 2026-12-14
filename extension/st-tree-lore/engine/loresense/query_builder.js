@@ -268,7 +268,6 @@ export function buildRpQuery(
         c: ctx.charName,
         u: ctx.userName,
         s: resolvedSceneNote,
-        st: cleanStickyTitles,
         m: semMessages.map((m) => [m.isUser ? 1 : 0, m.speaker, m.text]),
     });
     const cacheKey = `lsq_${fnv1a64Hex(cachePayload)}`;
