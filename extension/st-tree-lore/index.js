@@ -1409,9 +1409,6 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
                 mode: cfg.loreSenseMode || 'auto',
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
                 bypassCache: cfg.reuseOnReroll === false,
-                rerankBase: cfg.rerankBase || '',
-                rerankKey: cfg.rerankKey || '',
-                rerankModel: cfg.rerankModel || '',
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
                 decisionModel: cfg.decisionModel || '',
@@ -1577,7 +1574,8 @@ jQuery(async () => {
     const syncUiFromCfg = () => {
         $('#lorecodex_enabled').prop('checked', Boolean(cfg.enabled));
         $('#lorecodex_loresense_enabled').prop('checked', Boolean(cfg.loreSenseEnabled));
-        $('#lorecodex_loresense_mode').val(cfg.loreSenseMode || 'auto');
+        const validLsModes = new Set(['auto', 'decision', 'local']);
+        $('#lorecodex_loresense_mode').val(validLsModes.has(cfg.loreSenseMode) ? cfg.loreSenseMode : 'auto');
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
         $('#lorecodex_corpus').val(cfg.corpus || '');
@@ -1984,8 +1982,6 @@ jQuery(async () => {
                         <select id="lorecodex_loresense_mode" class="text_pole" style="flex:1;min-width:0;">
                             <option value="auto">自动（优先 Decision）</option>
                             <option value="decision">纯 Decision（推荐）</option>
-                            <option value="hybrid">Hybrid（超大书库粗筛）</option>
-                            <option value="rerank">仅 Rerank</option>
                             <option value="local">纯本地（零 API）</option>
                         </select>
                         <button type="button" id="lorecodex_loresense_build_skill" class="lorecodex-ghost-btn sm" title="用旁路 LLM 为当前激活的世界书批量生成并缓存 Skill 摘要与触发时机（增量跳过已有条目，不改写原世界书文件）">建 Skill</button>

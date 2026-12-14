@@ -2,11 +2,11 @@
  * LoreSense - Zero-Vector Full-Catalog Semantic Worldbook Retrieval Engine
  *
  * Design pillars:
- * 1. Never gate semantic models behind keywords: in rerank / decision / hybrid modes,
- *    EVERY active green-dot entry is evaluated semantically. Keywords act as boost, never gatekeeper.
+ * 1. Never gate semantic models behind keywords: in decision mode,
+ *    EVERY active green-dot entry is evaluated semantically. Keywords act as boost & explicit floor, never gatekeeper.
  * 2. Never truncate individual entry bodies; no artificial small entry count cap.
- * 3. Optional 1-shot lightweight LLM intent rewrite before semantic sweep; otherwise pure 0-LLM.
- * 4. Hard timeout circuit breaker (default 2500ms) -> silent local fallback; 0ms Swipe cache.
+ * 3. Pure Decision full-catalog gating + zero-dependency local fallback (keyword / sticky / 2-hop / BM25F).
+ * 4. Hard timeout circuit breaker (default 8000ms) -> silent local fallback; 0ms Swipe cache.
  */
 
 import {
@@ -45,8 +45,6 @@ function normalizeCustomHeaders(input) {
     return out;
 }
 
-const RERANK_CHUNK_SIZE = 30;
-const RERANK_DEFAULT_QUERY_MAX_CHARS = 500;
 function isSplittableLimitError(err) {
     const st = Number(err?.status || 0);
     const msg = String(err?.message || '');
@@ -84,15 +82,17 @@ const DEFAULT_TIMEOUT_MS = 8000;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
+const DEFAULT_DECISION_THRESHOLD = 0.30;
+const DEFAULT_SCAN_DEPTH = 4;
 
 const DECISION_REL_CRITERIA = ['无关', '边缘提及', '相关', '核心必备'];
 const DECISION_VIBE_CRITERIA = {
-    true: '情绪氛围契合当前对话基调，自然不出戏',
-    false: '氛围违和、过重/沉重黑历史打断日常，会出戏',
+    true: '氛围自然，或属于中性世界观/人物/地点/物品/规则设定，注入不会破坏当前对话基调',
+    false: '明显氛围违和（如在轻松日常闲聊中强行插入极度沉重/血腥/黑历史创伤导致出戏）',
 };
 const DECISION_NEED_CRITERIA = {
-    true: '当前剧情满足触发时机，或主模型下一轮回复需要/能自然用到此设定以保持人设与世界观一致',
-    false: '与当前情节无关的背景噪音，当前无需注入',
+    true: '当前剧情涉及此主题、满足触发时机，或主模型参考此设定能让回复更贴合人设与世界观',
+    false: '与当前对话和场景完全无关的背景噪音，无需注入',
 };
 
 /** @type {Map<string, { ts: number, result: object }>} */
@@ -249,89 +249,6 @@ export function computeBm25Scores(entries = [], queryText = '') {
         scores.set(docs[i].id, maxRaw > 0 ? Number((rawScores[i] / maxRaw).toFixed(4)) : 0);
     }
     return scores;
-}
-
-function resolveRerankEndpoint(rawBase) {
-    const clean = String(rawBase || '')
-        .trim()
-        .replace(/\/+$/, '')
-        .replace(/\/(?:chat\/completions|models)$/i, '')
-        .replace(/\/+$/, '');
-    if (!clean) return '';
-    return /\/rerank$/i.test(clean) ? clean : `${clean}/rerank`;
-}
-
-/**
- * Standard Cross-Encoder `/rerank` API call (SiliconFlow / Cohere / Jina / BGE / Qwen3-Reranker).
- */
-export async function requestRerankApi(
-    query,
-    documents,
-    rerankCfg = {},
-    { signal = null, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = fetch } = {}
-) {
-    const q = sanitizeSurrogates(String(query || '')).trim();
-    const docs = Array.isArray(documents)
-        ? documents.map((d) => sanitizeSurrogates(String(d ?? '')).trim())
-        : [];
-    if (!q || docs.length === 0) return [];
-
-    const endpoint = resolveRerankEndpoint(rerankCfg.baseUrl || rerankCfg.apiUrl || rerankCfg.rerankBase || rerankCfg.endpoint);
-    const apiKey = String(rerankCfg.apiKey || rerankCfg.rerankKey || '').trim();
-    const model = String(rerankCfg.model || rerankCfg.rerankModel || '').trim();
-    const runnerFetch = rerankCfg.fetchImpl || fetchImpl;
-
-    if (!endpoint || !model || typeof runnerFetch !== 'function') {
-        throw new Error('Rerank API 未配置完整（需要 baseUrl 与 model）');
-    }
-
-    const { signal: mergedSignal, cleanup } = createTimeoutAbort(signal, timeoutMs);
-    try {
-        const headers = {
-            'Content-Type': 'application/json',
-            ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-            ...normalizeCustomHeaders(rerankCfg.headers),
-        };
-        const res = await runnerFetch(endpoint, {
-            method: 'POST',
-            headers,
-            body: JSON.stringify({
-                model,
-                query: q,
-                documents: docs,
-                return_documents: false,
-            }),
-            signal: mergedSignal,
-        });
-        if (!res.ok) {
-            const errTxt = await res.text().catch(() => '');
-            throw new Error(`Rerank HTTP ${res.status}: ${errTxt.slice(0, 140)}`);
-        }
-        const payload = await res.json();
-        const rawList = Array.isArray(payload?.results)
-            ? payload.results
-            : Array.isArray(payload?.data?.results)
-                ? payload.data.results
-                : Array.isArray(payload?.data)
-                    ? payload.data
-                    : [];
-
-        const out = [];
-        for (let i = 0; i < rawList.length; i++) {
-            const it = rawList[i];
-            if (!it || typeof it !== 'object') continue;
-            const idx = Number.isFinite(Number(it.index ?? it.document_index ?? it.documentIndex))
-                ? Math.floor(Number(it.index ?? it.document_index ?? it.documentIndex))
-                : i;
-            const score = Number(it.relevance_score ?? it.relevanceScore ?? it.score ?? it.rerank_score);
-            if (idx >= 0 && idx < docs.length && Number.isFinite(score)) {
-                out.push({ index: idx, relevanceScore: score });
-            }
-        }
-        return out;
-    } finally {
-        cleanup();
-    }
 }
 
 function isSystemOneProtocol(base = '', model = '') {
@@ -533,59 +450,11 @@ export async function requestDecisionApi(
 
 function resolveEffectiveMode(config = {}) {
     const raw = String(config.mode || 'auto').trim().toLowerCase();
-    const hasRerank = Boolean((config.rerankBase || config.rerankApiUrl) && (config.rerankModel || config.rerankApiKey || config.rerankKey));
     const hasDecision = Boolean(parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0 || (config.decisionBase || config.decisionApiUrl));
 
     if (raw === 'local') return 'local';
-    if (raw === 'rerank') return hasRerank ? 'rerank' : 'local';
-    if (raw === 'decision') return hasDecision ? 'decision' : 'local';
-    if (raw === 'hybrid') {
-        if (hasRerank && hasDecision) return 'hybrid';
-        if (hasDecision) return 'decision';
-        if (hasRerank) return 'rerank';
-        return 'local';
-    }
-    // 'auto' or 'zero_llm': prefer full-catalog Decision over Rerank pre-filter when configured
     if (hasDecision) return 'decision';
-    if (hasRerank) return 'rerank';
     return 'local';
-}
-
-function buildRerankQuery(queryBundle, semanticQuery, { maxChars = RERANK_DEFAULT_QUERY_MAX_CHARS } = {}) {
-    const base = String(semanticQuery || '').trim();
-    if (!Number.isFinite(maxChars) || maxChars <= 0 || base.length <= maxChars) return base;
-
-    // Cross-encoder rerankers (e.g. bge-reranker-v2-m3 512 tokens) concatenate query + document.
-    // Prioritize latest user input + entities + tail of recent dialogue so long AI prose cannot crowd out the user turn.
-    const latest = String(queryBundle?.latestUserText || '').replace(/\s+/g, ' ').trim();
-    const entities = Array.isArray(queryBundle?.mentionedEntities) ? queryBundle.mentionedEntities : [];
-    const header = entities.length ? `[提及实体] ${entities.slice(0, 12).join('、')}\n` : '';
-    const userPart = latest ? `[本轮输入] ${latest}` : '';
-    const fixedLen = header.length + userPart.length;
-
-    if (fixedLen >= maxChars) {
-        return (header + userPart).slice(0, maxChars);
-    }
-    const tailBudget = maxChars - fixedLen - 12;
-    if (tailBudget >= 60) {
-        const recent = String(queryBundle?.qLex || base).replace(/\s+/g, ' ').trim();
-        const tail = recent.length > tailBudget ? `…${recent.slice(-tailBudget)}` : recent;
-        return `${header}[近期上下文] ${tail}\n${userPart}`.trim();
-    }
-    return `${header}${userPart}`.trim();
-}
-
-/**
- * Stratified round-robin chunking to avoid topical cluster bias across Rerank chunks.
- */
-function stratifiedChunk(items, chunkSize = RERANK_CHUNK_SIZE) {
-    if (items.length <= chunkSize) return [items];
-    const numChunks = Math.ceil(items.length / chunkSize);
-    const buckets = Array.from({ length: numChunks }, () => []);
-    for (let i = 0; i < items.length; i++) {
-        buckets[i % numChunks].push(items[i]);
-    }
-    return buckets.filter((b) => b.length > 0);
 }
 
 function clamp01(val, fallback) {
@@ -687,13 +556,11 @@ export async function runSemanticWorldbookSearch({
     const aliases = config.aliases || context.aliases || {};
     const lim = config.retrievalLimits && typeof config.retrievalLimits === 'object' ? config.retrievalLimits : {};
     const timeoutMs = Math.max(200, Number(config.timeoutMs) || DEFAULT_TIMEOUT_MS);
-    const vibeFloor = Number.isFinite(Number(config.vibeFloor)) ? Number(config.vibeFloor) : DEFAULT_VIBE_FLOOR;
-    const chunkSize = resolveOptionalLimit(lim.rerankChunkSize ?? config.rerankChunkSize ?? config.chunkSize, RERANK_CHUNK_SIZE);
+    const vibeFloor = Number.isFinite(Number(config.vibeFloor)) ? Math.max(0, Math.min(1, Number(config.vibeFloor))) : DEFAULT_VIBE_FLOOR;
+    const decisionThreshold = Number.isFinite(Number(config.decisionThreshold)) ? Math.max(0, Math.min(1, Number(config.decisionThreshold))) : DEFAULT_DECISION_THRESHOLD;
     const scanCardMaxChars = resolveOptionalLimit(lim.scanCardMaxChars ?? config.scanCardMaxChars, 2000);
-    const rerankQueryMaxChars = resolveOptionalLimit(lim.rerankQueryMaxChars ?? config.rerankQueryMaxChars, RERANK_DEFAULT_QUERY_MAX_CHARS);
     const turnMaxChars = resolveOptionalLimit(lim.turnMaxChars ?? config.turnMaxChars, Infinity);
     const decisionMaxQuestions = resolveOptionalLimit(lim.decisionBatchSize ?? config.decisionBatchSize, Infinity);
-    const hybridDecisionCap = resolveOptionalLimit(lim.hybridDecisionCap ?? config.hybridDecisionCap, Infinity);
     const linkMaxSeeds = resolveOptionalLimit(lim.linkMaxSeeds ?? config.linkMaxSeeds, 24);
     const linkMaxEdges = resolveOptionalLimit(lim.linkMaxEdgesPerNode ?? config.linkMaxEdgesPerNode, 12);
 
@@ -760,7 +627,7 @@ export async function runSemanticWorldbookSearch({
         sceneNote,
         stickyTitles,
         aliases,
-        scanDepth: Number(config.scanDepth) || 2,
+        scanDepth: Number(config.scanDepth) || DEFAULT_SCAN_DEPTH,
         turnMaxChars,
         stripTags: config.stripTags || '',
         reasoningDelims: config.reasoningDelims || null,
@@ -770,10 +637,8 @@ export async function runSemanticWorldbookSearch({
     const cfgSig = [
         config.decisionModel || '',
         config.decisionBase || config.decisionApiUrl || '',
-        config.rerankModel || '',
-        config.rerankBase || config.rerankApiUrl || '',
         config.vibeFloor ?? '',
-        config.rerankThreshold ?? '',
+        config.decisionThreshold ?? '',
     ].join('|');
     const fullCacheKey = `${String(context.chatId || '')}|${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${entries.length}|${[...mutedSet].sort().join(',')}`;
 
@@ -835,47 +700,8 @@ export async function runSemanticWorldbookSearch({
     const eligibleEntries = activeEntries.filter((e) => !excludedIds.has(e.id));
     const stickySet = new Set(activeStickyEntries.map((e) => e.id));
 
-    // Stage 1B: Full-catalog semantic sweep (EVERY eligible green-dot entry is evaluated!)
-    const rerankScoreMap = new Map();
     let modeUsed = requestedMode;
     let fallbackNote = '';
-
-    if (eligibleEntries.length > 0 && (requestedMode === 'rerank' || requestedMode === 'hybrid')) {
-        try {
-            const rerankCfg = {
-                baseUrl: config.rerankBase || config.rerankApiUrl || '',
-                apiKey: config.rerankKey || config.rerankApiKey || '',
-                model: config.rerankModel || 'bge-reranker-v2-m3',
-                headers: config.customHeaders,
-            };
-            const rerankQuery = buildRerankQuery(queryBundle, semanticQuery, {
-                maxChars: rerankQueryMaxChars,
-            });
-            const chunks = Number.isFinite(chunkSize) ? stratifiedChunk(eligibleEntries, chunkSize) : [eligibleEntries];
-            const chunkResults = await Promise.all(
-                chunks.map(async (slice) => {
-                    const docs = slice.map((e) => buildScanCardText(e, { charName, userName, maxChars: scanCardMaxChars }));
-                    const hits = await requestRerankApi(rerankQuery, docs, rerankCfg, {
-                        signal,
-                        timeoutMs,
-                        fetchImpl,
-                    });
-                    return hits.map((h) => ({ id: slice[h.index].id, score: h.relevanceScore }));
-                })
-            );
-            for (const list of chunkResults) {
-                for (const { id, score } of list) {
-                    rerankScoreMap.set(id, score);
-                }
-            }
-        } catch (err) {
-            if (signal?.aborted) throw err;
-            fallbackNote = `${formatFetchError(err, 'Rerank')}，已静默退化`;
-            modeUsed = requestedMode === 'hybrid' && (parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0 || config.decisionBase || config.decisionApiUrl)
-                ? 'decision'
-                : 'local';
-        }
-    }
 
     // Build initial scored candidate pool
     const candidateMap = new Map();
@@ -893,7 +719,6 @@ export async function runSemanticWorldbookSearch({
             title: entry.title,
             sources: [source],
             baseScore,
-            rerankScore: rerankScoreMap.get(entry.id) ?? 0,
             bm25Score: bm25Map.get(entry.id) ?? 0,
             isExplicit: Boolean(lexicalMap.get(entry.id)?.matched),
             isSticky: stickySet.has(entry.id),
@@ -904,28 +729,21 @@ export async function runSemanticWorldbookSearch({
         });
     };
 
-    const rerankThreshold = Number.isFinite(Number(config.rerankThreshold)) ? Number(config.rerankThreshold) : 0.42;
-
     for (const entry of eligibleEntries) {
         const lex = lexicalMap.get(entry.id);
         const bm25 = bm25Map.get(entry.id) ?? 0;
-        const rr = rerankScoreMap.get(entry.id) ?? 0;
 
         if (stickySet.has(entry.id)) {
-            upsertCandidate(entry, 'sticky', Math.max(0.75, rr, bm25));
+            upsertCandidate(entry, 'sticky', Math.max(0.75, bm25));
         }
         if (lex?.matched) {
-            upsertCandidate(entry, 'keyword', Math.max(0.82, rr, bm25));
+            upsertCandidate(entry, 'keyword', Math.max(0.82, bm25));
         }
-        if (rerankScoreMap.has(entry.id)) {
-            if (rr >= Math.min(0.28, rerankThreshold) || modeUsed === 'hybrid') {
-                upsertCandidate(entry, 'semantic', rr);
-            }
-        } else if (modeUsed === 'local' && bm25 >= 0.45) {
-            upsertCandidate(entry, 'bm25', bm25 * 0.78);
-        } else if (modeUsed === 'decision') {
+        if (modeUsed === 'decision') {
             // Full-catalog Decision: EVERY eligible entry enters the pool!
             upsertCandidate(entry, 'semantic', Math.max(bm25, 0.2));
+        } else if (modeUsed === 'local' && bm25 >= 0.45) {
+            upsertCandidate(entry, 'bm25', bm25 * 0.78);
         }
     }
 
@@ -936,7 +754,7 @@ export async function runSemanticWorldbookSearch({
         if (maxHops > 0) {
         const linkGraph = buildLinkGraph(eligibleEntries);
         const sortedSeeds = Array.from(candidateMap.values())
-            .filter((c) => c.isExplicit || c.isSticky || c.rerankScore >= 0.62 || c.bm25Score >= 0.72)
+            .filter((c) => c.isExplicit || c.isSticky || c.bm25Score >= 0.72)
             .sort((a, b) => b.baseScore - a.baseScore);
         const seedIds = (Number.isFinite(linkMaxSeeds) ? sortedSeeds.slice(0, linkMaxSeeds) : sortedSeeds)
             .map((c) => c.id);
@@ -971,11 +789,11 @@ export async function runSemanticWorldbookSearch({
         }
     }
 
-    // Stage 3: Decision 3-Dim Gating OR Rerank/Local Adaptive Scoring
+    // Stage 3: Decision 3-Dim Gating OR Local Fallback Scoring
     let evaluated = Array.from(candidateMap.values());
     const dropped = [];
 
-    if ((modeUsed === 'hybrid' || modeUsed === 'decision') && evaluated.length > 0) {
+    if (modeUsed === 'decision' && evaluated.length > 0) {
         const decisionCfg = {
             baseUrl: config.decisionBase || config.decisionApiUrl || '',
             apiKey: config.decisionKey || config.decisionApiKey || '',
@@ -987,13 +805,7 @@ export async function runSemanticWorldbookSearch({
             headers: config.customHeaders,
         };
 
-        // In hybrid mode, respect configurable Decision pool cap (default 40 = 1 SystemOne batch; 0 = unlimited)
-        if (modeUsed === 'hybrid' && Number.isFinite(hybridDecisionCap) && evaluated.length > hybridDecisionCap) {
-            evaluated.sort((a, b) => (b.baseScore + (b.isExplicit ? 0.2 : 0)) - (a.baseScore + (a.isExplicit ? 0.2 : 0)));
-            evaluated = evaluated.slice(0, hybridDecisionCap);
-        }
-
-        // Batch size driven by decisionBatchSize (default 256 questions -> 85 entries * 3 = 255 questions; 0 = unlimited single batch)
+        // Batch size driven by decisionBatchSize (0 / default = unlimited single batch with auto-split)
         const batchEntryCap = Number.isFinite(decisionMaxQuestions)
             ? Math.max(1, Math.floor(decisionMaxQuestions / 3))
             : Infinity;
@@ -1017,7 +829,7 @@ export async function runSemanticWorldbookSearch({
                                 `当前对话与语境：\n${semanticQuery}`,
                                 '',
                                 '规则：评估以下每条世界书是否应该注入本轮 RP：',
-                                '(1) 相关度(0-3档)；(2) 氛围是否契合当前对话、避免日常闲聊误弹黑历史出戏；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
+                                '(1) 相关度(0-3档)；(2) 氛围是否自然（中性设定默认契合，仅明显违和的沉重黑历史才判低分）；(3) 若条目带有「触发时机」，优先对照触发时机与当前剧情判断是否需要注入。',
                                 '',
                             ];
                             const qs = {};
@@ -1047,10 +859,9 @@ export async function runSemanticWorldbookSearch({
                 if (!parsed) throw new Error('Decision 响应格式无法解析');
                 batch.forEach((c, i) => {
                     const d = parsed[i];
-                    const relEff = Math.min(1.0, d.rel + (c.isExplicit ? 0.15 : 0) + (c.isSticky ? 0.1 : 0));
-                    const triggerScore = Math.pow(Math.max(0.001, relEff), 0.4)
-                        * Math.pow(Math.max(0.001, d.need), 0.35)
-                        * Math.pow(Math.max(0.001, d.vibe), 0.25);
+                    const relEff = Math.min(1.0, d.rel + (c.isExplicit ? 0.25 : 0) + (c.isSticky ? 0.15 : 0));
+                    // Smooth weighted score: vibe only gates anti-OOC veto instead of multiplying down neutral entries
+                    const triggerScore = 0.55 * relEff + 0.45 * d.need;
 
                     c.scores = {
                         rel: Number(d.rel.toFixed(3)),
@@ -1066,8 +877,9 @@ export async function runSemanticWorldbookSearch({
                         dropped.push(c);
                         return;
                     }
-                    if (triggerScore < 0.45 && !c.isSticky) {
-                        c.reason = d.reason || `综合分未过阈值 (${triggerScore.toFixed(2)})`;
+                    // Explicit keyword hit or active sticky passes unless vetoed by vibeFloor
+                    if (triggerScore < decisionThreshold && !c.isSticky && !c.isExplicit) {
+                        c.reason = d.reason || `综合分未过阈值 (${triggerScore.toFixed(2)} < ${decisionThreshold.toFixed(2)})`;
                         dropped.push(c);
                         return;
                     }
@@ -1080,43 +892,36 @@ export async function runSemanticWorldbookSearch({
             if (signal?.aborted) throw err;
             dropped.length = droppedBeforeDecision;
             fallbackNote = `${formatFetchError(err, 'Decision')}，已优雅降级`;
-            modeUsed = rerankScoreMap.size > 0 ? 'rerank' : 'local';
+            modeUsed = 'local';
         }
     }
 
-    // Rerank-only or Local scoring & Adaptive Elbow filtering
-    if (modeUsed === 'rerank' || modeUsed === 'local') {
+    // Local scoring & filtering (pure local or degraded fallback)
+    if (modeUsed === 'local') {
         const kept = [];
-        let maxScore = 0;
+        const localFloor = 0.42;
         for (const c of evaluated) {
-            const hybridScore = modeUsed === 'rerank'
-                ? 0.65 * c.rerankScore + 0.20 * c.bm25Score + 0.15 * (c.isExplicit ? 1 : 0) + (c.isSticky ? 0.12 : 0) + (c.sources.includes('two_hop') ? 0.15 : 0)
-                : Math.max(c.isExplicit ? 0.85 : 0, c.isSticky ? 0.8 : 0, c.sources.includes('two_hop') ? c.baseScore : 0, c.bm25Score * 0.78);
+            const localScore = Math.max(c.isExplicit ? 0.85 : 0, c.isSticky ? 0.8 : 0, c.sources.includes('two_hop') ? c.baseScore : 0, c.bm25Score * 0.78);
 
-            c.score = Number(Math.min(1, hybridScore).toFixed(4));
+            c.score = Number(Math.min(1, localScore).toFixed(4));
             c.scores = {
-                rel: Number((modeUsed === 'rerank' ? c.rerankScore : Math.max(c.bm25Score, c.isExplicit ? 0.9 : c.baseScore)).toFixed(3)),
+                rel: Number(Math.max(c.bm25Score, c.isExplicit ? 0.9 : c.baseScore).toFixed(3)),
                 vibe: null,
                 need: null,
                 trigger: c.score,
             };
-            if (c.score > maxScore) maxScore = c.score;
         }
 
-        const adaptiveFloor = modeUsed === 'rerank'
-            ? Math.max(rerankThreshold, maxScore - 0.32)
-            : 0.42;
-
         for (const c of evaluated) {
-            const pass = c.isSticky || c.isExplicit || c.sources.includes('two_hop') || c.score >= adaptiveFloor;
+            const pass = c.isSticky || c.isExplicit || c.sources.includes('two_hop') || c.score >= localFloor;
             if (pass) {
                 c.reason = c.provenance
                     || (c.isSticky ? '粘性延续中' : '')
                     || (c.isExplicit ? `关键词命中(${c.matchedKeys.slice(0, 3).join('/')})` : '')
-                    || (modeUsed === 'rerank' ? `语义全量命中 (${c.rerankScore.toFixed(2)})` : `BM25 命中 (${c.bm25Score.toFixed(2)})`);
+                    || `BM25 命中 (${c.bm25Score.toFixed(2)})`;
                 kept.push(c);
             } else {
-                c.reason = `未达动态阈值 (${c.score.toFixed(2)} < ${adaptiveFloor.toFixed(2)})`;
+                c.reason = `未达本地阈值 (${c.score.toFixed(2)} < ${localFloor.toFixed(2)})`;
                 dropped.push(c);
             }
         }
@@ -1216,7 +1021,6 @@ export async function runSemanticWorldbookSearch({
             skillMetaCount: activeEntries.filter((e) => Boolean(e.skillMeta)).length,
             skippedExternalCount,
             excludedCount: excludedIds.size,
-            rerankScored: rerankScoreMap.size,
             fallbackNote,
             query: queryBundle,
         },
