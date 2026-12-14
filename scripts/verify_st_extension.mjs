@@ -402,6 +402,16 @@ export async function testStExtension() {
       assert(lsSnapNoReuse && lsSnapNoReuse.reused === false, 'reuseOnReroll=false must bypass LoreSense swipe cache');
       settings.reuseOnReroll = true;
 
+      // 10a-2) Hidden leading system messages (e.g. summarized/hidden floors in long chats) must NOT cause
+      // resolveRawMessagesForTurn to slice the leading hidden floors and return "无有效对话内容".
+      const hiddenPrefix = Array.from({ length: 20 }, (_, i) => ({ is_user: i % 2 === 0, is_system: true, name: '旧楼层', mes: `已隐藏历史 ${i}` }));
+      const visibleTail = [aiMsg('前文可见回复'), userMsg('我再次握紧了霜鸣刃。')];
+      lc.context.chat = [...hiddenPrefix, ...visibleTail];
+      settings.reuseOnReroll = true;
+      await interceptor(visibleTail, 4096, () => {}, 'normal');
+      const lsSnapHidden = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
+      assert(lsSnapHidden && !lsSnapHidden.skipped && lsSnapHidden.selected.length === 1 && lsSnapHidden.selected[0].title === '霜鸣刃', 'LoreSense must read visible tail when leading chat floors are hidden (is_system=true)');
+
       // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
       const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);
       const { runSemanticWorldbookSearch } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'retrieval_engine.js')).href);

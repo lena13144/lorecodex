@@ -1363,13 +1363,18 @@ async function loadActiveStWorldbookEntries(ctx) {
 }
 
 function resolveRawMessagesForTurn(ctx, chat, type) {
-    const raw = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
-    // Swipe/regenerate: ST's interceptor `chat` already excludes the AI reply being replaced,
-    // while `ctx.chat` still holds it at the tail. Trim to match the pre-reply turn so swipe cache hits.
-    if (Array.isArray(ctx?.chat) && ctx.chat.length && Array.isArray(chat) && chat.length > 0 && chat.length < ctx.chat.length) {
-        return ctx.chat.slice(0, chat.length);
-    }
-    if ((type === 'swipe' || type === 'regenerate') && raw.length > 1) {
+    const rawCtx = Array.isArray(ctx?.chat) && ctx.chat.length
+        ? ctx.chat.filter((m) => m && !m.is_system)
+        : [];
+    const rawChat = Array.isArray(chat) ? chat.filter((m) => m && !m.is_system) : [];
+    const raw = rawCtx.length ? rawCtx : rawChat;
+    if (!raw.length) return [];
+
+    // Swipe/regenerate: ST's interceptor `chat` excludes the AI reply being replaced,
+    // while `ctx.chat` still holds it at the tail. Trim only that trailing AI reply.
+    const isSwipeTrim = (type === 'swipe' || type === 'regenerate')
+        || (rawCtx.length > 1 && rawChat.length === rawCtx.length - 1);
+    if (isSwipeTrim && raw.length > 1) {
         const tail = raw[raw.length - 1];
         if (tail && !tail.is_user && !tail.is_system) {
             return raw.slice(0, -1);
