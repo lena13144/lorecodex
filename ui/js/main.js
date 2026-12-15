@@ -163,6 +163,7 @@ async function loadCorpusIndex(cid) {
 async function setMaxOrder(val, { reloadIndex = true } = {}) {
   const n = Math.max(0, Math.floor(Number(val) || 0));
   state.maxOrder = n;
+  state.sceneCache.clear();
   $('#tocMaxOrder').value = n;
   $('#qMaxOrder').value = n;
   if (reloadIndex && state.corpusId) {

@@ -594,6 +594,21 @@ export async function testStExtension() {
       settings.loreSenseMaxChars = 16000;
       settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
+
+      // 13) Spoiler-gate tri-state handoff: null -> undefined (follow corpus default), 0 -> 0 (explicit off), positive -> number.
+      settings.maxOrder = null;
+      await run([userMsg('验证默认跟随书库防剧透')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, undefined, 'maxOrder=null must send undefined so corpus spoiler_gate.default_max_order applies');
+      settings.maxOrder = 0;
+      await run([userMsg('验证显式关闭防剧透')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, 0, 'maxOrder=0 must send 0 so /loreorder off overrides corpus default_max_order');
+      settings.maxOrder = 5;
+      await run([userMsg('验证显式防剧透上限')]);
+      assert.strictEqual(lc.payloads.length, 1);
+      assert.strictEqual(lc.payloads[0].maxOrder, 5, 'positive maxOrder must pass through intact');
+      settings.maxOrder = null;
     }
 
     console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll reuses the last retrieval; LoreSense parallel worldbook pipeline verified');

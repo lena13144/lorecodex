@@ -151,6 +151,31 @@ function filterRefsByOrder(refs, maxOrder) {
   return refs.filter((r) => isOrderAllowed(r.order, maxOrder));
 }
 
+function filterLibrarianNotesByOrder(notes, maxOrder) {
+  const list = Array.isArray(notes) ? notes : [];
+  if (maxOrder === null || maxOrder === undefined) return list;
+  const out = [];
+  for (const n of list) {
+    const rawRefs = Array.isArray(n.refs) ? n.refs : [];
+    const rawArcRefs = Array.isArray(n.arc_refs) ? n.arc_refs : [];
+    const visibleRefs = filterRefsByOrder(rawRefs, maxOrder);
+    const visibleArcRefs = filterRefsByOrder(rawArcRefs, maxOrder);
+    if ((rawRefs.length > 0 || rawArcRefs.length > 0) && visibleRefs.length === 0 && visibleArcRefs.length === 0) {
+      continue;
+    }
+    const trimmed = visibleRefs.length < rawRefs.length || visibleArcRefs.length < rawArcRefs.length;
+    out.push({
+      ...n,
+      topic: trimmed ? (visibleRefs[0]?.title || '已解锁相关线索') : n.topic,
+      summary: trimmed ? '' : n.summary,
+      triggers: trimmed ? [] : n.triggers,
+      refs: visibleRefs,
+      arc_refs: visibleArcRefs,
+    });
+  }
+  return out;
+}
+
 function matchLibrarianNotes(notes, queryText, { expandAliases = null, maxOrder = null, limit = 5 } = {}) {
   const list = Array.isArray(notes) ? notes : [];
   const rawQuery = String(queryText || '').trim();
@@ -220,9 +245,10 @@ function matchLibrarianNotes(notes, queryText, { expandAliases = null, maxOrder 
       (x.visibleRefs.length < (x.note.refs || []).length || x.visibleArcRefs.length < (x.note.arc_refs || []).length);
     return {
       ...x.note,
-      // Redact both topic and summary when future refs were trimmed so mixed notes never leak spoiler titles.
+      // Redact topic, summary, and triggers when future refs were trimmed so mixed notes never leak spoiler clues.
       topic: trimmed ? (x.visibleRefs[0]?.title || '已解锁相关线索') : x.note.topic,
       summary: trimmed ? '' : x.note.summary,
+      triggers: trimmed ? [] : x.note.triggers,
       refs: x.visibleRefs,
       arc_refs: x.visibleArcRefs,
       _score: x.score,
@@ -246,7 +272,7 @@ function matchLibrarianNotes(notes, queryText, { expandAliases = null, maxOrder 
           hasGate &&
           (visibleRefs.length < (target.refs || []).length || visibleArcRefs.length < (target.arc_refs || []).length);
         linkedCandidates.push({
-          note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '' } : target,
+          note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '', triggers: [] } : target,
           visibleRefs,
           visibleArcRefs,
           weight,
@@ -529,6 +555,7 @@ module.exports = {
   MEMORY_FILENAME,
   normalizeNote,
   normalizeMemoryList,
+  filterLibrarianNotesByOrder,
   matchLibrarianNotes,
   formatLibrarianHints,
   deriveNoteFromSearch,

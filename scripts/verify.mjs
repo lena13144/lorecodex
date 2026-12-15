@@ -1132,6 +1132,7 @@ async function testLibrarianMemory() {
     ['0001'],
     'Spoiler ref (order=5) must be filtered out under maxOrder=3'
   );
+  assert.deepStrictEqual(hitGated[0].triggers, [], 'Mixed note triggers must be redacted under maxOrder=3');
 
   // Spoiler-only note must be completely hidden when maxOrder < min ref order
   const spoilerOnly = lm.recordLibrarianNote(notes, {
@@ -1142,6 +1143,14 @@ async function testLibrarianMemory() {
   }).notes;
   const hiddenHits = lm.matchLibrarianNotes(spoilerOnly, '苍穹之心是什么', { maxOrder: 3 });
   assert.strictEqual(hiddenHits.length, 0, 'Note with only future refs must be hidden under maxOrder=3');
+
+  // Unqueried list spoiler-gate helper must hide future-only notes and redact mixed notes
+  const listedGated = lm.filterLibrarianNotesByOrder(spoilerOnly, 3);
+  assert.strictEqual(listedGated.length, 1, 'filterLibrarianNotesByOrder must hide future-only notes');
+  assert.deepStrictEqual(listedGated[0].refs.map((r) => r.node_id), ['0001'], 'filterLibrarianNotesByOrder must filter future refs');
+  assert.strictEqual(listedGated[0].summary, '', 'filterLibrarianNotesByOrder must redact mixed note summary');
+  assert.deepStrictEqual(listedGated[0].triggers, [], 'filterLibrarianNotesByOrder must redact mixed note triggers');
+  assert.strictEqual(listedGated[0].topic, '第一章', 'filterLibrarianNotesByOrder must redact mixed note topic');
 
   // Growth/merge: overlapping refs should merge triggers and increment hits
   const r2 = lm.recordLibrarianNote(
@@ -1327,15 +1336,29 @@ async function testLibrarianMemory() {
         topic: '灰烬星港零号档案',
         triggers: ['灰烬星港', 'Zero-7'],
         summary: '验证用管理员直达索引。',
-        refs: [{ node_id: '0001', arc_id: 'arc_1', title: '第1章', order: 1 }],
+        refs: [
+          { node_id: '0001', arc_id: 'arc_1', title: '第1章', order: 1 },
+          { node_id: '0006', arc_id: 'arc_6', title: '第6章', order: 6 },
+        ],
       },
     });
     assert.strictEqual(up.status, 200);
     assert(up.data.notes.some((n) => n.id === 'mem_verify_demo'), 'Upserted note must persist');
 
-    const lk = await postJson('/corpora/demo-chronicles/memory', { action: 'toggle_lock', id: 'mem_verify_demo', locked: true });
+    const getGated = await getJson('/corpora/demo-chronicles/memory?maxOrder=3');
+    assert.strictEqual(getGated.status, 200);
+    const gatedDemo = getGated.data.notes.find((n) => n.id === 'mem_verify_demo');
+    assert(gatedDemo, 'Mixed note must remain listed under maxOrder=3 with visible ref');
+    assert.deepStrictEqual(gatedDemo.refs.map((r) => r.node_id), ['0001'], 'GET /memory?maxOrder=3 must filter future refs');
+    assert.strictEqual(gatedDemo.summary, '', 'GET /memory?maxOrder=3 must redact mixed note summary');
+    assert.deepStrictEqual(gatedDemo.triggers, [], 'GET /memory?maxOrder=3 must redact mixed note triggers');
+
+    const lk = await postJson('/corpora/demo-chronicles/memory?maxOrder=3', { action: 'toggle_lock', id: 'mem_verify_demo', locked: true });
     assert.strictEqual(lk.status, 200);
-    assert.strictEqual(lk.data.notes.find((n) => n.id === 'mem_verify_demo')?.locked, true);
+    const lkDemo = lk.data.notes.find((n) => n.id === 'mem_verify_demo');
+    assert.strictEqual(lkDemo?.locked, true);
+    assert.deepStrictEqual(lkDemo?.refs.map((r) => r.node_id), ['0001'], 'POST /memory?maxOrder=3 must filter future refs');
+    assert.strictEqual(lkDemo?.summary, '', 'POST /memory?maxOrder=3 must redact mixed note summary');
 
     const clr = await postJson('/corpora/demo-chronicles/memory', { action: 'clear', includeLocked: false });
     assert.strictEqual(clr.status, 200);
@@ -1354,6 +1377,48 @@ async function testLibrarianMemory() {
 
   // 3. Browser engine end-to-end growth loop with mocked fetch (zero network cost)
   const { pathToFileURL } = await import('url');
+  const promptsMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'prompts.js')).href);
+  const lowCostGatedPrompt = promptsMod.buildLowCostSystemPrompt({
+    corpusConfig: { name: '星港编年史', spoiler_gate: { order_label: '章节进度' } },
+    maxOrder: 3,
+  });
+  assert(lowCostGatedPrompt.includes('防剧透锁定') && lowCostGatedPrompt.includes('<= 3'), 'buildLowCostSystemPrompt must include spoiler lock when maxOrder is set');
+  const treeAgentMod = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'tree_agent.js')).href);
+  let fallbackSeenMaxOrder = null;
+  const fallbackAgent = treeAgentMod.createTreeAgentCore(
+    {
+      id: 'demo-chronicles',
+      config: JSON.parse(fs.readFileSync(path.join(ROOT, 'corpora', 'demo-chronicles', 'corpus.json'), 'utf8')),
+      indexData: JSON.parse(fs.readFileSync(path.join(ROOT, 'corpora', 'demo-chronicles', 'tree_index.json'), 'utf8')),
+      textsData: JSON.parse(fs.readFileSync(path.join(ROOT, 'corpora', 'demo-chronicles', 'tree_texts.json'), 'utf8')),
+      librarianMemory: [],
+    },
+    {
+      fallbackSearchFn: async (_q, _cfg, opts) => {
+        fallbackSeenMaxOrder = opts?.maxOrder ?? null;
+        return [
+          { id: 'c_early', order: 1, text: 'early clue' },
+          { id: 'c_future', order: 6, text: 'future spoiler' },
+        ];
+      },
+    }
+  );
+  const savedFetchForFallback = globalThis.fetch;
+  let fbStep = 0;
+  try {
+    globalThis.fetch = async () => {
+      fbStep += 1;
+      const msg = fbStep === 1
+        ? { role: 'assistant', content: '', tool_calls: [{ id: 'tc_fb', type: 'function', function: { name: 'fallback_search', arguments: JSON.stringify({ query: 'clue' }) } }] }
+        : { role: 'assistant', content: JSON.stringify({ skip: false, selected_nodes: [], selected_chunks: ['c_early', 'c_future'], guide: 'ok' }) };
+      return new Response(JSON.stringify({ choices: [{ message: msg }], usage: { prompt_tokens: 1, completion_tokens: 1 } }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+    };
+    const fbOut = await fallbackAgent.search({ query: 'clue', maxOrder: 3, disableMemoryWrite: true }, { chatBase: 'https://mock.local/v1', chatKey: 'k', chatModel: 'm', llmStream: false });
+    assert.strictEqual(fallbackSeenMaxOrder, 3, 'fallback_search must forward maxOrder');
+    assert.deepStrictEqual(fbOut.chunks.map((c) => c.id), ['c_early'], 'fallback_search must filter out hits with order > maxOrder');
+  } finally {
+    globalThis.fetch = savedFetchForFallback;
+  }
   const be = await import(pathToFileURL(path.join(ROOT, 'extension', 'st-tree-lore', 'browser_engine.js')).href);
   const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
   const demoPack = {

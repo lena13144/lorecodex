@@ -7,6 +7,7 @@ const crypto = require('crypto');
 const { spawn } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
 const { normalizeCorpusConfig } = require('./prompt_builder');
+const { filterLibrarianNotesByOrder } = require('./librarian_memory');
 const { normalizeCustomHeaders, mergeRequestHeaders, resolveMaskedCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
 
@@ -1042,16 +1043,22 @@ const server = http.createServer(async (req, res) => {
       return send({ error: `corpus "${cid}" not loaded` }, 503);
     }
     if (req.method === 'GET') {
-      const notes = typeof agent.getLibrarianMemory === 'function' ? agent.getLibrarianMemory() : [];
-      return send({ ok: true, corpus_id: cid, count: notes.length, notes });
+      const rawMaxOrder = parsedUrl.searchParams.get('maxOrder');
+      const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(rawMaxOrder) : null;
+      const allNotes = typeof agent.getLibrarianMemory === 'function' ? agent.getLibrarianMemory() : [];
+      const notes = filterLibrarianNotesByOrder(allNotes, effectiveMaxOrder);
+      return send({ ok: true, corpus_id: cid, max_order: effectiveMaxOrder, count: notes.length, notes });
     }
     if (!isLocalOrAllowedOrigin(req.headers.origin, req)) {
       return send({ error: 'origin not allowed' }, 403);
     }
     try {
       const payload = await readJsonBody(req);
+      const rawMaxOrder = parsedUrl.searchParams.get('maxOrder') ?? payload?.maxOrder ?? null;
+      const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(rawMaxOrder) : null;
       const res = agent.updateLibrarianMemory(payload);
-      return send({ ok: true, corpus_id: cid, count: res.notes.length, changed: res.changed, notes: res.notes });
+      const visibleNotes = filterLibrarianNotesByOrder(res.notes, effectiveMaxOrder);
+      return send({ ok: true, corpus_id: cid, max_order: effectiveMaxOrder, count: visibleNotes.length, changed: res.changed, notes: visibleNotes });
     } catch (e) {
       return send({ error: e.message }, e.statusCode || 400);
     }

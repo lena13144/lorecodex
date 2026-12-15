@@ -130,6 +130,31 @@ function extractMemTokens(text) {
     return tokens;
 }
 
+export function filterLibrarianNotesInBrowser(notes, maxOrder) {
+    const list = Array.isArray(notes) ? notes : [];
+    if (maxOrder === null || maxOrder === undefined) return list;
+    const out = [];
+    for (const n of list) {
+        const rawRefs = Array.isArray(n.refs) ? n.refs : [];
+        const rawArcRefs = Array.isArray(n.arc_refs) ? n.arc_refs : [];
+        const visibleRefs = rawRefs.filter((r) => isOrderAllowed(r.order, maxOrder));
+        const visibleArcRefs = rawArcRefs.filter((a) => isOrderAllowed(a.order, maxOrder));
+        if ((rawRefs.length > 0 || rawArcRefs.length > 0) && visibleRefs.length === 0 && visibleArcRefs.length === 0) {
+            continue;
+        }
+        const trimmed = visibleRefs.length < rawRefs.length || visibleArcRefs.length < rawArcRefs.length;
+        out.push({
+            ...n,
+            topic: trimmed ? (visibleRefs[0]?.title || '已解锁相关线索') : n.topic,
+            summary: trimmed ? '' : n.summary,
+            triggers: trimmed ? [] : n.triggers,
+            refs: visibleRefs,
+            arc_refs: visibleArcRefs,
+        });
+    }
+    return out;
+}
+
 export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases = null, maxOrder = null, limit = 5 } = {}) {
     const list = Array.isArray(notes) ? notes : [];
     const rawQuery = String(queryText || '').trim();
@@ -188,6 +213,7 @@ export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases =
             ...x.note,
             topic: trimmed ? (x.visibleRefs[0]?.title || '已解锁相关线索') : x.note.topic,
             summary: trimmed ? '' : x.note.summary,
+            triggers: trimmed ? [] : x.note.triggers,
             refs: x.visibleRefs,
             arc_refs: x.visibleArcRefs,
             _score: x.score,
@@ -213,7 +239,7 @@ export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases =
                     hasGate &&
                     (visibleRefs.length < (target.refs || []).length || visibleArcRefs.length < (target.arc_refs || []).length);
                 linkedCandidates.push({
-                    note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '' } : target,
+                    note: linkedTrimmed ? { ...target, topic: visibleRefs[0]?.title || '已解锁相关线索', summary: '', triggers: [] } : target,
                     visibleRefs,
                     visibleArcRefs,
                     weight,

@@ -24,6 +24,7 @@ export {
 
 export {
     normalizeLibrarianMemoryInBrowser,
+    filterLibrarianNotesInBrowser,
     matchLibrarianNotesInBrowser,
     applyLibrarianMemoryActionInBrowser,
 } from './engine/librarian_memory.js';

@@ -1033,6 +1033,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             queryContext,
             canonicalEntities: signals.canonicalEntities || [],
             maxScenes,
+            maxOrder,
             pov,
             fastEngine,
             fullText: feedFullText,
@@ -1869,7 +1870,10 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 if (!q || !fallbackSearchFn) {
                     return { text: '[]', summary: '跳过（未启用混合检索通道）', meta: { count: 0, chunk_ids: [] } };
                 }
-                const hits = await fallbackSearchFn(q, apiCfg);
+                const rawHits = await fallbackSearchFn(q, apiCfg, { maxOrder });
+                const hits = (Array.isArray(rawHits) ? rawHits : []).filter((h) =>
+                    h && (h.order === undefined || isOrderAllowed(h.order, maxOrder))
+                );
                 for (const h of hits) {
                     fallbackHitsMap.set(String(h.id), h);
                 }
@@ -2269,6 +2273,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         getTreeIndex,
         getSceneText,
         grepScenes,
+        resolveMaxOrder,
         crossfireSearch,
         getLibrarianMemory: () => librarianNotes,
         updateLibrarianMemory: async (actionPayload) => {

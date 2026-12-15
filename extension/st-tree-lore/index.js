@@ -68,7 +68,7 @@ const defaultSettings = {
     retrievalMode: 'agent',
     ragServer: 'http://127.0.0.1:5240',
     corpus: '',
-    maxOrder: 0,
+    maxOrder: null,
     recentTurns: 5,
     maxScenes: 0,
     maxTurns: 8,
@@ -244,8 +244,10 @@ function normalizeMaxTurns(val) {
 }
 
 function normalizeMaxOrder(val) {
+    if (val === null || val === undefined || String(val).trim() === '') return null;
     const n = Number(val);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : 0;
+    if (!Number.isFinite(n) || n < 0) return null;
+    return Math.floor(n);
 }
 
 function normalizeTemperature(val) {
@@ -954,7 +956,7 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             },
             maxScenes: normalizeMaxScenes(cfg.maxScenes),
             maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            maxOrder,
+            maxOrder: maxOrder === null ? undefined : maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
         }, { onProgress: updateRetrievalProgress, signal });
@@ -1839,15 +1841,19 @@ jQuery(async () => {
         callback: (_args, value) => {
             const raw = String(value || '').trim().toLowerCase();
             if (!raw) {
-                const msg = cfg.maxOrder > 0 ? `序 <= ${cfg.maxOrder}` : '已关闭（全库开放）';
+                const cur = normalizeMaxOrder(cfg.maxOrder);
+                const msg = cur > 0 ? `序 <= ${cur}` : (cur === 0 ? '已关闭（全库开放）' : '跟随书库默认');
                 toastr.info(`LoreCodex 当前防剧透上限：${msg}`);
-                return String(cfg.maxOrder);
+                return cur === null ? '' : String(cur);
             }
-            cfg.maxOrder = raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw);
+            cfg.maxOrder = raw === 'default' || raw === 'auto'
+                ? null
+                : (raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw));
             saveSettingsDebounced();
             syncUiFromCfg();
-            toastr.info(`LoreCodex 防剧透上限：${cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : '已关闭（全库开放）'}`);
-            return String(cfg.maxOrder);
+            const label = cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : (cfg.maxOrder === 0 ? '已关闭（全库开放）' : '跟随书库默认');
+            toastr.info(`LoreCodex 防剧透上限：${label}`);
+            return cfg.maxOrder === null ? '' : String(cfg.maxOrder);
         },
         helpString: '设置防剧透章节序上限：/loreorder 3（仅检索序<=3）；/loreorder off（关闭限制）',
     }));

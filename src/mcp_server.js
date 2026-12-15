@@ -9,8 +9,8 @@ const { execFile } = require('child_process');
 const { createCorpusManager } = require('./corpus_manager');
 const { resolveCorpusFiles } = require('./tree_agent');
 const { normalizeCustomHeaders } = require('./llm_stream');
-const { matchLibrarianNotes } = require('./librarian_memory');
-const { detectPythonBin, formatCharCount, isOrderAllowed, writeJsonAtomic } = require('./utils');
+const { filterLibrarianNotesByOrder, matchLibrarianNotes } = require('./librarian_memory');
+const { detectPythonBin, formatCharCount, writeJsonAtomic } = require('./utils');
 
 const execFileAsync = promisify(execFile);
 
@@ -803,16 +803,7 @@ async function handleToolCall(name, args = {}) {
             maxOrder: effectiveMaxOrder,
             limit: Number(args.limit) > 0 ? Math.floor(Number(args.limit)) : 10,
           })
-        : effectiveMaxOrder !== null && effectiveMaxOrder !== undefined
-          ? allNotes
-              .map((n) => {
-                const rawRefs = Array.isArray(n.refs) ? n.refs : [];
-                const visibleRefs = rawRefs.filter((r) => isOrderAllowed(r?.order, effectiveMaxOrder));
-                if (rawRefs.length > 0 && visibleRefs.length === 0) return null;
-                return { ...n, refs: visibleRefs };
-              })
-              .filter(Boolean)
-          : allNotes;
+        : filterLibrarianNotesByOrder(allNotes, effectiveMaxOrder);
       if (!notes.length) {
         return `[${cid}] Librarian Memory: 0 ${query ? `notes matched "${query}" (total=${allNotes.length})` : 'notes stored'}.`;
       }

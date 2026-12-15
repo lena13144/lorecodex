@@ -278,6 +278,7 @@ export function buildLowCostSystemPrompt({
     queryContext = '',
     canonicalEntities = [],
     maxScenes = 5,
+    maxOrder = null,
     pov = '',
     fastEngine = 'legacy',
     fullText = false,
@@ -294,6 +295,9 @@ export function buildLowCostSystemPrompt({
         }).slice(0, 12);
     const glossaryBlock = filteredGlossary.length ? `\n【相关设定术语】\n${filteredGlossary.join('\n')}\n` : '';
     const premiseBlock = corpusConfig.world_premise ? `\n【世界观前提】\n${String(corpusConfig.world_premise).trim()}\n` : '';
+    const spoilerBlock = maxOrder !== null && maxOrder !== undefined
+        ? `\n【防剧透锁定（${corpusConfig?.spoiler_gate?.order_label || 'order'} <= ${maxOrder}）】候选已自动过滤超前章节，guide 严禁泄露、暗示或借预训练记忆补全超过 ${maxOrder} 的后续真相。\n`
+        : '';
     const prefilterDesc = fastEngine === 'decision'
         ? '决策模型两枪精筛 + 领域词法 BM25F + 正文精确扫描 + 邻幕脉络'
         : (fastEngine === 'chunked-rerank'
@@ -310,7 +314,7 @@ export function buildLowCostSystemPrompt({
         : '完整脉络导读（跨章节大题可覆盖全阶段，skip时为空）';
 
     return (
-        `你是《${name}》的单轮典籍终审员。下面已由「${prefilterDesc}」初筛出${materialLabel}。${premiseBlock}${glossaryBlock}` +
+        `你是《${name}》的单轮典籍终审员。下面已由「${prefilterDesc}」初筛出${materialLabel}。${premiseBlock}${spoilerBlock}${glossaryBlock}` +
         `请通览全部候选内容，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并按「短 JSON + <guide> 标签」输出（skip=true 时省略 <guide>）：\n` +
         `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"]}\n<guide>\n${guideRule}\n</guide>\n` +
         `规则：\n` +

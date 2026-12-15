@@ -296,28 +296,39 @@ export async function saveCorpusConfig(id, patch) {
   return { ok: true, corpus: await fetchCorpusDetail(pack.id) };
 }
 
-export async function fetchLibrarianMemory(id) {
+export async function fetchLibrarianMemory(id, maxOrder = null) {
   if (!forceLocalMode) {
-    return reqJson(`/corpora/${encodeURIComponent(id)}/memory`);
+    const mo = maxOrder !== null && maxOrder !== undefined && maxOrder !== '' ? `?maxOrder=${encodeURIComponent(maxOrder)}` : '';
+    return reqJson(`/corpora/${encodeURIComponent(id)}/memory${mo}`);
   }
-  const be = await getBrowserEngine();
-  const notes = typeof be.idbGetLibrarianMemory === 'function' ? await be.idbGetLibrarianMemory(id) : [];
-  return { ok: true, corpus_id: id, count: notes.length, notes };
+  const { be, agent } = await getLocalAgentAndPack(id);
+  const rawNotes = typeof be.idbGetLibrarianMemory === 'function' ? await be.idbGetLibrarianMemory(id) : [];
+  const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(maxOrder) : null;
+  const notes = typeof be.filterLibrarianNotesInBrowser === 'function'
+    ? be.filterLibrarianNotesInBrowser(rawNotes, effectiveMaxOrder)
+    : rawNotes;
+  return { ok: true, corpus_id: id, max_order: effectiveMaxOrder, count: notes.length, notes };
 }
 
-export async function updateLibrarianMemory(id, payload) {
+export async function updateLibrarianMemory(id, payload, maxOrder = null) {
   if (!forceLocalMode) {
-    return reqJson(`/corpora/${encodeURIComponent(id)}/memory`, {
+    const mo = maxOrder !== null && maxOrder !== undefined && maxOrder !== '' ? `?maxOrder=${encodeURIComponent(maxOrder)}` : '';
+    return reqJson(`/corpora/${encodeURIComponent(id)}/memory${mo}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload || {}),
     });
   }
-  const be = await getBrowserEngine();
+  const { be, agent } = await getLocalAgentAndPack(id);
   if (typeof be.idbUpdateLibrarianMemory !== 'function') {
     throw new Error('当前浏览器引擎不支持管理员笔记');
   }
-  return await be.idbUpdateLibrarianMemory(id, payload || {});
+  const res = await be.idbUpdateLibrarianMemory(id, payload || {});
+  const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(maxOrder) : null;
+  const notes = typeof be.filterLibrarianNotesInBrowser === 'function'
+    ? be.filterLibrarianNotesInBrowser(res.notes, effectiveMaxOrder)
+    : res.notes;
+  return { ...res, max_order: effectiveMaxOrder, count: notes.length, notes };
 }
 
 export async function fetchTreeIndex(corpusId, maxOrder = 0) {
