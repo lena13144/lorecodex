@@ -113,10 +113,10 @@ let serverDefaultCorpus = '';
 let lastHealthInfo = null;
 let lastLocalStorageError = '';
 let lastInjectionSnapshot = null;
-// 重roll / 继续时复用上一次检索：同一聊天、同一条用户消息、同一组检索设置就不再翻一遍书。
+// 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
 
-function retrievalCacheKey(cfg, ctx, msgs) {
+function retrievalCacheKey(cfg, ctx, msgs, recentChat) {
     let idx = -1;
     for (let i = (msgs || []).length - 1; i >= 0; i--) {
         const m = msgs[i];
@@ -125,8 +125,11 @@ function retrievalCacheKey(cfg, ctx, msgs) {
     if (idx < 0) return '';
     return JSON.stringify([
         ctx?.chatId ?? '',
+        ctx?.name1 ?? '',
+        ctx?.name2 ?? '',
         idx,
         String(msgs[idx].mes),
+        idx === msgs.length - 1 ? recentChat : collectRecentChat(msgs.slice(0, idx + 1), cfg.recentTurns, cfg.stripTags),
         (cfg.corpus || serverDefaultCorpus || '').trim(),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
@@ -907,10 +910,12 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signa
     const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
         const localAgent = await getLocalAgent(cid);
+        if (signal?.aborted) return;
         if (!localAgent) {
             throw new Error(`内置免服务端引擎中尚未导入书库 "${cid || '空'}"，请在下方「免服务端内置书库管理」导入小说或世界书`);
         }
         const out = await localAgent.search(payload, buildApiConfig(cfg), { onProgress, signal });
+        if (signal?.aborted) return;
         const run = await idbRecordRun(payload, out).catch(() => null);
         return run ? { ...out, run_id: run.id } : out;
     }
@@ -934,9 +939,8 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal = null, chatIdAtStart = '' }) {
+async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, clear, cacheKey = '', signal, chatIdAtStart = '' }) {
     const depth = normalizeDepth(cfg.depth);
-    const recentChat = collectRecentChat(chat, cfg.recentTurns || 5, cfg.stripTags);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
     const corpusMeta = corporaMap.get(corpusId) || null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
@@ -959,12 +963,9 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
             maxOrder: maxOrder === null ? undefined : maxOrder,
             pov: cfg.pov || '',
             apiConfig: buildApiConfig(cfg),
-        }, { onProgress: updateRetrievalProgress, signal });
+        }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress(d); }, signal });
     } catch (err) {
-        if (signal?.aborted) {
-            clear();
-            return;
-        }
+        if (signal.aborted) return;
         const errMsg = err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
         clear();
@@ -986,10 +987,7 @@ async function runTreeRetrieval(cfg, ctx, chat, { query, onDemand, sessionRecall
     }
     // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
     const currentChatId = getContext()?.chatId ?? '';
-    if (signal?.aborted || (chatIdAtStart && currentChatId && currentChatId !== chatIdAtStart)) {
-        clear();
-        return;
-    }
+    if (signal.aborted || (chatIdAtStart && currentChatId !== chatIdAtStart)) return;
     const scenes = Array.isArray(data.scenes) ? data.scenes : [];
     const chunks = Array.isArray(data.chunks) ? data.chunks : [];
     const outlines = Array.isArray(data.outlines) ? data.outlines : [];
@@ -1101,23 +1099,10 @@ function buildRetrievalInput(chat, stripTags = '') {
     return { query, onDemand, sessionRecall };
 }
 
-let loreRagRunning = false;
 let activeRetrievalAbort = null;
-async function runLoreRetrieval(chat) {
+async function runLoreRetrieval(chat, signal) {
     const cfg = getSettings();
     if (!cfg.enabled) { clearInjection(cfg); return; }
-    if (loreRagRunning) {
-        // Abort stale in-flight retrieval instead of silently dropping the new turn.
-        if (activeRetrievalAbort) {
-            try { activeRetrievalAbort.abort(); } catch (_) {}
-        }
-        clearInjection(cfg);
-        return;
-    }
-    loreRagRunning = true;
-    // Do not impose a hard total timeout here: multi-turn reasoning relies on per-call idle timeouts in llm_stream.js.
-    const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    activeRetrievalAbort = ctrl;
     const clear = () => clearInjection(cfg);
     try {
         const ctx = getContext();
@@ -1126,9 +1111,9 @@ async function runLoreRetrieval(chat) {
         const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
         const { query, onDemand, sessionRecall } = buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) { clear(); return; }
-        const cacheKey = retrievalCacheKey(cfg, ctx, msgs);
+        const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
+        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat);
         if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
-            // 用户消息没变（重roll、继续、删掉回复后重发）：沿用上次注入，不再调用旁路模型。
             lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true };
             renderLastPreview(cfg);
             if (lastRetrievalCache.skip || !lastRetrievalCache.promptText) {
@@ -1141,8 +1126,9 @@ async function runLoreRetrieval(chat) {
         }
         lastRetrievalCache = null;
         startRetrievalProgress(cfg);
-        await runTreeRetrieval(cfg, ctx, msgs, { query, onDemand, sessionRecall, clear, cacheKey, signal: ctrl?.signal || null, chatIdAtStart });
+        await runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, clear, cacheKey, signal, chatIdAtStart });
     } catch (err) {
+        if (signal.aborted) return;
         console.warn('[LoreCodex] retrieval failed:', err);
         lastRetrievalCache = null;
         clear();
@@ -1161,9 +1147,7 @@ async function runLoreRetrieval(chat) {
         };
         renderLastPreview(cfg);
     } finally {
-        if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
-        stopRetrievalProgress();
-        loreRagRunning = false;
+        if (!signal.aborted) stopRetrievalProgress();
     }
 }
 
@@ -1385,7 +1369,7 @@ function resolveRawMessagesForTurn(ctx, chat, type) {
     return raw;
 }
 
-async function runLoreSenseWorldbook(chat, type = 'normal') {
+async function runLoreSenseWorldbook(chat, type, signal) {
     const cfg = getSettings();
     if (!cfg.loreSenseEnabled) {
         clearLoreSenseInjection();
@@ -1397,6 +1381,7 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
     const chatId = String(ctx?.chatId || 'default');
     try {
         const entries = await loadActiveStWorldbookEntries(ctx);
+        if (signal.aborted) return;
         if (!entries.length) {
             clearLoreSenseInjection();
             lastLoreSenseSnapshot = { messageOnly: '未检测到激活的 ST 世界书' };
@@ -1406,9 +1391,11 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
 
         const stateKey = `loresense_state:${chatId}`;
         const runtimeState = await idbGetMeta(stateKey, {});
+        if (signal.aborted) return;
         const msgs = resolveRawMessagesForTurn(ctx, chat, type);
 
         const result = await runSemanticWorldbookSearch({
+            signal,
             entries,
             chatMessages: msgs,
             runtimeState,
@@ -1439,10 +1426,11 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
         });
 
         // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
-        if (String(getContext()?.chatId || 'default') !== chatId) return;
+        if (signal.aborted || String(getContext()?.chatId || 'default') !== chatId) return;
 
         if (result.nextRuntimeState) {
             await idbSetMeta(stateKey, result.nextRuntimeState).catch(() => {});
+            if (signal.aborted) return;
         }
 
         const bookNames = new Set(entries.map((e) => e.bookName).filter(Boolean));
@@ -1511,6 +1499,7 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
             lastLoreSenseSnapshot,
         );
     } catch (err) {
+        if (signal.aborted) return;
         console.warn('[LoreCodex/LoreSense]', err);
         clearLoreSenseInjection();
         lastLoreSenseSnapshot = { messageOnly: `检索异常已清空: ${err?.message || '未知错误'}`, error: true };
@@ -1521,10 +1510,19 @@ async function runLoreSenseWorldbook(chat, type = 'normal') {
 // ST generate_interceptor（见 manifest.json）：在用户消息写入之后、提示词组装之前执行，dry run 不会调用。
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
-    await Promise.allSettled([
-        runLoreRetrieval(chat).catch((e) => console.warn('[LoreCodex]', e)),
-        runLoreSenseWorldbook(chat, type),
-    ]);
+    // Both pipelines own the same generation. Late completions must not clear a newer prompt.
+    activeRetrievalAbort?.abort();
+    const ctrl = new AbortController();
+    activeRetrievalAbort = ctrl;
+    ctrl.signal.addEventListener('abort', stopRetrievalProgress, { once: true });
+    try {
+        await Promise.allSettled([
+            runLoreRetrieval(chat, ctrl.signal).catch((e) => console.warn('[LoreCodex]', e)),
+            runLoreSenseWorldbook(chat, type, ctrl.signal),
+        ]);
+    } finally {
+        if (activeRetrievalAbort === ctrl) activeRetrievalAbort = null;
+    }
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = {

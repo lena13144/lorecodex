@@ -11,7 +11,7 @@
 
 import {
     matchEntryLexical,
-    buildLinkGraph,
+    createLinkLookup,
     buildScanCardText,
     isExternalIndexedEntry,
 } from './worldbook_adapter.js';
@@ -747,26 +747,25 @@ export async function runSemanticWorldbookSearch({
         }
     }
 
-    // Stage 2: 2-Hop in-memory LinkGraph diffusion (1-2ms, zero extra API calls)
-    if (config.enableLinkExpansion !== false && eligibleEntries.length > 1) {
-        const rawHops = config.maxHops === 0 || config.maxHops === '0' ? 0 : (Number(config.maxHops) || 2);
-        const maxHops = Number.isFinite(rawHops) && rawHops > 0 ? Math.floor(rawHops) : 0;
-        if (maxHops > 0) {
-        const linkGraph = buildLinkGraph(eligibleEntries);
+    // Stage 2: expand only the current frontier, without scanning every source against every target.
+    const rawHops = config.maxHops === 0 || config.maxHops === '0' ? 0 : (Number(config.maxHops) || 2);
+    const maxHops = Number.isFinite(rawHops) && rawHops > 0 ? Math.floor(rawHops) : 0;
+    if (config.enableLinkExpansion !== false && eligibleEntries.length > 1 && maxHops > 0) {
         const sortedSeeds = Array.from(candidateMap.values())
             .filter((c) => c.isExplicit || c.isSticky || c.bm25Score >= 0.72)
             .sort((a, b) => b.baseScore - a.baseScore);
         const seedIds = (Number.isFinite(linkMaxSeeds) ? sortedSeeds.slice(0, linkMaxSeeds) : sortedSeeds)
             .map((c) => c.id);
 
+        const lookup = seedIds.length ? createLinkLookup(eligibleEntries) : null;
         let frontier = seedIds;
         const visited = new Set(seedIds);
 
-        for (let hop = 1; hop <= maxHops; hop++) {
+        for (let hop = 1; hop <= maxHops && frontier.length; hop++) {
             const nextFrontier = [];
             for (const srcId of frontier) {
                 const srcEntry = entryMap.get(srcId);
-                const rawEdges = linkGraph.get(srcId) || [];
+                const rawEdges = lookup(srcEntry, srcId);
                 const edges = Number.isFinite(linkMaxEdges) ? rawEdges.slice(0, linkMaxEdges) : rawEdges;
                 for (const edge of edges) {
                     if (visited.has(edge.targetId) || excludedIds.has(edge.targetId)) continue;
@@ -784,8 +783,6 @@ export async function runSemanticWorldbookSearch({
                 }
             }
             frontier = nextFrontier;
-            if (!frontier.length) break;
-        }
         }
     }
 
@@ -853,6 +850,7 @@ export async function runSemanticWorldbookSearch({
                 )
             );
             const batchResponses = nestedResponses.flat();
+            if (signal?.aborted) throw signal.reason || new Error('Aborted');
 
             const kept = [];
             for (const { batch, parsed } of batchResponses) {

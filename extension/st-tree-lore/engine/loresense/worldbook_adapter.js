@@ -634,23 +634,12 @@ export function matchEntryLexical(entry, scanText, options = {}) {
     return { matched, excluded, matchedKeys };
 }
 
-/**
- * Build directed link graph for 2-hop semantic/recursive diffusion.
- * Scans content of entries without `preventRecursion`, matching titles and keys
- * of other entries without `excludeRecursion`.
- */
-export function buildLinkGraph(entries = []) {
-    const graph = new Map();
-    if (!Array.isArray(entries) || entries.length === 0) return graph;
+const linkId = (entry, idx) => String(entry?.id ?? entry?.uid ?? idx);
 
-    const getId = (e, idx) => String(e?.id ?? e?.uid ?? idx);
-
-    entries.forEach((entry, idx) => {
-        if (entry) graph.set(getId(entry, idx), []);
-    });
-
+// Prepare targets once per turn. Only entries reached by diffusion need outgoing edges.
+export function createLinkLookup(entries) {
     const targets = entries
-        .map((entry, idx) => ({ entry, id: getId(entry, idx) }))
+        .map((entry, idx) => ({ entry, id: linkId(entry, idx) }))
         .filter(({ entry }) => entry && !entry.disabled && !entry.disable && !entry.excludeRecursion)
         .map(({ entry, id }) => {
             const terms = [];
@@ -658,7 +647,7 @@ export function buildLinkGraph(entries = []) {
             const title = String(entry.title || entry.comment || '').trim();
             if (title.length >= 2) {
                 seen.add(title.toLowerCase());
-                terms.push({ term: title, weight: 1.0 });
+                terms.push({ term: title, lower: title.toLowerCase(), weight: 1.0 });
             }
             const keys = normalizeKeyList(entry.keys ?? entry.key);
             for (const k of keys) {
@@ -666,25 +655,24 @@ export function buildLinkGraph(entries = []) {
                 const lower = k.toLowerCase();
                 if (seen.has(lower)) continue;
                 seen.add(lower);
-                terms.push({ term: k, weight: 0.85 });
+                terms.push({ term: k, lower, weight: 0.85 });
             }
             return { id, terms };
         })
         .filter((t) => t.terms.length > 0);
 
-    entries.forEach((src, idx) => {
-        if (!src || src.disabled || src.disable || src.preventRecursion) return;
-        const srcId = getId(src, idx);
+    return (src, srcId) => {
+        if (!src || src.disabled || src.disable || src.preventRecursion) return [];
         const contentLower = String(src.content || '').toLowerCase();
-        if (!contentLower) return;
+        if (!contentLower) return [];
 
         const edges = [];
         for (const target of targets) {
             if (target.id === srcId) continue;
             let bestTerm = '';
             let bestWeight = 0;
-            for (const { term, weight } of target.terms) {
-                if (contentLower.includes(term.toLowerCase())) {
+            for (const { term, lower, weight } of target.terms) {
+                if (contentLower.includes(lower)) {
                     const score = weight * (term.length >= 4 ? 1.1 : 1.0);
                     if (score > bestWeight) {
                         bestWeight = score;
@@ -697,9 +685,19 @@ export function buildLinkGraph(entries = []) {
             }
         }
         edges.sort((a, b) => b.weight - a.weight);
-        graph.set(srcId, edges);
-    });
+        return edges;
+    };
+}
 
+export function buildLinkGraph(entries = []) {
+    const graph = new Map();
+    if (!Array.isArray(entries) || !entries.length) return graph;
+    const lookup = createLinkLookup(entries);
+    entries.forEach((entry, idx) => {
+        if (!entry) return;
+        const id = linkId(entry, idx);
+        graph.set(id, lookup(entry, id));
+    });
     return graph;
 }
 

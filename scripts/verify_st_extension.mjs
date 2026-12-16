@@ -242,21 +242,30 @@ export async function testStExtension() {
     assert.strictEqual(lc.payloads.length, 0);
     assert(lc.prompts.length === 1 && lc.prompts[0].text === '', 'no user input must clear the injection');
 
-    // 6) Overlapping generation → the second call clears instead of reusing a stale block.
-    let release;
-    lc.searchGate = new Promise((r) => { release = r; });
-    lc.prompts.length = 0;
-    lc.payloads.length = 0;
-    const chat = [userMsg('第一次的问题')];
-    lc.context.chat = chat;
-    const first = interceptor(chat, 8192, () => {}, 'normal');
-    await new Promise((r) => setTimeout(r, 0));
-    await interceptor(chat, 8192, () => {}, 'normal');
-    assert(lc.prompts.length === 1 && lc.prompts[0].text === '', 'concurrent run must clear the injection');
-    release();
-    await first;
-    lc.searchGate = null;
-    assert.strictEqual(lc.payloads.length, 1, 'concurrent run must not start a second search');
+    // 6) A stopped request may settle after its replacement, even when the same turn is retried.
+    for (const retry of [false, true]) {
+      let release;
+      lc.searchGate = new Promise((r) => { release = r; });
+      let signal;
+      lc.onSearch = (opts) => { signal = opts.signal; };
+      const old = userMsg(retry ? '停止后原样重试' : '第一次的问题');
+      const next = retry ? old : userMsg('第二次的问题');
+      const first = run([old]);
+      await new Promise((resolve) => setImmediate(resolve));
+      assert(signal && !signal.aborted, 'first generation must have started');
+      lc.onSearch = null;
+      lc.searchGate = null;
+      await run([next]);
+      assert(signal.aborted, 'new generation must cancel old retrieval');
+      assert.deepStrictEqual(lc.payloads.map((p) => p.query), [next.mes], 'latest generation must search');
+      assert(lc.prompts.at(-1)?.text, 'replacement must inject');
+      const afterReplacement = [...lc.prompts];
+      release();
+      await first;
+      assert.deepStrictEqual(lc.prompts, afterReplacement, 'late completion must not touch the newer prompt');
+      await run([next], 'swipe');
+      assert.strictEqual(lc.payloads.length, 0, 'late completion must not overwrite the newer cache');
+    }
 
     // 6b) The interceptor's chat is ST's coreChat (prompt-only regex applied, attachments appended); retrieval
     //     must read the raw chat from getContext() instead.
@@ -325,6 +334,11 @@ export async function testStExtension() {
       assert.strictEqual(lc.prompts.filter((x) => x.text).pop()?.text, firstText, 'reroll re-injects the same block');
       await run([u, aiMsg('第二次回复')], 'continue');
       assert.strictEqual(lc.payloads.length, 0, 'continue reuses too');
+      await run([aiMsg('她在巴黎'), u]);
+      await run([aiMsg('她在东京'), u], 'regenerate');
+      assert.strictEqual(lc.payloads[0]?.recentChat[0].text, '她在东京', 'editing prior dialogue invalidates the cached retrieval');
+      await run([aiMsg('她在东京'), u, aiMsg('待替换的回复')], 'swipe');
+      assert.strictEqual(lc.payloads.length, 0, 'only the trailing reply changed');
       await run([{ ...u, mes: '塔顶那一夜发生了什么？说详细点' }]);
       assert.strictEqual(lc.payloads.length, 1, 'an edited user message searches again');
       settings.maxOrder = 3;
@@ -373,6 +387,22 @@ export async function testStExtension() {
       assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
       assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
 
+      // A superseded worldbook load must not clear the later injection when it resolves empty.
+      {
+        const currentBook = lc.worldbooks.demo_wb;
+        let finishOldLoad;
+        lc.worldbooks.demo_wb = new Promise((resolve) => { finishOldLoad = resolve; });
+        const oldTurn = run([userMsg('旧请求')]);
+        await new Promise((resolve) => setImmediate(resolve));
+        lc.worldbooks.demo_wb = currentBook;
+        await run([userMsg('新的霜鸣刃请求')]);
+        const latest = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+        assert(latest?.text.includes('霜鸣刃'), 'newer worldbook must inject');
+        finishOldLoad(null);
+        await oldTurn;
+        assert.deepStrictEqual(lc.prompts.filter((p) => p.tag === 'loresense_worldbook'), [latest]);
+      }
+
       // 10a) LoreSense swipe cache must hit even when ctx.chat still holds the AI reply being swiped AND entry has sticky/cooldown.
       lc.worldbooks = {
         demo_wb: {
@@ -415,6 +445,24 @@ export async function testStExtension() {
       // 10b) ACU_SKILL_META comment parsing: clean title, skill card for scoring, lossless export, compact rerank query.
       const { parseWorldbookJson, buildScanCardText, exportWorldbookJson } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_adapter.js')).href);
       const { runSemanticWorldbookSearch } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'retrieval_engine.js')).href);
+      {
+        const entries = [
+          { id: 'a', title: 'First', keys: ['entrypoint'], content: 'Visit MUSEUM and blocked.' },
+          { id: 'b', title: 'Museum', content: 'Follow the trail.' },
+          { id: 'c', title: 'Archive', keys: ['Trail'], content: 'Return to First.' },
+          { id: 'd', title: 'Blocked', excludeRecursion: true, content: 'Hidden.' },
+        ];
+        const expand = () => runSemanticWorldbookSearch({
+          entries, chatMessages: [userMsg('entrypoint')], config: { mode: 'local', bypassCache: true },
+        });
+        const linked = await expand();
+        assert.deepStrictEqual(linked.selected.map((c) => c.id), ['a', 'b', 'c'], 'follow two hops, exclude blocked targets');
+        assert(linked.selected[2].provenance.includes('Trail'), 'keep original keyword casing in provenance');
+        entries[1].preventRecursion = true;
+        assert.deepStrictEqual((await expand()).selected.map((c) => c.id), ['a', 'b'], 'stop at preventRecursion');
+        entries[0].content = 'Nothing nearby.';
+        assert.deepStrictEqual((await expand()).selected.map((c) => c.id), ['a'], 'edits must change outgoing links immediately');
+      }
       const rawSkillComment = '可露凯装备\n\n<!-- ACU_SKILL_META_START\n{"version":1,"description":"记录可露凯随身战术装具。","triggerWhen":"当剧情涉及可露凯拔枪或战斗时触发。"}\nACU_SKILL_META_END -->\n\n<!-- ACU_AGENT_WORLDBOOK_TAKEOVER_META_START\n{"version":1}\nACU_AGENT_WORLDBOOK_TAKEOVER_META_END -->';
       const parsedSkillBook = parseWorldbookJson({
         entries: {
