@@ -1,3 +1,4 @@
+import { openAdaptation } from './card_adaptation.js';
 import { researchModes, researchCost } from './engine/canon_research.js';
 import { auditCanonCardLocally, normalizeCanonAudit, normalizeLockedSections, cardWikiSources, canonReady, canonPage, cleanCanonCard, wikiPageValid, wikiSections, patchWikiSection, profileHeadings, memoryHeadings, visibleWikiPages, mentionOffset } from './engine/role_wiki.js';
 
@@ -77,7 +78,7 @@ function markdown(target, body) {
     }
 }
 
-export function openWikiEditor({ initialTab, initialName, loadCharacters, recentPeople = [], card, wiki, worldInfoMod, draft, save, session, saveSession, archive, corpus, maxOrder, readScene, canonDraft, research, batchQueue, importCanon, saveArchive }) {
+export function openWikiEditor({ initialTab, initialName, loadCharacters, recentPeople = [], card, wiki, worldInfoMod, draft, save, session, saveSession, archive, corpus, maxOrder, readScene, canonDraft, research, batchQueue, importCanon, saveArchive, adaptations, adaptationApi, saveAdaptations }) {
     if (document.getElementById('lorecodex_wiki_dialog')) return;
     const dialog = document.createElement('dialog');
     dialog.id = 'lorecodex_wiki_dialog';
@@ -119,6 +120,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                         <div class="byline"><h1 data-person></h1><span data-count></span></div>
                         <div data-badges></div>
                         <small data-card-match></small>
+                        <button data-adapt hidden>本卡适配</button>
                         <small data-gate></small>
                         <div class="actions" data-unfiled hidden>
                             <button data-generate>AI 生成档案</button>
@@ -315,6 +317,13 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
             waitingForGate = false;
             roster = index.people.map(p => ({ ...p, unfiled: true, facts: [] }));
             for (const p of roster) for (const alias of p.aliases) indexByName.set(alias.toLowerCase(), p);
+            // Keep a saved adaptation manageable after its shared original has been removed.
+            for (const role of adaptations?.roles || []) {
+                if (lookup(role.name) || (maxOrder > 0 && role.order > maxOrder)) continue;
+                const person = { name: role.name, aliases: role.aliases, unfiled: true, facts: [] };
+                roster.push(person);
+                indexByName.set(role.name.toLowerCase(), person);
+            }
             const entries = people();
             const requested = initialName && lookup(initialName);
             const match = requested && entries.find(p => lookup(p.name) === requested);
@@ -351,6 +360,8 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
             button.append(label);
             if (tab === 'canon') {
                 label.append(node('small', subtitle));
+                const role = adaptations?.roles.find(p => p.name === entry.name);
+                if (role && !(maxOrder > 0 && role.order > maxOrder)) label.append(node('small', role.enabled ? '本卡适配已启用' : '本卡适配已停用'));
                 const status = cardStatus(entry);
                 if (status) label.append(node('small', status));
             } else button.append(node('small', subtitle));
@@ -488,6 +499,21 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
         el('badges').replaceChildren(badge(state === '未建档' ? '原作扮演档案未创建' : '原作档案' + state, state),
             ...aliases.filter(a => a !== selected.name).map(a => badge(a, 'alias')));
         const status = cardStatus(selected);
+        const adapted = adaptations?.roles.find(p => p.name === selected.name);
+        const adapt = el('adapt');
+        adapt.hidden = !card || !adaptations || review || restricted || editing || edited || (missing && !adapted);
+        adapt.disabled = maxOrder > 0 && adapted?.order > maxOrder;
+        adapt.textContent = '本卡适配' + (adapt.disabled ? ' · 进度未解锁' : adapted ? (adapted.enabled ? ' · 已启用' : ' · 已停用') : '');
+        adapt.onclick = () => openAdaptation({
+            parent: dialog, profile: selected, aliases, card, wiki, worldInfoMod, maxOrder,
+            store: adaptations, api: adaptationApi,
+            save: async roles => {
+                checkCapacity(roles);
+                await saveAdaptations(roles);
+                render();
+                message('本卡适配已更新，原作档案与世界书保持不变。');
+            },
+        });
         const titles = status ? cardMatches(selected) : [];
         el('card-match').textContent = [
             status && (titles.length ? status + ' · ' + titles.join('、') : status + '（仅匹配当前进度可见的已保存页标题）'),

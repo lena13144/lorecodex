@@ -1,4 +1,4 @@
-import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId } from './engine/role_wiki.js';
+import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -1223,14 +1223,17 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     const canUseWiki = wikiKey && cfg.retrievalMode !== 'low-cost';
     const sessionKey = canUseWiki && !externalRecall && ctx.chat === msgs && sessionStorageKey(wikiKey, chatIdAtStart);
     const canonKey = canUseWiki && canonStorageKey(wikiCorpus(cfg));
-    const [stored, session, archive] = await Promise.all([
+    const [stored, session, archive, adapted] = await Promise.all([
         canUseWiki ? idbGetMeta(wikiKey, null) : null, sessionKey ? idbGetMeta(sessionKey, null) : null,
         canonKey ? idbGetMeta(canonKey, null) : null,
+        canUseWiki ? idbGetMeta(cardRoleKey(wikiKey), null) : null,
     ]);
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
-    const wiki = memory || archive?.enabled ? {
-        pages: [], ...cardWiki, session: memory?.state.priorItems,
+    const roles = activeCardRoles(adapted, normalizeMaxOrder(cfg.maxOrder));
+    const wiki = memory || archive?.enabled || roles.length ? {
+        ...cardWiki, pages: [...(cardWiki?.pages || []), ...roles], session: memory?.state.priorItems,
+        adaptationRevision: roles.length ? adapted.revision : undefined,
         canon: archive?.enabled ? archive.profiles : undefined, canonRevision: archive?.revision,
     } : cardWiki;
     return { wikiKey, wiki, memory, archive };
@@ -1263,7 +1266,7 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
         const fastWbSig = Array.isArray(fastRecallBundle?.worldbookEntries)
             ? fastRecallBundle.worldbookEntries.map((e) => e.id).join(',')
             : '';
-        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, [wiki?.revision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig]);
+        const cacheKey = retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig]);
         if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
             lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true };
             renderLastPreview(cfg);
@@ -2335,11 +2338,13 @@ jQuery(async () => {
                     <details class="lorecodex-adv">
                         <summary>配置教程 · 如何检索原文？</summary>
                         <div class="lorecodex-muted"><strong>不建议开启「本卡 Wiki」和「世界书智能感知」。</strong> 前者可能重复注入人设，后者可能漏掉作者设定的触发内容。保留酒馆原生世界书即可。</div>
+                        <div class="lorecodex-muted">同人改编可在「原作人物图鉴」打开已保存的人物，点「本卡适配」，按需勾选世界观和人物范例。审核保存后仅在当前卡与书库的单人深度多轮检索中使用。上述两项保持关闭即可。</div>
                         <div class="lorecodex-muted">首次使用只需启用 LoreCodex，选好已建目录的原作书库，保留「深度多轮翻树」。无需导入角色卡或改动原世界书。</div>
                         <div class="lorecodex-muted"><strong>以前开过本卡 Wiki？</strong> 在「高级选项 → 本卡 Wiki」打开 Wiki，展开「读取与改稿权限」，取消勾选「允许多轮 Agent 读取本卡 Wiki」，点击「保存本卡 Wiki」。已有页面会保留。</div>
                         <div class="lorecodex-muted"><strong>也不需要其他资料？</strong> 按需关闭以下功能。</div>
                         <ul class="lorecodex-muted">
                             <li>打开图鉴，关闭「允许 Agent 读取图鉴」。同一书库的所有角色卡都会受影响。将下方「高级选项 → 聊天建档」设为「关闭」。</li>
+                            <li>如启用过本卡适配，在图鉴中逐个打开标有「本卡适配已启用」的人物，点击「本卡适配 → 停用并保留」。</li>
                             <li>在「高级选项」中查看便签，点击「停用并保留摘录」。若显示「开启本局记忆」，保持原样。</li>
                             <li>在「高级选项」中关闭「世界书智能感知」，保留顶部的「启用」。酒馆自身仍可加载世界书。</li>
                         </ul>
@@ -2428,6 +2433,7 @@ jQuery(async () => {
             const { archive, research, batchQueue } = await openCorpusResearch(corpus, cfg);
             const session = sessionKey ? await idbGetMeta(sessionKey, { revision: 0, enabled: false, history: [] }) : null;
             const wiki = key ? await idbGetMeta(key, null) : null;
+            const adaptations = key && corpus ? await idbGetMeta(cardRoleKey(key), { revision: 0, roles: [] }) : null;
             let savedRevision = wiki?.revision ?? 0;
             const isCurrent = () => corpus === wikiCorpus(cfg) && key === currentWikiKey(getContext(), cfg) && chatId === getContext()?.chatId;
             if (!isCurrent()) return;
@@ -2461,6 +2467,20 @@ jQuery(async () => {
                 initialTab, initialName, loadCharacters,
                 recentPeople: snap?.wikiKey === key ? snap.characterLookups : [],
                 card: key ? ctx.characters[ctx.characterId] : null, wiki, worldInfoMod,
+                adaptations,
+                adaptationApi: () => {
+                    if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                    return buildApiConfig(cfg);
+                },
+                saveAdaptations: async roles => {
+                    if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');
+                    const next = { revision: adaptations.revision + 1, roles };
+                    if (!await idbSetMeta(cardRoleKey(key), next, { expectedRevision: adaptations.revision })) {
+                        throw new Error('保存失败或本卡适配已变化，请重新打开。');
+                    }
+                    Object.assign(adaptations, next);
+                    if (isCurrent()) invalidate();
+                },
                 archive, corpus, research, batchQueue, maxOrder, readScene,
                 canonDraft: snap?.wikiKey === key && snap.canonRevision === archive?.revision ? snap.canonDraft : null,
                 saveArchive: async (enabled, profiles, resolvedDraft) => {

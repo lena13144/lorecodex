@@ -160,6 +160,7 @@ async function testLibraryDialog(openWikiEditor) {
   const tabs = ['canon', 'wiki', 'memory'].map(tab => ({ dataset: { tab }, setAttribute() {} }));
   const element = () => ({
     dataset: {}, value: '', children: [], classList: { toggle() {} },
+    close() { this.onclose?.(); }, remove() {}, removeEventListener() {},
     addEventListener() {}, setAttribute() {}, focus() {}, setSelectionRange() {}, showModal() {},
     append(...nodes) { this.children.push(...nodes); },
     replaceChildren(...nodes) { this.children = nodes; },
@@ -227,6 +228,28 @@ async function testLibraryDialog(openWikiEditor) {
     assert(!archive.profiles[0].unfiled);
     assert.equal(get('canon-preview').hidden, false);
     assert.equal(get('badges').children[0].textContent, '原作档案已建档');
+    assert(get('adapt').hidden);
+
+    elements.clear();
+    const adaptations = { revision: 0, roles: [] };
+    const before = JSON.stringify(archive);
+    openWikiEditor({
+      initialTab: 'canon', initialName: '人物42', corpus: 'demo', card: { name: '特市' }, wiki: null,
+      archive, adaptations, saveAdaptations: async roles => { adaptations.roles = roles; },
+      loadCharacters: async () => ({ people, maxOrder: 2 }),
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert(!get('adapt').hidden);
+    get('adapt').onclick();
+    elements.get('textarea').value = '## 身份\n邮差\n## 口吻\n简短';
+    await get('save-role').onclick();
+    assert.equal(adaptations.roles[0].name, '人物42');
+    assert(adaptations.roles[0].enabled);
+    assert.match(get('adapt').textContent, /已启用/);
+    get('adapt').onclick();
+    await get('disable-role').onclick();
+    assert(!adaptations.roles[0].enabled);
+    assert.equal(JSON.stringify(archive), before);
 
     elements.clear();
     openWikiEditor({
@@ -964,6 +987,33 @@ export async function testStExtension() {
     lc.context.characterId = 0;
     const key = wikiStorageKey(lc.context, 'demo');
     const page = { id: 'voice', title: '口吻', body: '关心时先行动。', order: null };
+    const { adaptationSources, generateAdaptation } = await import(pathToFileURL(path.join(EXT_SRC, 'card_adaptation.js')).href);
+    const { activeCardRoles, cardRoleKey } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
+    const rows = adaptationSources(card, { enabled: false, pages: [
+      { ...page, order: 2 }, { ...page, id: 'hidden', body: '后期', order: 3 },
+    ] }, null, 2);
+    assert.deepEqual(rows.map(p => p.body), [page.body, '寡言', '短句']);
+    const original = { name: '小岚', card: '## 原作\n领航员\n## 口吻\n寡言' };
+    const body = '## 扮演速记\n沉默\n## 本卡身份\n邮差';
+    const api = { chatBase: 'https://example.invalid/v1', chatKey: 'mock', chatModel: 'mock', llmStream: false };
+    const oldFetch = globalThis.fetch;
+    let request, generated;
+    try {
+      globalThis.fetch = async (_, init) => {
+        request = JSON.parse(init.body);
+        return new Response(JSON.stringify({ choices: [{ message: { content: body } }] }), { headers: { 'Content-Type': 'application/json' } });
+      };
+      await assert.rejects(generateAdaptation(api, original, 2, []), /至少/);
+      await assert.rejects(generateAdaptation(api, original, 1, rows), /超出/);
+      assert(!request);
+      generated = await generateAdaptation(api, original, 2, rows.slice(0, 1));
+      assert.deepEqual(JSON.parse(request.messages[1].content), { name: original.name, original: original.card, sources: [rows[0]] });
+      assert.deepEqual(generated, { body, order: 2 });
+    } finally { globalThis.fetch = oldFetch; }
+    const roleStore = { revision: 1, roles: [{ ...generated, enabled: true, name: '小岚', title: '小岚 · 本卡适配', id: 'adapt_lan' }] };
+    assert.equal(activeCardRoles(roleStore, 1).length, 0);
+    assert.equal(activeCardRoles(roleStore, 2).length, 1);
+    assert.notEqual(cardRoleKey(key), cardRoleKey(wikiStorageKey(lc.context, 'other')));
     const { wikiPackAdditions, openWikiEditor } = await import(pathToFileURL(path.join(EXT_SRC, 'wiki_editor.js')).href);
     await testLibraryDialog(openWikiEditor);
     const pack = { format: 'lorecodex-role-wiki', version: 1, pages: [page] };
@@ -1018,6 +1068,19 @@ export async function testStExtension() {
     await run(turn, 'swipe');
     assert.equal(lc.payloads.length, 1);
     assert(lc.prompts.at(-1).text.includes('改稿。'));
+    const originalSearch = lc.searchResult;
+    wiki.enabled = false;
+    lc.meta[cardRoleKey(key)] = roleStore;
+    roleStore.roles[0].order = null;
+    const [adapted] = activeCardRoles(roleStore, null);
+    lc.searchResult = () => ({ wiki_pages: [adapted], traversal: { read_wiki: [adapted.id] }, scenes: [], skip: false });
+    await run(turn, 'swipe');
+    assert.deepEqual(lc.payloads[0].roleWiki.pages, [adapted]);
+    assert(lc.prompts.at(-1).text.includes('邮差'));
+    roleStore.roles[0].enabled = false;
+    await run(turn, 'swipe');
+    assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
+    roleStore.roles[0].enabled = true;
     card.avatar = 'other.png';
     await run(turn);
     assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
@@ -1025,6 +1088,9 @@ export async function testStExtension() {
     settings.retrievalMode = 'low-cost';
     await run(turn);
     assert(!lc.payloads[0].roleWiki);
+    delete lc.meta[cardRoleKey(key)];
+    wiki.enabled = true;
+    lc.searchResult = originalSearch;
     settings.retrievalMode = 'agent';
     const { patchWikiSection, wikiSections, sessionStorageKey, sessionState } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
     const profile = { ...page, body: '## 口吻\n少说话。\n## 秘密\n不能透露。\n## 动作\n递杯子。', lockedSections: ['秘密'] };

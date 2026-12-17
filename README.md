@@ -174,10 +174,10 @@ LoreCodex 的做法是：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
-| `lorecodex-sillytavern-tauritavern-extension-v4.0.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、纯 Agentic Search 与零向量 Decision 快速引擎（含幕级 `±1` `characters`/`arc_ids` 硬剪枝、多 Key 自动均摊与角色时间线）、创意工坊与 `.loreindex.json` 锚点缝合、自定义检索提示词、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
-| `lorecodex-cloud-builder-kit-v4.0.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
-| `lorecodex-agent-dsh-mcp-plugin-v4.0.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
-| `lorecodex-full-server-workbench-v4.0.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
+| `lorecodex-sillytavern-tauritavern-extension-v4.1.0.zip` | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、IndexedDB / `st-files` 双模前端引擎、纯 Agentic Search 与零向量 Decision 快速引擎（含幕级 `±1` `characters`/`arc_ids` 硬剪枝、多 Key 自动均摊与角色时间线）、创意工坊与 `.loreindex.json` 锚点缝合、自定义检索提示词、内嵌工作台 UI、前端建库与 LLM 目录升级器、`demo-chronicles.lorepack.json` |
+| `lorecodex-cloud-builder-kit-v4.1.0.zip` | 用云端 AI 建库（Gemini / Claude / Grok / Qoder / WorkBuddy 等） | 零依赖 Python 脚本（`build_novel.py`、`build_lore.py`、`slice_batches.py`、`pack_lorepack.py`）和 `AGENT_INSTRUCTIONS.md`，连同小说发给云端 AI 即可生成 `.lorepack.json`，无需另配 API Key |
+| `lorecodex-agent-dsh-mcp-plugin-v4.1.0.zip` | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | DeepSeek Harness (`@deepseek-ai/cordis`) 插件、MCP stdio 服务端、Agent Skill 与核心树引擎（不含酒馆和 Web UI） |
+| `lorecodex-full-server-workbench-v4.1.0.zip` | 独立运行桌面工作台 / 本地命令行建库 | 完整 Node HTTP 服务端（`127.0.0.1:5240`，也可绕过部分中转站的浏览器 CORS 限制）、独立 Web UI、Python 批量建树脚本、酒馆扩展与 Agent 插件 |
 
 ---
 
@@ -221,6 +221,16 @@ dsh plugin --profile web add "github:lena13144/lorecodex"
 独立 WebUI 用于建库、浏览目录和检索原文。酒馆内的工作台按书库、当前卡和当前聊天分区。左栏可搜人物、页面或记忆栏目，在桌面端还可点小节跳转。原作档案和本卡 Wiki 分别保存，本局记忆的开关和清空立即生效。
 
 审阅时先读「扮演卡」，点「编辑扮演卡」修改 Markdown，切到「原著证据」核对陈述、引文和序号。点「查看原幕」可从当前书库调出原文并高亮引文。切换这两个视图会保留编辑内容，保存只改卡文，不会改写证据。剧情进度低于最晚证据时整份档案锁定。旧档案没有扮演卡时先显示证据，可手工补写卡文。
+
+### 同人角色如何融入当前卡（v4.1.0）
+
+临时登场可以直接查原作。需要长期扮演、且身份要随世界观变化时，再使用「本卡适配」。**本卡 Wiki 自动读取、世界书智能感知都建议保持关闭。** 原作者的世界书照常触发。
+
+1. 在单人聊天选好书库和「深度多轮翻树」。打开「原作人物图鉴」，选中已保存且完整解锁的档案，点击「本卡适配」。待审稿请先审核保存。
+2. 展开「选择世界观与人物范例」，先预览再勾选。可从已保存的本卡 Wiki、角色卡、绑定世界书里挑选时代背景、身份规则和一两个作者写好的同类人物。没有 Wiki 也可以。角色卡与世界书没有原作进度标记，请自行避开剧透。
+3. 点击「生成适配草稿」会将人物名、原作档案和勾选内容发给配置的旁路模型，合计上限 6 万字符，可能产生费用。也可直接手写至少两个不同的 `##` 小节。
+4. 例如让维普蕾在特市登场，可以保留她的说话节奏，核对新职业是否符合当地设定，删去未经确认的旧识和预设好感。可选登场契机只供参考。点击「审核通过，保存并启用」后，Tree Agent 才可按需选用这份档案，正文模型无需调用工具。
+5. 同一角色卡和书库的不同聊天共享适配。适配沿用原作证据和所选 Wiki 页中最晚的进度，保存在当前浏览器的本地数据库。不会改写原作档案或世界书。关闭图鉴读取或删除原作档案不会停用适配，请在「本卡适配」里点「停用并保留」。原作或世界观更新后请手动复核。
 
 ### 本卡 Wiki（高级选项，目前不建议开启）
 

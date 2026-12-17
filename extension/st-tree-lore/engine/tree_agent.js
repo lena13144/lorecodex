@@ -1867,6 +1867,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
             userPromptText += '\n\n【LoreSense 快速召回清单（已初筛的世界书 / 本卡 Wiki / 原作图鉴；按需保留、裁剪或用 read_wiki 精读）】\n' + JSON.stringify(fastRecall);
         }
         if (hasWiki) userPromptText += '\n\n【当前角色 Wiki 目录 · [页 ID, 标题, 可选小节名列表, 锁定小节名列表]】\n' + JSON.stringify(wiki.directory);
+        if (wiki.directory.some(([id]) => id.startsWith('adapt_'))) {
+            userPromptText += '\n涉及有「本卡适配」的人物时，优先 read_wiki 并选用对应适配页。当前身份、关系与认知以卡内明示设定和用户审定的适配为准。原作可补充性格与口吻，勿把原作经历或可选登场契机当作本局事实。';
+        }
         const { lookups, excerpts } = canonEnabled
             ? matchCharacters([onDemand, query].filter(Boolean).join('\n'), maxOrder, canon, wiki)
             : { lookups: [], excerpts: new Map() };

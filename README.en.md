@@ -134,14 +134,20 @@ Runs purely in the browser by default—no backend process required on desktop o
 
 ---
 
+## Card-specific character profiles (v4.1.0)
+
+In a solo chat, open a saved, fully unlocked character in the original character library and choose **本卡适配**. Preview and select a few saved Wiki pages, character card fields or bound worldbook entries. Generating a draft sends the name, original profile and selected material to your configured retrieval model. Review the proposed identity and relationships, then save to enable. You can also write the profile manually using two or more distinct Markdown level-two headings.
+
+The approved profile is available to multi-turn retrieval across chats with the same card and corpus. It stays separate from the shared original and the author's worldbook. Leave automatic Wiki reading and LoreSense off. Use **停用并保留** to disable an adaptation separately.
+
 ## Release Packages & Agent Integrations (DeepSeek Harness / MCP / Skill)
 
 [**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) provides **4 standalone packages** so you only download what you need:
 
-1. **`lorecodex-sillytavern-tauritavern-extension-v4.0.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure Agentic Search & zero-vector Decision fast engine (scene-level `±1` `characters`/`arc_ids` hard-pruning, automatic multi-key sharding, character timeline), Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
-2. **`lorecodex-cloud-builder-kit-v4.0.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
-3. **`lorecodex-agent-dsh-mcp-plugin-v4.0.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
-4. **`lorecodex-full-server-workbench-v4.0.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
+1. **`lorecodex-sillytavern-tauritavern-extension-v4.1.0.zip`** — Frontend extension for SillyTavern & TauriTavern (mobile/desktop): sidebar card, IndexedDB / `st-files` dual-storage engine, pure Agentic Search & zero-vector Decision fast engine (scene-level `±1` `characters`/`arc_ids` hard-pruning, automatic multi-key sharding, character timeline), Workshop & `.loreindex.json` anchor stitching, custom retrieval prompt, embedded workbench UI, in-browser TXT/GB18030/EPUB/JSON builders, LLM directory upgrader, and `demo-chronicles.lorepack.json`.
+2. **`lorecodex-cloud-builder-kit-v4.1.0.zip`** — Zero-dependency Python scripts (`build_novel.py`, `build_lore.py`, `slice_batches.py`, `pack_lorepack.py`) plus `AGENT_INSTRUCTIONS.md`. Upload alongside your novel to a cloud AI task (Gemini / Claude / Grok / Qoder / WorkBuddy, etc.) to produce a `.lorepack.json` without an external API key.
+3. **`lorecodex-agent-dsh-mcp-plugin-v4.1.0.zip`** — Agent-only bundle containing the **DeepSeek Harness (`@deepseek-ai/dsh` / Cordis)** plugin (`src/dsh_plugin.js` + `cordis.patch.yml`), zero-dependency **MCP stdio server** (`src/mcp_server.js`), and **Agent Skill** (`skills/lorecodex/SKILL.md`), exposing 9 tools (`lorecodex_list_corpora`, `lorecodex_list_series`, `lorecodex_list_arcs`, `lorecodex_expand_arc`, `lorecodex_grep_scenes`, `lorecodex_read_scenes`, `lorecodex_build_corpus`, `lorecodex_update_index_meta`, and `lorecodex_ask_agent`).
+4. **`lorecodex-full-server-workbench-v4.1.0.zip`** — Full package with the optional Node HTTP server (`src/server.js`, also useful for bypassing browser CORS on custom API relays), Python CLI builders (`builders/`, with web/MediaWiki noise stripping and `--h1-is-volume` / `--strip-block` / `--allow-noisy`), standalone workbench UI, SillyTavern extension, and agent integrations.
 
 ```bash
 # Install directly into DeepSeek Harness (dsh)

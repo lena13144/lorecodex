@@ -7,6 +7,19 @@ export function wikiStorageKey(ctx, corpus) {
     return 'role_wiki:' + JSON.stringify([avatar, corpus || '']);
 }
 
+export function cardRoleKey(wikiKey) {
+    return wikiKey ? 'card_roles:' + wikiKey : '';
+}
+
+const adaptationScope = '本卡适配，原作经历不自动成立';
+
+// Approved adaptations are L2 card pages, independent of shared L3 profiles and the optional Wiki.
+export function activeCardRoles(store, maxOrder) {
+    return (store?.roles || []).filter(p => p.enabled && wikiPageValid(p) && cleanCanonCard(p.body)
+        && !(maxOrder > 0 && p.order > maxOrder)).map(({ id, title, body, order, name, aliases }) =>
+        ({ id, title, body, order, aliases: aliases || [name], entityId: name, scope: adaptationScope }));
+}
+
 export function cardWikiSources(card, book) {
     const data = card?.data || card || {};
     const rows = [];
@@ -392,6 +405,7 @@ export function createWikiReader(wiki, maxOrder) {
             const id = proposal.page_id || '';
             if (id === sessionPageId || String(id).startsWith('@canon-') || (id && !read.has(id))) return null;
             const original = pages.get(id);
+            if (original?.scope === adaptationScope) return null;
             if (proposal.section) {
                 if (!original || (grants.get(id) && !grants.get(id).includes(proposal.section))) return null;
                 if (!patchWikiSection(original, proposal.section, proposal.body)) return null;

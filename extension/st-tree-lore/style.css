@@ -99,6 +99,23 @@
         background: linear-gradient(115deg, color-mix(in srgb, var(--seal) 9%, transparent), var(--wash));
     }
     & [data-identity] { border-inline-start: 3px solid var(--seal); }
+    & [data-adapt] { padding: 5px 12px; border: 1px solid var(--accent); border-radius: 6px; margin-top: 8px; }
+    & [data-adaptation] {
+        width: min(760px, 94vw); max-height: 90dvh; overflow: auto; box-sizing: border-box;
+        color: var(--ink); background: linear-gradient(var(--paper), var(--paper)), #201d1a;
+        margin: auto; padding: clamp(14px, 3vw, 28px); border: 1px solid var(--line); border-radius: 8px;
+        &::backdrop { background: #0009; }
+        & summary { cursor: pointer; }
+        & [data-materials] { padding: 12px; margin: 14px 0; background: var(--wash); }
+        & [data-options] { max-height: 26dvh; overflow: auto; }
+        & [data-options] > div { display: flex; gap: 10px; padding: 6px; align-items: baseline; border-bottom: 1px solid var(--line); }
+        & details > details, & [data-options] details { min-width: 0; }
+        & [data-options] details div { white-space: pre-wrap; color: var(--quiet); }
+        & textarea { min-height: 30dvh; }
+        & [role=status] { color: var(--accent); }
+        & .actions { flex-wrap: wrap; margin-top: 12px; }
+        & :is([data-generate-role], [data-save-role]) { padding: 8px 14px; background: var(--seal); color: white; border-radius: 6px; }
+    }
     & [data-count] { color: var(--quiet); font: bold 17px var(--serif); }
     & [data-badges] { display: flex; gap: 6px; flex-wrap: wrap; margin: 10px 0; }
     & [data-badge] {

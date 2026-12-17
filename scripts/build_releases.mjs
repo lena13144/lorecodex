@@ -166,6 +166,9 @@ function main() {
       path.join(agentStage, 'src', 'core', f)
     );
   }
+  const adapter = path.join('loresense', 'worldbook_adapter.js');
+  fs.mkdirSync(path.join(agentStage, 'src', 'core', 'loresense'), { recursive: true });
+  fs.copyFileSync(path.join(ROOT, 'extension', 'st-tree-lore', 'engine', adapter), path.join(agentStage, 'src', 'core', adapter));
   copyRecursive(path.join(ROOT, 'builders'), path.join(agentStage, 'builders'));
   copyRecursive(path.join(ROOT, 'skills'), path.join(agentStage, 'skills'));
   const wikiExample = path.join('examples', 'wiki', 'lan.json');
