@@ -241,6 +241,8 @@ const EXTERNAL_MANAGED_COMMENT_RE = /^(?:TavernDB-|ACU-CustomExport)/i;
  */
 export function isExternalIndexedEntry(entry) {
     if (!entry || typeof entry !== 'object') return false;
+    // Entries LoreCodex mirrored into a native lorebook are triggered by SillyTavern; never feed them back to retrieval.
+    if (entry.extensions?.lorecodex) return true;
     const rawTitle = String(entry.title || entry.comment || '').trim();
     if (rawTitle && EXTERNAL_MANAGED_COMMENT_RE.test(rawTitle)) return true;
     const keys = normalizeKeyList(entry.keys ?? entry.key);

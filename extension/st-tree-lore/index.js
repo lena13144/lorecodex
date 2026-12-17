@@ -1231,10 +1231,12 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
     const roles = activeCardRoles(adapted, normalizeMaxOrder(cfg.maxOrder));
+    // People handed to the native lorebook must not be injected a second time from the shared original.
+    const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
     const wiki = memory || archive?.enabled || roles.length ? {
         ...cardWiki, pages: [...(cardWiki?.pages || []), ...roles], session: memory?.state.priorItems,
-        adaptationRevision: roles.length ? adapted.revision : undefined,
-        canon: archive?.enabled ? archive.profiles : undefined, canonRevision: archive?.revision,
+        adaptationRevision: roles.length || handed.size ? adapted.revision : undefined,
+        canon: archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : undefined, canonRevision: archive?.revision,
     } : cardWiki;
     return { wikiKey, wiki, memory, archive };
 }
@@ -2467,6 +2469,7 @@ jQuery(async () => {
                 initialTab, initialName, loadCharacters,
                 recentPeople: snap?.wikiKey === key ? snap.characterLookups : [],
                 card: key ? ctx.characters[ctx.characterId] : null, wiki, worldInfoMod,
+                st: { worldInfoMod, headers: stGetRequestHeaders, saveSettings: scriptMod.saveSettings },
                 adaptations,
                 adaptationApi: () => {
                     if (!isCurrent() || normalizeMaxOrder(cfg.maxOrder) !== maxOrder) throw new Error('聊天或进度已变化，请重新打开。');

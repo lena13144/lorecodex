@@ -14,8 +14,9 @@ export function cardRoleKey(wikiKey) {
 const adaptationScope = '本卡适配，原作经历不自动成立';
 
 // Approved adaptations are L2 card pages, independent of shared L3 profiles and the optional Wiki.
+// A role handed to a native lorebook (role.native) is injected by SillyTavern, never by us.
 export function activeCardRoles(store, maxOrder) {
-    return (store?.roles || []).filter(p => p.enabled && wikiPageValid(p) && cleanCanonCard(p.body)
+    return (store?.roles || []).filter(p => p.enabled && !p.native && wikiPageValid(p) && cleanCanonCard(p.body)
         && !(maxOrder > 0 && p.order > maxOrder)).map(({ id, title, body, order, name, aliases }) =>
         ({ id, title, body, order, aliases: aliases || [name], entityId: name, scope: adaptationScope }));
 }

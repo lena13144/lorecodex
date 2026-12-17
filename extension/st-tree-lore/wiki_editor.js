@@ -78,7 +78,7 @@ function markdown(target, body) {
     }
 }
 
-export function openWikiEditor({ initialTab, initialName, loadCharacters, recentPeople = [], card, wiki, worldInfoMod, draft, save, session, saveSession, archive, corpus, maxOrder, readScene, canonDraft, research, batchQueue, importCanon, saveArchive, adaptations, adaptationApi, saveAdaptations }) {
+export function openWikiEditor({ initialTab, initialName, loadCharacters, recentPeople = [], card, wiki, worldInfoMod, st, draft, save, session, saveSession, archive, corpus, maxOrder, readScene, canonDraft, research, batchQueue, importCanon, saveArchive, adaptations, adaptationApi, saveAdaptations }) {
     if (document.getElementById('lorecodex_wiki_dialog')) return;
     const dialog = document.createElement('dialog');
     dialog.id = 'lorecodex_wiki_dialog';
@@ -505,7 +505,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
         adapt.disabled = maxOrder > 0 && adapted?.order > maxOrder;
         adapt.textContent = '本卡适配' + (adapt.disabled ? ' · 进度未解锁' : adapted ? (adapted.enabled ? ' · 已启用' : ' · 已停用') : '');
         adapt.onclick = () => openAdaptation({
-            parent: dialog, profile: selected, aliases, card, wiki, worldInfoMod, maxOrder,
+            parent: dialog, profile: selected, aliases, card, wiki, worldInfoMod, st, maxOrder,
             store: adaptations, api: adaptationApi,
             save: async roles => {
                 checkCapacity(roles);

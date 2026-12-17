@@ -1081,6 +1081,16 @@ export async function testStExtension() {
     await run(turn, 'swipe');
     assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
     roleStore.roles[0].enabled = true;
+    roleStore.revision++;
+    await run(turn, 'swipe');
+    assert(lc.prompts.at(-1).text.includes('邮差'));
+    const native = { book: 'LoreCodex - 测试', uid: 0, hash: 'x' };
+    roleStore.roles[0].native = native;
+    roleStore.revision++;
+    await run(turn, 'swipe');
+    assert.equal(lc.payloads.length, 1, 'handoff must invalidate the cached local adaptation');
+    assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text, 'a role handed to the native lorebook must not be injected again');
+    delete roleStore.roles[0].native;
     card.avatar = 'other.png';
     await run(turn);
     assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
@@ -1216,6 +1226,13 @@ export async function testStExtension() {
       const prompt = lc.prompts.at(-1).text;
       assert(prompt.includes('原作人物档案') && prompt.includes('亲历大潮') && !prompt.includes('领航员'));
     }
+    const handedKey = cardRoleKey(wikiStorageKey(lc.context, 'demo'));
+    lc.meta[handedKey] = { revision: 1, roles: [{ ...roleStore.roles[0], native }] };
+    await run([userMsg('小岚还记得那晚吗？')], 'swipe');
+    assert.equal(lc.payloads.length, 1, 'native handoff must invalidate cached canon even with no local roles');
+    assert.deepEqual(lc.payloads[0].roleWiki.canon, []);
+    assert(!lc.prompts.at(-1).text.includes('亲历大潮'));
+    delete lc.meta[handedKey];
     const queueKey = 'canon_queue:"demo"';
     lc.packs[0].config.aliases = { 林舟: ['小舟'] };
     const encounter = [userMsg('小岚和小舟还记得那晚吗？')];
@@ -1308,6 +1325,7 @@ export async function testStExtension() {
       assert(idxL1 > 0 && idxL1 < idxL2Wiki && idxL2Wiki < idxL2Wb && idxL2Wb < idxL3 && idxL3 < idxL4,
         'unified assembler must preserve L1 -> L2(Wiki/Worldbook) -> L3(Canon) -> L4(Scenes) order without dropping canon layer');
     }
+    await testNativeLorebook();
     console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
     console.log('  PASS: cross-card canon profiles, progress gating and disable');
     console.log('  PASS: section edits, chat isolation, swipe rollback and external memory coexistence');
@@ -1318,6 +1336,63 @@ export async function testStExtension() {
     delete globalThis.__loreCodexTestHooks;
     delete globalThis.loreCodexGenerateInterceptor;
   }
+}
+
+// Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.
+async function testNativeLorebook() {
+  const { syncRoleToBook, retireNativeEntry } = await import(pathToFileURL(path.join(EXT_SRC, 'native_lorebook.js')).href);
+  const files = { '作者主书': { entries: { 0: { uid: 0, key: ['特市'], content: '作者世界规则', disable: false } } },
+    '其他附加书': { entries: {} } };
+  const wi = {
+    world_names: Object.keys(files), world_info: { charLore: [{ name: 'tes', extraBooks: ['其他附加书'] }] },
+    updateWorldInfoList: async () => { wi.world_names = Object.keys(files); },
+    loadWorldInfo: async n => structuredClone(files[n]),
+    createWorldInfoEntry: (_n, data) => { const uid = Object.keys(data.entries).length; return data.entries[uid] = { uid, key: [], content: '', disable: false }; },
+    saveWorldInfo: async (n, d) => { files[n] = structuredClone(d); },
+    charUpdateAddAuxWorld: async (avatar, book) => {
+      const row = wi.world_info.charLore.find(e => e.name === avatar.replace(/\.[^/.]+$/, ''));
+      row.extraBooks = [...new Set([...row.extraBooks, book])];
+    },
+  };
+  const st = { worldInfoMod: wi, headers: () => ({}), saveSettings: async () => {} };
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url, init) => {
+    const out = url.endsWith('/api/worldinfo/get') ? files[JSON.parse(init.body).name]
+      : { settings: JSON.stringify({ world_info_settings: { world_info: wi.world_info } }) };
+    return new Response(JSON.stringify(out), { headers: { 'Content-Type': 'application/json' } });
+  };
+  try {
+    const card = { name: '测试卡', avatar: 'tes.png' };
+    const role = { id: 'adapt_a', name: '维普蕾', title: '维普蕾 · 本卡适配', aliases: ['维普蕾', 'Vepley'], body: '## 扮演速记\n警惕\n## 本卡身份\n邮差' };
+    const first = await syncRoleToBook({ st, card, role, ask: () => true });
+    assert.equal(first.book, 'LoreCodex - 测试卡');
+    await syncRoleToBook({ st, card, role: { ...role, native: first }, ask: () => true });
+    const book = files[first.book];
+    assert.equal(Object.keys(book.entries).length, 1, 'syncing twice keeps a single entry');
+    assert.deepEqual(book.entries[0].key, role.aliases);
+    assert.deepEqual(wi.world_info.charLore[0].extraBooks, ['其他附加书', first.book], 'existing bindings stay');
+    assert.equal(files['作者主书'].entries[0].content, '作者世界规则');
+    // Hand edits and trigger tuning: refuse by default, keep the user's keys when overwriting.
+    book.entries[0].content += '\n手改'; book.entries[0].key = ['维普蕾', '邮差'];
+    await assert.rejects(syncRoleToBook({ st, card, role: { ...role, native: first }, ask: () => false }), /取消/);
+    assert(files[first.book].entries[0].content.endsWith('手改'));
+    await syncRoleToBook({ st, card, role: { ...role, native: first }, ask: () => true });
+    assert.deepEqual(files[first.book].entries[0].key, ['维普蕾', '邮差']);
+    // A foreign book of the same name and another card's book are never overwritten.
+    files['LoreCodex - 外来'] = { entries: { 0: { uid: 0, content: '别人的书' } } };
+    await assert.rejects(syncRoleToBook({ st, card: { name: '外来', avatar: 'tes.png' }, role, ask: () => true }), /并非 LoreCodex/);
+    await assert.rejects(syncRoleToBook({ st, card: { name: '测试卡', avatar: 'other.png' }, role, ask: () => true }), /另一张/);
+    // A deleted entry is recreated only on request; retiring disables instead of deleting.
+    delete files[first.book].entries[0];
+    await assert.rejects(syncRoleToBook({ st, card, role: { ...role, native: first }, ask: () => false }), /取消/);
+    const again = await syncRoleToBook({ st, card, role: { ...role, native: first }, ask: () => true });
+    await retireNativeEntry({ st, card, role: { ...role, native: again } });
+    assert.equal(files[first.book].entries[again.uid].disable, true);
+    // Failed write is reported, not marked as synced.
+    wi.saveWorldInfo = async () => {};
+    await assert.rejects(syncRoleToBook({ st, card, role: { ...role, body: '## 一\n改\n## 二\n改' }, ask: () => true }), /回读不一致/);
+  } finally { globalThis.fetch = oldFetch; }
+  console.log('  PASS: native lorebook sync keeps author books, dedupes, protects hand edits and verifies the file');
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
