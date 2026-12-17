@@ -810,6 +810,38 @@ export async function testStExtension() {
           assert.strictEqual(r2.modeUsed, 'decision', 'second request to cached origin must go directly via ST /proxy/');
           assert.strictEqual(seenUrls.length, 3, 'cached origin should skip failed direct fetch on second call');
           assert(seenUrls[2].startsWith('/proxy/'), 'cached origin call must target /proxy/');
+          const { postChatCompletion } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+          const originalFetch = globalThis.fetch;
+          const url = 'https://chat-cors.example.com/v1/chat/completions';
+          const calls = [];
+          try {
+            globalThis.fetch = async (target, init) => {
+              calls.push(target);
+              if (target === url) throw new TypeError('Failed to fetch');
+              assert.equal(init.headers['X-CSRF-Token'], 'csrf-st-1');
+              assert.equal(init.headers.Authorization, 'Bearer test');
+              assert.equal(JSON.parse(init.body).model, 'test');
+              return Response.json({ choices: [{ message: { content: 'ok' } }] });
+            };
+            const result = await postChatCompletion({ url, key: 'test', body: { model: 'test' } });
+            assert.equal(result.choices[0].message.content, 'ok');
+            assert.deepEqual(calls, [url, '/proxy/' + encodeURIComponent(url)]);
+            const { fetchWithStCorsProxyFallback: request } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+            const direct = async target => { assert.equal(target, url); throw new TypeError('Failed to fetch'); };
+            await assert.rejects(request(direct, url, {}, 'direct'), /Failed to fetch/);
+            const fresh = 'https://models.example.com/v1/models';
+            const proxy = async target => {
+              assert.equal(target, '/proxy/' + encodeURIComponent(fresh));
+              return new Response('unknown model', { status: 404 });
+            };
+            assert.equal((await request(proxy, fresh, {}, 'proxy')).status, 404);
+            const disabled = async () => new Response('CORS proxy is disabled.', { status: 404 });
+            await assert.rejects(request(disabled, fresh, {}, 'proxy'), /enableCorsProxy/);
+            const local = 'http://127.0.0.1:8000/models';
+            assert.equal(await request(async target => target, local, {}, 'proxy'), local);
+          } finally {
+            globalThis.fetch = originalFetch;
+          }
         } finally {
           if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
           if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;

@@ -128,6 +128,7 @@ Runs purely in the browser by default—no backend process required on desktop o
    ```
 2. **Open the panel**: Expand **LoreCodex 典籍检索** in the sidebar. It comes with a sample corpus preloaded, light/dark themes, enable switch, corpus selector with character binding, an **LLM Index Progress Bar**, last-retrieval summary, and **打开 LoreCodex 大面板** (or run `/loreui`).
 3. **Configure a model and import text**:
+   - In the SillyTavern workbench, **模型 → 跨域请求（CORS）** offers automatic fallback on network errors (default), always proxy, or direct only. Fetching models previews your selection. Save to apply it in this browser for this Tavern origin. Proxying shares API keys and request bodies with the Tavern server. Only enable `enableCorsProxy: true` on a trusted server and restart it.
    - Click **去配置** (or **模型** in the workbench) and enter any OpenAI-compatible **API Base URL**, **API Key**, and model (leave `Max Tokens` blank to use the model's native limit).
    - Click **导入** to load `.txt` / `.epub` / `.md` novels or `.json` worldbooks/cards. LoreCodex runs a free offline split and shows a structure preflight report first; once it looks right, start LLM directory building with IndexedDB checkpoint resume.
    - Use **书库管理** to check LLM coverage, export `.lorepack.json`, or delete corpora, and **酒馆设置** to configure the spoiler gate and POV.

@@ -1,3 +1,4 @@
+import { fetchWithStCorsProxyFallback } from '../llm_stream.js';
 /**
  * LoreSense - Incremental LLM Skill Metadata Builder & Cache Merger
  *
@@ -209,7 +210,7 @@ export async function generateWorldbookSkillMeta({
         if (re) bodyObj.reasoning_effort = re;
 
         try {
-            const res = await runnerFetch(endpoint, {
+            const res = await fetchWithStCorsProxyFallback(runnerFetch, endpoint, {
                 method: 'POST',
                 headers,
                 body: JSON.stringify(bodyObj),

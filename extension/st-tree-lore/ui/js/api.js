@@ -439,6 +439,7 @@ export async function fetchConfig() {
   const cfg = await getLocalApiConfig(be);
   return {
     ...cfg,
+    stProxyMode: be.getStProxyMode(),
     chatKey: cfg.chatKey ? '***' : '',
     rerankKey: cfg.rerankKey ? '***' : '',
     decisionKeys: cfg.decisionKeys ? '***' : '',
@@ -535,6 +536,7 @@ export async function saveConfig(patch) {
     retrievalLimits: nextRetrievalLimits,
   };
   await be.idbSetMeta('local_api_config', next);
+  if (patch.stProxyMode) be.setStProxyMode(patch.stProxyMode);
   return {
     ok: true,
     config: {
@@ -547,7 +549,7 @@ export async function saveConfig(patch) {
   };
 }
 
-export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
+export async function fetchModels(baseUrl, apiKey, customHeaders = undefined, stProxyMode = undefined) {
   if (!forceLocalMode) {
     const body = { baseUrl, apiKey };
     if (customHeaders !== undefined) body.customHeaders = customHeaders;
@@ -581,9 +583,9 @@ export async function fetchModels(baseUrl, apiKey, customHeaders = undefined) {
   const mergedHeaders = be.mergeRequestHeaders
     ? be.mergeRequestHeaders({ Authorization: `Bearer ${key}` }, effHeaders)
     : { Authorization: `Bearer ${key}` };
-  const r = await fetch(`${cleanBase}/models`, {
+  const r = await be.fetchWithStCorsProxyFallback(fetch, `${cleanBase}/models`, {
     headers: mergedHeaders,
-  });
+  }, stProxyMode);
   if (!r.ok) {
     const txt = await r.text().catch(() => '');
     throw new Error(`HTTP ${r.status}${txt ? ': ' + txt.slice(0, 120) : ''}`);

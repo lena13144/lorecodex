@@ -124,6 +124,16 @@ export async function openSettingsModal() {
           <label class="fld">OpenAI 兼容 API Base URL</label>
           <input id="cfgBase" type="text" value="${esc(cfg.chatBase || '')}" />
         </div>
+        ${cfg.stProxyMode ? `
+          <div class="fld-group">
+            <label class="fld" for="cfgStProxy">跨域请求（CORS）</label>
+            <select id="cfgStProxy" class="fld-sel">
+              <option value="auto">自动回退 · 直连遇到网络错误时通过酒馆转发</option>
+              <option value="proxy">始终通过酒馆转发</option>
+              <option value="direct">仅浏览器直连</option>
+            </select>
+            <small style="color:var(--ink-muted)">转发会将 API Key 和请求内容交给酒馆服务器，需开启 enableCorsProxy。此选项仅保存在当前浏览器。</small>
+          </div>` : ''}
         <div class="fld-group">
           <label class="fld">API Key（当前为 *** 时留空则保留现有密钥）</label>
           <div style="display:flex;gap:6px;">
@@ -309,6 +319,7 @@ export async function openSettingsModal() {
       if (el) el.value = '';
     });
 
+    if (cfg.stProxyMode) $('#cfgStProxy').value = cfg.stProxyMode;
     $('#toggleCfgKey').addEventListener('click', () => {
       const inp = $('#cfgKey');
       inp.type = inp.type === 'password' ? 'text' : 'password';
@@ -375,7 +386,7 @@ export async function openSettingsModal() {
       $('#cfgStatus').textContent = '正在拉取模型列表...';
       try {
         const customHeaders = isCustomHeadersDirty() ? parseCustomHeadersInput() : undefined;
-        const j = await fetchModels($('#cfgBase').value.trim(), $('#cfgKey').value.trim(), customHeaders);
+        const j = await fetchModels($('#cfgBase').value.trim(), $('#cfgKey').value.trim(), customHeaders, $('#cfgStProxy')?.value);
         if (seq !== getModalSeq()) return;
         if (j?.ok === false) throw new Error(j.error || '拉取失败');
         const models = j.models || [];
@@ -450,6 +461,7 @@ export async function openSettingsModal() {
             return out;
           })(),
         };
+        if ($('#cfgStProxy')) patch.stProxyMode = $('#cfgStProxy').value;
         if (isCustomHeadersDirty()) patch.customHeaders = parseCustomHeadersInput();
         const newKey = $('#cfgKey').value.trim();
         if (newKey) patch.chatKey = newKey;
