@@ -237,7 +237,8 @@ export function buildRpQuery(
         .map((t) => sanitizeSurrogates(resolveReadOnlyMacros(String(t || ''), ctx)).trim())
         .filter(Boolean);
 
-    const qLexParts = lexMessages.map((m) => `${m.speaker}: ${m.text}`);
+    // Scan message bodies only (matching SillyTavern behavior) so speaker names don't falsely trigger keys every turn.
+    const qLexParts = lexMessages.map((m) => m.text);
     if (resolvedSceneNote) qLexParts.push(resolvedSceneNote);
     const qLex = qLexParts.join('\n').trim();
 

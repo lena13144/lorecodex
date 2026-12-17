@@ -106,3 +106,13 @@ export {
     mergeCachedSkillMeta,
     generateWorldbookSkillMeta,
 } from './engine/loresense/skill_builder.js';
+
+export {
+    KNOWLEDGE_LAYERS,
+    LAYER_LABELS,
+    createEntityResolver,
+    detectMissingCanonEntities,
+    wikiToLoreSenseEntries,
+    summarizeFastRecallForAgent,
+    assembleUnifiedPrompt,
+} from './engine/knowledge_layer.js';

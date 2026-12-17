@@ -580,8 +580,8 @@ export async function openLibraryModal() {
                 scenes === 0
                   ? '<span class="lib-badge">空书库</span>'
                   : llmScenes >= scenes
-                  ? `<span class="lib-badge ok">LLM 目录已就绪 (${llmScenes}/${scenes})</span>`
-                  : `<span class="lib-badge warn">待建 LLM 目录 (${llmScenes}/${scenes} 幕)</span>`;
+                  ? `<span class="lib-badge ok">智能目录已就绪 (${llmScenes}/${scenes})</span>`
+                  : `<span class="lib-badge warn">待建智能目录 (${llmScenes}/${scenes} 幕)</span>`;
               return `
                 <div class="lib-card ${isCur ? 'current' : ''}" data-lib-id="${esc(c.id)}">
                   <div class="lib-card-main">
@@ -597,7 +597,7 @@ export async function openLibraryModal() {
                   </div>
                   <div class="lib-card-actions">
                     <button type="button" class="btn-sm" data-lib-open="${esc(c.id)}" ${isCur ? 'disabled' : ''}>${isCur ? '当前' : '打开'}</button>
-                    <button type="button" class="btn-sm ${llmScenes < scenes ? 'btn-seal' : ''}" data-lib-upgrade="${esc(c.id)}">LLM 建目录</button>
+                    <button type="button" class="btn-sm ${llmScenes < scenes ? 'btn-seal' : ''}" data-lib-upgrade="${esc(c.id)}">智能目录</button>
                     <button type="button" class="btn-sm" data-lib-export="${esc(c.id)}" title="导出完整书库包（含原文）">导出</button>
                     <button type="button" class="btn-sm" data-lib-export-index="${esc(c.id)}" title="仅导出目录摘要、别名表与锚点（不含原著正文，便于创意工坊合规分享）">导出索引</button>
                     <button type="button" class="btn-sm btn-danger" data-lib-delete="${esc(c.id)}">删除</button>
@@ -736,7 +736,7 @@ export async function openCorpusModal(initialTab = 'basic') {
         <div class="modal-tab" data-ctab="aliases">别名与编制表</div>
         <div class="modal-tab" data-ctab="memory">司书手账</div>
         <div class="modal-tab" data-ctab="framing">防误判与注入包装</div>
-        <div class="modal-tab" data-ctab="upgrade">LLM 目录补全</div>
+        <div class="modal-tab" data-ctab="upgrade">智能目录补全</div>
       </div>
       <div class="modal-body">
         <div id="ctab-basic" class="ctab-pane" style="display:flex;flex-direction:column;gap:10px;">
@@ -807,7 +807,7 @@ export async function openCorpusModal(initialTab = 'basic') {
 
         <div id="ctab-upgrade" class="ctab-pane" style="display:none;flex-direction:column;gap:10px;">
           <div class="pane-sub" id="ccUpgCoverage">
-            当前 LLM 目录覆盖度：<b>${llmScenes}</b> / ${totalScenes} 幕（单幕章节自动复用幕级摘要，支持断点续传与分卷补全）
+            当前智能目录覆盖度：<b>${llmScenes}</b> / ${totalScenes} 幕（单幕章节自动复用幕级摘要，支持断点续传与分卷补全）
           </div>
           <div class="fld-group">
             <label class="fld">目标分卷范围</label>
@@ -835,7 +835,7 @@ export async function openCorpusModal(initialTab = 'basic') {
           </div>
           <div id="ccUpgEstimate" class="pane-sub"></div>
           <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
-            <button id="ccUpgStartBtn" type="button" class="btn-seal">开始原地补全 LLM 目录</button>
+            <button id="ccUpgStartBtn" type="button" class="btn-seal">补全智能目录</button>
             <button id="ccUpgStopBtn" type="button" class="btn-sm" style="display:none;">暂停并保存断点</button>
           </div>
           <div id="ccUpgJobWrap" style="display:none;flex-direction:column;gap:6px;">
@@ -914,7 +914,7 @@ export async function openCorpusModal(initialTab = 'basic') {
         '#ccAliasesList',
         aliasRows,
         '例如：可露凯, HK416, 416',
-        '暂无别名组，点击右上角「+ 添加别名组」或通过 LLM 目录补全自动提炼。',
+        '暂无别名组，点击右上角「+ 添加别名组」或通过智能目录补全自动提炼。',
         'alias'
       );
 
@@ -923,7 +923,7 @@ export async function openCorpusModal(initialTab = 'basic') {
         '#ccGlossaryList',
         glossaryRows,
         '例如：格里芬：私人军事承包商',
-        '暂无设定词条，点击右上角「+ 添加词条」或通过 LLM 目录补全自动提炼。',
+        '暂无设定词条，点击右上角「+ 添加词条」或通过智能目录补全自动提炼。',
         'glossary'
       );
 
@@ -1111,7 +1111,7 @@ export async function openCorpusModal(initialTab = 'basic') {
         skipMeta: !$('#ccUpgSynthMeta')?.checked,
       });
       if (!est.totalArcs && !est.totalCalls) {
-        estEl.textContent = '所选范围均已完成 LLM 目录构建（如需重跑请勾选“强制重生成已有摘要”）';
+        estEl.textContent = '所选范围均已完成智能目录构建（如需重跑请勾选“强制重生成已有摘要”）';
         return;
       }
       estEl.textContent = est.totalArcs > 0
@@ -1148,8 +1148,8 @@ export async function openCorpusModal(initialTab = 'basic') {
       const newTot = Number(state.index?.stats?.scenes || totalScenes) || 0;
       if ($('#ccUpgCoverage')) {
         $('#ccUpgCoverage').innerHTML = isAborted
-          ? `当前 LLM 目录覆盖度：<b>${newLlm}</b> / ${newTot} 幕（已暂停并保存断点，可随时点击「开始原地补全 LLM 目录」续传）`
-          : `当前 LLM 目录覆盖度：<b>${newLlm}</b> / ${newTot} 幕（已完成本轮补全并重载，新增别名与设定已同步至左侧标签页）`;
+          ? `当前智能目录覆盖度：<b>${newLlm}</b> / ${newTot} 幕（已暂停并保存断点，可随时点击「补全智能目录」续传）`
+          : `当前智能目录覆盖度：<b>${newLlm}</b> / ${newTot} 幕（已完成本轮补全并重载，新增别名与设定已同步至左侧标签页）`;
       }
       updateUpgEstimate();
     };
@@ -1158,7 +1158,7 @@ export async function openCorpusModal(initialTab = 'basic') {
       upgBtn.disabled = true;
       $('#ccUpgJobWrap').style.display = 'flex';
       if (reused) {
-        $('#ccUpgJobStatus').textContent = '已接管正在后台进行的 LLM 目录构建任务...';
+        $('#ccUpgJobStatus').textContent = '已接管正在后台进行的智能目录构建任务...';
       }
       startModalJobPoll({
         jobId: jobObj.id,
@@ -1171,14 +1171,14 @@ export async function openCorpusModal(initialTab = 'basic') {
           const p = job?.progress;
           if (p && p.totalCalls > 0) {
             const etaStr = p.etaMs !== null && p.etaMs !== undefined ? ` · 剩余约 ${formatDurationZh(p.etaMs)}` : '';
-            return `正在执行 LLM 目录补全（${p.percent}%${etaStr}，可切回主页面或随时暂停）`;
+            return `正在补全智能目录（${p.percent}%${etaStr}，可切回主页面或随时暂停）`;
           }
-          return '正在执行 LLM 目录补全（可切回主页面或稍候）...';
+          return '正在补全智能目录（可切回主页面或稍候）...';
         },
         onDone: async (job) => {
           $('#ccUpgJobStatus').textContent = `补全完成（耗时 ${formatDurationZh(job?.progress?.elapsedMs)}）！正在热重载书库索引...`;
           await refreshAfterUpg(false);
-          showToast(`书库「${c.id}」LLM 目录补全完成！`, 'ok');
+          showToast(`书库「${c.id}」智能目录补全完成！`, 'ok');
           upgBtn.disabled = false;
         },
         onAborted: async () => {
@@ -1200,7 +1200,7 @@ export async function openCorpusModal(initialTab = 'basic') {
     $('#ccUpgStartBtn')?.addEventListener('click', async () => {
       upgBtn.disabled = true;
       $('#ccUpgJobWrap').style.display = 'flex';
-      $('#ccUpgJobStatus').textContent = '正在提交 LLM 目录补全任务...';
+      $('#ccUpgJobStatus').textContent = '正在提交智能目录补全任务...';
       try {
         const res = await upgradeCorpus(c.id, {
           series: $('#ccUpgSeries').value,

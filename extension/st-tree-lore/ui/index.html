@@ -27,8 +27,8 @@
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" x2="12" y1="3" y2="15"/></svg>
         导入
       </button>
-      <button id="llmBuildQuickBtn" class="btn-sm desktop-only" style="display:none;" title="为当前书库执行或补全 LLM 智能目录">
-        LLM 建目录
+      <button id="llmBuildQuickBtn" class="btn-sm desktop-only" style="display:none;" title="为当前书库建立或补全智能目录">
+        智能目录
       </button>
       <button id="settingsBtn" class="btn-sm desktop-only" title="旁路模型与 API 配置">
         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.78 1 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></svg>
@@ -82,7 +82,7 @@
           <button type="button" id="cmdPaletteBtn">快速搜索 (Ctrl+K)</button>
           <button type="button" id="corpusCfgBtn">当前书库设置与别名</button>
           <button type="button" id="toggleTocBtn">显示 / 隐藏目录栏</button>
-          <button type="button" id="toggleTraceBtn">检索调试台（开发者）</button>
+          <button type="button" id="toggleTraceBtn">检索试验台</button>
           <button type="button" id="reloadCorporaBtn">重新扫描书库目录</button>
         </div>
       </div>
@@ -98,6 +98,7 @@
           <div class="seg">
             <button data-search-mode="toc" class="active">目录树</button>
             <button data-search-mode="grep">全文搜</button>
+            <button data-search-mode="chars">人物</button>
           </div>
         </div>
         <input type="text" id="tocSearch" placeholder="搜章节、人物、别名或关键词..." />
@@ -113,7 +114,7 @@
           <summary>筛选与防剧透</summary>
           <div class="toc-filter-body">
             <div id="spoilerBar" class="spoiler-bar">
-              <span id="spoilerLabel">防剧透上限 (0=全开)</span>
+              <span id="spoilerLabel">防剧透进度（0=不限）</span>
               <input type="number" id="tocMaxOrder" min="0" value="0" />
             </div>
             <div id="catBar" class="filter-strip"></div>
@@ -138,7 +139,7 @@
       <div class="stage-bar">
         <div class="stage-tabs">
           <span class="stage-tab active" data-stage="book">典籍正页</span>
-          <span class="stage-tab" data-stage="dossier">检索选段卷宗</span>
+          <span class="stage-tab" data-stage="dossier">检索结果</span>
         </div>
         <div class="stage-actions">
           <span id="stageStatus">扉页</span>
@@ -171,7 +172,7 @@
             <textarea id="qText" rows="2" placeholder="输入问题或剧情关键词，观察 Agent 翻书过程..."></textarea>
           </div>
           <details class="trace-adv-details">
-            <summary>高级调试参数（角色 / 防剧透 / 上下文）</summary>
+            <summary>高级选项</summary>
             <div class="trace-adv-body">
               <div class="grid-4">
                 <div>
@@ -187,12 +188,12 @@
                   <input type="number" id="qMaxScenes" value="0" min="0" max="12" />
                 </div>
                 <div>
-                  <label class="fld" title="0 = 无防剧透限制">防剧透序</label>
+                  <label class="fld" title="0 = 无防剧透限制">防剧透进度（0=不限）</label>
                   <input type="number" id="qMaxOrder" value="0" min="0" />
                 </div>
               </div>
               <div style="margin-bottom:7px;">
-                <label class="fld">显式点菜（可选，填则强制检索）</label>
+                <label class="fld">定向查原文（可选，强制检索）</label>
                 <input type="text" id="qOnDemand" placeholder="例如：某角色在过往篇章里的台词或互动" />
               </div>
               <div style="margin-bottom:6px;">
@@ -231,7 +232,7 @@
     </button>
     <button type="button" class="mobile-nav-btn active" data-mobile-pane="stage">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5v-15A2.5 2.5 0 0 1 6.5 2H20v20H6.5a2.5 2.5 0 0 1 0-5H20"/></svg>
-      <span>正文/卷宗</span>
+      <span>正文/结果</span>
     </button>
     <button type="button" class="mobile-nav-btn" data-mobile-pane="trace">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>

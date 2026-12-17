@@ -102,7 +102,7 @@ export function renderTrace(out) {
         ${Number(out.took_ms) || 0} ms · ${Number(out.turns) || 0} 轮 · tokens ${Number(out.usage?.prompt) || 0}+${Number(out.usage?.completion) || 0}
       </div>
       ${lmRow}
-      ${!out.skip ? `<button type="button" class="btn-seal btn-sm mobile-only-inline trace-open-dossier" style="margin-top:7px;">查看选段卷宗与导读 →</button>` : ''}
+      ${!out.skip ? `<button type="button" class="btn-seal btn-sm mobile-only-inline trace-open-dossier" style="margin-top:7px;">查看检索结果与导读 →</button>` : ''}
     </div>
   `;
 

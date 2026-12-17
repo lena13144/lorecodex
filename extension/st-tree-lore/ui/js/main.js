@@ -6,6 +6,7 @@ import {
   setStageTab,
   openCover,
   openArc,
+  openCharacter,
   openScene,
   openArcRead,
   navigateSceneDelta,
@@ -62,7 +63,7 @@ function updateQuickLlmButton(st = {}) {
   }
   if (done < total) {
     btn.style.display = '';
-    btn.textContent = `LLM 建目录 (${done}/${total})`;
+    btn.textContent = `智能目录 (${done}/${total})`;
     btn.classList.add('btn-seal-outline');
   } else {
     btn.style.display = 'none';
@@ -101,6 +102,11 @@ function renderEmptyLibraryState() {
 
 async function loadCorpusIndex(cid) {
   const seq = ++indexLoadSeq;
+  if (state.searchMode === 'chars') {
+    $('#tocList').replaceChildren();
+    $('#tocCount').textContent = '正在查找人物…';
+  }
+  if (state.view.type === 'character') $('#bookSheet').replaceChildren();
   const idx = await fetchTreeIndex(cid, state.maxOrder);
   if (seq !== indexLoadSeq || cid !== state.corpusId) return;
   state.index = idx;
@@ -139,7 +145,7 @@ async function loadCorpusIndex(cid) {
   const bar = $('#spoilerBar');
   if (maxAvailable > 0 || sg.enabled) {
     bar.classList.add('visible');
-    $('#spoilerLabel').textContent = `${sg.order_label || '章节进度'}上限 (0=全开${maxAvailable ? ', 全' + maxAvailable : ''})`;
+    $('#spoilerLabel').title = [sg.order_label, maxAvailable && '共 ' + maxAvailable].filter(Boolean).join(' · ');
   } else {
     bar.classList.remove('visible');
   }
@@ -174,6 +180,7 @@ async function setMaxOrder(val, { reloadIndex = true } = {}) {
 
 async function switchCorpus(cid, { keepRun = false } = {}) {
   const seq = ++switchSeq;
+  if (cid !== state.corpusId) state.lastRead = null;
   state.corpusId = cid;
   state.corpusMeta = state.corpora.find((c) => c.id === cid) || null;
   state.category = '全部';
@@ -276,11 +283,15 @@ Object.assign(actions, {
   setMobilePane,
   openCover,
   openArc,
+  openCharacter,
   openScene,
   openArcRead,
   setMaxOrder,
   switchCorpus,
   renderEmptyLibraryState,
+  openCanon(name) {
+    window.parent.postMessage({ type: 'lorecodex:open-canon', corpusId: state.corpusId, name }, getExpectedParentOrigin());
+  },
   refreshModelMeta,
   openSettingsModal,
   openCorpusModal,
@@ -387,7 +398,8 @@ function wireEvents() {
       $('#tocSearch').placeholder =
         state.searchMode === 'grep'
           ? '全文扫描人物、台词原句（空格表同幕共现）...'
-          : '检篇名、人物、别名、编号...';
+          : state.searchMode === 'chars' ? '搜索姓名或别名…' : '检篇名、人物、别名、编号...';
+      $('#tocList').scrollTop = 0;
       if (state.searchMode === 'grep') triggerGrep();
       renderToc();
     });
@@ -398,6 +410,8 @@ function wireEvents() {
     clearTimeout(tocSearchTimer);
     if (state.searchMode === 'grep') {
       scheduleGrep();
+    } else if (state.searchMode === 'chars') {
+      renderToc();
     } else {
       tocSearchTimer = setTimeout(() => renderToc(), 120);
     }

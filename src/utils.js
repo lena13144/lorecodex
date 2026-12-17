@@ -238,11 +238,15 @@ function escapeRegExp(str) {
 }
 
 function writeJsonAtomic(filePath, data) {
+  writeTextAtomic(filePath, JSON.stringify(data, null, 2) + '\n');
+}
+
+function writeTextAtomic(filePath, text) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
   const tmpPath = `${filePath}.${process.pid}.${Date.now()}.${crypto.randomBytes(4).toString('hex')}.tmp`;
   try {
-    fs.writeFileSync(tmpPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+    fs.writeFileSync(tmpPath, text, 'utf8');
     fs.renameSync(tmpPath, filePath);
   } catch (err) {
     try {
@@ -262,4 +266,5 @@ module.exports = {
   formatCharCount,
   escapeRegExp,
   writeJsonAtomic,
+  writeTextAtomic,
 };

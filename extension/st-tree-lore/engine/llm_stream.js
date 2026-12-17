@@ -291,6 +291,10 @@ export function createChatStreamAccumulator(onDelta) {
                 for (const tc of d.tool_calls) {
                     if (!tc) continue;
                     let idx = Number.isInteger(tc.index) ? tc.index : -1;
+                    if (idx >= 0 && tc.id && tools[idx]?.id && tools[idx].id !== tc.id) {
+                        const existing = tools.findIndex((t) => t && t.id === tc.id);
+                        idx = existing >= 0 ? existing : tools.length;
+                    }
                     if (idx < 0) {
                         // Some relays omit `index`: a new id or new function name starts a new call, otherwise append to the last one.
                         const last = tools.length - 1;

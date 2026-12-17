@@ -10,7 +10,7 @@ import {
   expandGrepQueryTerms,
   highlightEscapedText,
 } from './state.js';
-import { fetchGrep } from './api.js';
+import { fetchGrep, loadCharacters } from './api.js';
 
 let grepTimer = null;
 let grepSeq = 0;
@@ -28,6 +28,8 @@ function ensureTocDelegation() {
   if (!listEl) return;
   tocListWired = true;
   listEl.addEventListener('click', (e) => {
+    const person = e.target.closest('[data-person]');
+    if (person) return actions.openCharacter(person.dataset.person);
     const sceneEl = e.target.closest('.toc-scene');
     if (sceneEl && listEl.contains(sceneEl)) {
       e.stopPropagation();
@@ -186,9 +188,40 @@ function renderArcCard(a, { listed, expanded, read, selected, selectedArcs, read
   </div>`;
 }
 
+async function renderCharacters() {
+  const { index, corpusId, maxOrder } = state;
+  const list = $('#tocList');
+  $('#seriesExpandBtns').style.display = 'none';
+  $('#aliasNote').style.display = 'none';
+  if (!index.charactersPromise) {
+    $('#tocCount').textContent = '正在查找人物…';
+    list.replaceChildren();
+  }
+  try {
+    const people = await loadCharacters(index, corpusId, maxOrder);
+    if (state.index !== index || state.corpusId !== corpusId || state.maxOrder !== maxOrder || state.searchMode !== 'chars') return;
+    const term = state.searchTerm.trim().toLowerCase();
+    const matches = people.filter(p => p.aliases.some(a => a.toLowerCase().includes(term)));
+    $('#tocCount').textContent = term ? `找到 ${matches.length} 人` : `共 ${people.length} 人 · 按出场幕数排列`;
+    list.innerHTML = matches.map(p => {
+      const aliases = p.aliases.filter(a => a !== p.name).join('、');
+      return `<button type="button" class="cast-row" data-person="${esc(p.name)}" aria-current="${state.view.name === p.name}">
+        <strong>${esc(p.name)}</strong><span>${p.sceneCount} 幕</span>
+        ${aliases ? `<small title="${esc(aliases)}">又名 ${esc(aliases)}</small>` : ''}
+      </button>`;
+    }).join('') || (term ? '没有匹配的人物' : '当前进度下暂无人物');
+  } catch (error) {
+    if (state.index !== index || state.corpusId !== corpusId || state.maxOrder !== maxOrder || state.searchMode !== 'chars') return;
+    $('#tocCount').textContent = '人物加载失败';
+    list.textContent = error.message;
+  }
+}
+
 export function renderToc() {
   if (!state.index) return;
   ensureTocDelegation();
+  $('#tocPane').classList.toggle('show-characters', state.searchMode === 'chars');
+  if (state.searchMode === 'chars') return renderCharacters();
   const traceLegend = $('#tocTraceLegend');
   if (traceLegend) {
     traceLegend.style.display = state.activeRunData ? 'flex' : 'none';

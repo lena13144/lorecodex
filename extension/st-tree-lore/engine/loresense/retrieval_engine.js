@@ -5,10 +5,11 @@
  * 1. Never gate semantic models behind keywords: in decision mode,
  *    EVERY active green-dot entry is evaluated semantically. Keywords act as boost & explicit floor, never gatekeeper.
  * 2. Never truncate individual entry bodies; no artificial small entry count cap.
- * 3. Pure Decision full-catalog gating + zero-dependency local fallback (keyword / sticky / 2-hop / BM25F).
- * 4. Hard timeout circuit breaker (default 8000ms) -> silent local fallback; 0ms Swipe cache.
+ * 3. Decision / Rerank / Chat full-catalog gating + zero-dependency local fallback (keyword / sticky / 2-hop / BM25F).
+ * 4. Hard timeout circuit breaker (default 8000ms) -> ordered fallback; 0ms Swipe cache.
  */
 
+import { requestSceneRerank, retrievalFailureReason } from '../retrieval.js';
 import {
     matchEntryLexical,
     createLinkLookup,
@@ -83,7 +84,7 @@ const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
 const DEFAULT_DECISION_THRESHOLD = 0.30;
-const DEFAULT_SCAN_DEPTH = 4;
+const DEFAULT_SCAN_DEPTH = 2;
 
 const DECISION_REL_CRITERIA = ['无关', '边缘提及', '相关', '核心必备'];
 const DECISION_VIBE_CRITERIA = {
@@ -245,8 +246,10 @@ export function computeBm25Scores(entries = [], queryText = '') {
         if (sum > maxRaw) maxRaw = sum;
     }
 
+    // Floor the normalizer so a single accidental bigram overlap never scales up to 1.0.
+    const normDenom = Math.max(maxRaw, 6.0);
     for (let i = 0; i < N; i++) {
-        scores.set(docs[i].id, maxRaw > 0 ? Number((rawScores[i] / maxRaw).toFixed(4)) : 0);
+        scores.set(docs[i].id, maxRaw > 0 ? Number((rawScores[i] / normDenom).toFixed(4)) : 0);
     }
     return scores;
 }
@@ -292,12 +295,110 @@ export function parseDecisionKeys(raw) {
     return out;
 }
 
-function formatFetchError(err, label) {
-    const msg = err?.message || 'error';
-    if (err?.name === 'TypeError' && /fetch|network|cors/i.test(msg)) {
-        return `${label} 网络或浏览器 CORS 跨域被拦截 (${msg})`;
+const stCorsProxyOrigins = new Set();
+let cachedStProxyCsrf = '';
+
+function isCorsLikeFetchError(err) {
+    return err?.name === 'TypeError' && /fetch|network|cors/i.test(String(err?.message || ''));
+}
+
+function getStCrossOriginProxyOrigin(url) {
+    if (typeof window === 'undefined' || typeof location === 'undefined') return '';
+    if (!/^https?:$/i.test(String(location.protocol || ''))) return '';
+    let hasSt = Boolean(globalThis?.SillyTavern);
+    if (!hasSt) {
+        try {
+            hasSt = Boolean(window.parent && window.parent !== window && window.parent.SillyTavern);
+        } catch (_) {}
     }
-    return `${label} 超时或异常 (${msg})`;
+    if (!hasSt) return '';
+    try {
+        const parsed = new URL(String(url || ''));
+        if (!/^https?:$/i.test(parsed.protocol)) return '';
+        if (parsed.origin === location.origin) return '';
+        return parsed.origin;
+    } catch (_) {
+        return '';
+    }
+}
+
+async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
+    if (!forceRefresh) {
+        try {
+            const h = globalThis?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+            const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
+            if (t) return String(t);
+        } catch (_) {}
+        try {
+            if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+                const h = window.parent.SillyTavern?.getContext?.()?.getRequestHeaders?.();
+                const t = h?.['X-CSRF-Token'] || h?.['x-csrf-token'];
+                if (t) return String(t);
+            }
+        } catch (_) {}
+        if (cachedStProxyCsrf) return cachedStProxyCsrf;
+    }
+    try {
+        const r = await runnerFetch('/csrf-token', { cache: 'no-store' });
+        if (r?.ok) {
+            const j = await r.json().catch(() => null);
+            if (j && typeof j.token === 'string' && j.token) {
+                cachedStProxyCsrf = j.token;
+                return cachedStProxyCsrf;
+            }
+        }
+    } catch (_) {}
+    return '';
+}
+
+async function fetchViaStCorsProxy(runnerFetch, url, init) {
+    const proxyUrl = `/proxy/${encodeURIComponent(url)}`;
+    const send = async (forceRefreshCsrf) => {
+        const csrf = await getStProxyCsrfToken(runnerFetch, forceRefreshCsrf);
+        const headers = { ...(init?.headers || {}) };
+        if (csrf && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
+            headers['X-CSRF-Token'] = csrf;
+        }
+        return runnerFetch(proxyUrl, { ...init, headers });
+    };
+    let res = await send(false);
+    if (res.status === 403) {
+        const txt = await res.clone().text().catch(() => '');
+        if (/csrf/i.test(txt)) {
+            res = await send(true);
+        }
+    }
+    return res;
+}
+
+async function fetchWithStCorsProxyFallback(runnerFetch, url, init) {
+    const crossOrigin = getStCrossOriginProxyOrigin(url);
+    if (crossOrigin && stCorsProxyOrigins.has(crossOrigin)) {
+        return fetchViaStCorsProxy(runnerFetch, url, init);
+    }
+    try {
+        return await runnerFetch(url, init);
+    } catch (err) {
+        if (init?.signal?.aborted || !crossOrigin || !isCorsLikeFetchError(err)) {
+            throw err;
+        }
+        let proxyRes;
+        try {
+            proxyRes = await fetchViaStCorsProxy(runnerFetch, url, init);
+        } catch (_) {
+            throw err;
+        }
+        if (proxyRes.status === 404 || proxyRes.status === 403) {
+            const txt = await proxyRes.clone().text().catch(() => '');
+            if (proxyRes.status === 404 || !txt || /cors\s*proxy|disabled|forbidden/i.test(txt)) {
+                const disabledErr = new Error('跨域被拦截；酒馆未开启 enableCorsProxy（请在 config.yaml 设置 enableCorsProxy: true 并重启）');
+                disabledErr.isCorsProxyDisabled = true;
+                throw disabledErr;
+            }
+        }
+        stCorsProxyOrigins.add(crossOrigin);
+        return proxyRes;
+    }
 }
 
 export async function requestDecisionApi(
@@ -376,7 +477,7 @@ export async function requestDecisionApi(
     if (candidateKeys.length === 0) {
         orderedKeys = [''];
     } else {
-        const ready = candidateKeys.filter((k) => (decisionKeyCooldownUntil.get(k) || 0) <= now);
+        const ready = candidateKeys.filter((k) => (decisionKeyCooldownUntil.get(url + '|' + k) || 0) <= now);
         if (!ready.length) {
             throw new Error('Decision 所有 API Key 均处于 429 冷却中');
         }
@@ -406,7 +507,7 @@ export async function requestDecisionApi(
             let firstSchemaErr = null;
             for (let si = 0; si < schemasToTry.length; si++) {
                 const schema = schemasToTry[si];
-                const res = await runnerFetch(url, {
+                const res = await fetchWithStCorsProxyFallback(runnerFetch, url, {
                     method: 'POST',
                     headers,
                     body: buildBody(schema),
@@ -421,7 +522,7 @@ export async function requestDecisionApi(
                     if (!isOpenAiChat && isTokenLimit && questionCount > 1) {
                         throw err429;
                     }
-                    decisionKeyCooldownUntil.set(apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
+                    decisionKeyCooldownUntil.set(url + '|' + apiKey, Date.now() + DECISION_429_COOLDOWN_MS);
                     lastErr = err429;
                     hitRateLimit = true;
                     break;
@@ -450,10 +551,13 @@ export async function requestDecisionApi(
 
 function resolveEffectiveMode(config = {}) {
     const raw = String(config.mode || 'auto').trim().toLowerCase();
-    const hasDecision = Boolean(parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0 || (config.decisionBase || config.decisionApiUrl));
+    const hasDecision = parseDecisionKeys(config.decisionKeys || config.decisionKey || config.decisionApiKey).length > 0
+        || String(config.decisionBase || config.decisionApiUrl || '').trim();
 
     if (raw === 'local') return 'local';
-    if (hasDecision) return 'decision';
+    if (raw !== 'llm' && raw !== 'rerank' && hasDecision) return 'decision';
+    if (raw !== 'llm' && [config.rerankModel, config.rerankBase, config.rerankKey].every(v => String(v || '').trim())) return 'rerank';
+    if (String(config.llmBase || '').trim() && String(config.llmKey || '').trim()) return 'llm';
     return 'local';
 }
 
@@ -501,6 +605,7 @@ function parseDecisionAnswers(rawResponse, batch) {
             }
             const parsed = JSON.parse(slice);
             const list = Array.isArray(parsed?.decisions) ? parsed.decisions : Array.isArray(parsed) ? parsed : [];
+            if (!list.length) return null;
             const byId = new Map();
             const byIndex = new Map();
             for (const item of list) {
@@ -546,6 +651,7 @@ export async function runSemanticWorldbookSearch({
     config = {},
     context = {},
     fetchImpl = fetch,
+    onProgress = null,
     signal = null,
 } = {}) {
     const t0 = Date.now();
@@ -633,8 +739,13 @@ export async function runSemanticWorldbookSearch({
         reasoningDelims: config.reasoningDelims || null,
     });
 
+    signal?.throwIfAborted();
     const requestedMode = resolveEffectiveMode(config);
+    const labels = { decision: 'Decision', rerank: 'Rerank', llm: '旁路模型', local: '纯本地' };
+    let fallbackNote = config.mode === 'decision' && requestedMode !== 'decision'
+        ? 'Decision 未配置 → ' + labels[requestedMode] : '';
     const cfgSig = [
+        config.mode, config.rerankBase, config.rerankModel, config.llmBase, config.llmModel,
         config.decisionModel || '',
         config.decisionBase || config.decisionApiUrl || '',
         config.vibeFloor ?? '',
@@ -671,6 +782,7 @@ export async function runSemanticWorldbookSearch({
             skipped: pinned.length === 0,
             reason: '无有效对话内容',
             modeUsed: requestedMode,
+            fallbackNote,
             tookMs: Date.now() - t0,
             reused: false,
             nextRuntimeState: {
@@ -701,7 +813,11 @@ export async function runSemanticWorldbookSearch({
     const stickySet = new Set(activeStickyEntries.map((e) => e.id));
 
     let modeUsed = requestedMode;
-    let fallbackNote = '';
+    const report = () => onProgress?.({
+        stage: fallbackNote ? 'fallback' : 'engine', ms: Date.now() - t0,
+        summary: '世界书初筛 · ' + (fallbackNote || labels[modeUsed]),
+    });
+    report();
 
     // Build initial scored candidate pool
     const candidateMap = new Map();
@@ -739,10 +855,10 @@ export async function runSemanticWorldbookSearch({
         if (lex?.matched) {
             upsertCandidate(entry, 'keyword', Math.max(0.82, bm25));
         }
-        if (modeUsed === 'decision') {
-            // Full-catalog Decision: EVERY eligible entry enters the pool!
+        if (modeUsed !== 'local') {
+            // Semantic tiers must also consider entries without a lexical match.
             upsertCandidate(entry, 'semantic', Math.max(bm25, 0.2));
-        } else if (modeUsed === 'local' && bm25 >= 0.45) {
+        } else if (bm25 >= 0.45) {
             upsertCandidate(entry, 'bm25', bm25 * 0.78);
         }
     }
@@ -786,22 +902,29 @@ export async function runSemanticWorldbookSearch({
         }
     }
 
-    // Stage 3: Decision 3-Dim Gating OR Local Fallback Scoring
+    // Stage 3: share the relevance gate across all semantic tiers.
     let evaluated = Array.from(candidateMap.values());
     const dropped = [];
 
-    if (modeUsed === 'decision' && evaluated.length > 0) {
+    while (modeUsed !== 'local' && evaluated.length > 0) {
         const decisionCfg = {
-            baseUrl: config.decisionBase || config.decisionApiUrl || '',
-            apiKey: config.decisionKey || config.decisionApiKey || '',
-            decisionKeys: config.decisionKeys || '',
-            model: config.decisionModel || '',
+            ...(modeUsed === 'llm' ? {
+                baseUrl: config.llmBase.trim().replace(/\/(?:chat\/completions|models)\/?$|\/$/i, '') + '/chat/completions',
+                apiKey: config.llmKey,
+                model: config.llmModel || 'deepseek-chat',
+            } : {
+                baseUrl: config.decisionBase || config.decisionApiUrl || '',
+                apiKey: config.decisionKey || config.decisionApiKey || '',
+                decisionKeys: config.decisionKeys || '',
+                model: config.decisionModel || '',
+            }),
             maxTokens: config.maxTokens,
             temperature: config.temperature,
             reasoningEffort: config.reasoningEffort,
             headers: config.customHeaders,
         };
 
+        const tier = modeUsed;
         // Batch size driven by decisionBatchSize (0 / default = unlimited single batch with auto-split)
         const batchEntryCap = Number.isFinite(decisionMaxQuestions)
             ? Math.max(1, Math.floor(decisionMaxQuestions / 3))
@@ -822,6 +945,16 @@ export async function runSemanticWorldbookSearch({
                     runWithAutoSplit(
                         batch,
                         async (subBatch) => {
+                            if (tier === 'rerank') {
+                                const docs = subBatch.map(c => buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars }));
+                                const hits = await requestSceneRerank(semanticQuery, docs, config, { signal, timeoutMs, fetchImpl });
+                                if (!hits.length) throw new Error('重排响应为空');
+                                const scores = new Map(hits.map(h => [h.index, clamp01(h.relevanceScore, 0)]));
+                                return { batch: subBatch, parsed: docs.map((_, i) => {
+                                    const rel = scores.get(i) ?? 0;
+                                    return { rel, need: rel, vibe: 1 };
+                                }) };
+                            }
                             const lines = [
                                 `当前对话与语境：\n${semanticQuery}`,
                                 '',
@@ -857,7 +990,7 @@ export async function runSemanticWorldbookSearch({
                 if (!parsed) throw new Error('Decision 响应格式无法解析');
                 batch.forEach((c, i) => {
                     const d = parsed[i];
-                    const relEff = Math.min(1.0, d.rel + (c.isExplicit ? 0.25 : 0) + (c.isSticky ? 0.15 : 0));
+                    const relEff = Math.min(1.0, d.rel + (c.isExplicit ? 0.20 : 0) + (c.isSticky ? 0.15 : 0));
                     // Smooth weighted score: vibe only gates anti-OOC veto instead of multiplying down neutral entries
                     const triggerScore = 0.55 * relEff + 0.45 * d.need;
 
@@ -875,8 +1008,9 @@ export async function runSemanticWorldbookSearch({
                         dropped.push(c);
                         return;
                     }
-                    // Explicit keyword hit or active sticky passes unless vetoed by vibeFloor
-                    if (triggerScore < decisionThreshold && !c.isSticky && !c.isExplicit) {
+                    // Keywords boost relEff but still obey decisionThreshold so accidental lexical hits can be filtered out;
+                    // only active sticky entries bypass the threshold (unless vetoed by vibeFloor).
+                    if (triggerScore < decisionThreshold && !c.isSticky) {
                         c.reason = d.reason || `综合分未过阈值 (${triggerScore.toFixed(2)} < ${decisionThreshold.toFixed(2)})`;
                         dropped.push(c);
                         return;
@@ -886,11 +1020,15 @@ export async function runSemanticWorldbookSearch({
                 });
             }
             evaluated = kept;
+            break;
         } catch (err) {
             if (signal?.aborted) throw err;
             dropped.length = droppedBeforeDecision;
-            fallbackNote = `${formatFetchError(err, 'Decision')}，已优雅降级`;
-            modeUsed = 'local';
+            const next = modeUsed === 'decision' ? 'rerank' : modeUsed === 'rerank' ? 'llm' : 'local';
+            fallbackNote ||= labels[modeUsed];
+            modeUsed = resolveEffectiveMode({ ...config, mode: next });
+            fallbackNote += retrievalFailureReason(err) + ' → ' + labels[modeUsed];
+            report();
         }
     }
 
@@ -911,7 +1049,7 @@ export async function runSemanticWorldbookSearch({
         }
 
         for (const c of evaluated) {
-            const pass = c.isSticky || c.isExplicit || c.sources.includes('two_hop') || c.score >= localFloor;
+            const pass = c.isSticky || c.isExplicit || c.score >= localFloor;
             if (pass) {
                 c.reason = c.provenance
                     || (c.isSticky ? '粘性延续中' : '')
@@ -1002,6 +1140,7 @@ export async function runSemanticWorldbookSearch({
         skipped: selected.length === 0 && pinned.length === 0,
         reason: fallbackNote || (selected.length ? `命中 ${selected.length} 条世界书` : '本轮无新触发条目'),
         modeUsed,
+        fallbackNote,
         tookMs: Date.now() - t0,
         reused: false,
         nextRuntimeState: {

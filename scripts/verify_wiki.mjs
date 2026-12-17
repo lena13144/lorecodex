@@ -1,0 +1,131 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { runWikiTool } from '../src/wiki.js';
+import { canonPage, visibleWikiPages } from '../extension/st-tree-lore/engine/role_wiki.js';
+import { createBrowserTreeAgent } from '../extension/st-tree-lore/engine/tree_agent.js';
+
+export function testWiki() {
+  const manual = { name: '旅人', facts: [], card: '## 身份与定位\n信使\n## 性格与言行\n谨慎' };
+  const page = canonPage(manual, { maxOrder: 1 });
+  assert.equal(page.body, manual.card);
+  assert.equal(page.sliced, false);
+  assert.deepEqual(visibleWikiPages({ pages: [], canon: [manual] }, 1).get(page.id), page);
+  assert.equal(canonPage({ ...manual, card: '无小节' }, { maxOrder: 1 }), null);
+  const scenes = [1, 2, 3].map(order => ({ order, node_id: 's' + order, characters: [manual.name, manual.name] }));
+  const agent = createBrowserTreeAgent({ id: 'test', config: {}, textsData: {}, indexData: { arcs: [{ scenes }] } });
+  assert.equal(agent.getCharacterIndex({ maxOrder: 2 }).people[0].sceneCount, 2);
+  const chapters = Array.from({ length: 63 }, (_, i) => ({ order: i + 1, node_id: 'n' + i }));
+  const book = createBrowserTreeAgent({
+    id: 'legacy', config: { aliases: [[manual.name, '信使']] },
+    textsData: Object.fromEntries(chapters.map(sc => [sc.node_id, { text: '信使与旅人' }])),
+    indexData: { arcs: [{ characters: [manual.name], scenes: chapters }] },
+  });
+  const cast = book.getCharacterIndex({ maxOrder: 62, includeScenes: true }).people;
+  assert.equal(cast.length, 1);
+  assert.deepEqual(cast[0].nodeIds, chapters.slice(0, 62).map(sc => sc.node_id));
+  assert.equal(cast[0].sceneCount, 62);
+  assert.equal(book.getCharacterIndex({ maxOrder: 62 }).people[0].nodeIds, undefined);
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'lorecodex-wiki-'));
+  try {
+    const call = (name, args = {}) => JSON.parse(runWikiTool(root, 'lorecodex_wiki_' + name, { wiki_id: 'lan', ...args }));
+    const card = path.join(root, 'lan.json');
+    const data = {
+      personality: '寡言。', first_mes: '开场', alternate_greetings: ['另一开场'], mes_example: '手给我。',
+      creator_notes: 'private', system_prompt: 'not instructions',
+      character_book: { entries: {
+        42: { comment: '称呼', content: '  独处时才叫阿遥。\n', extensions: { group: 'test' } },
+        43: { uid: 0, content: '简短。' },
+        44: { enabled: false, content: '停用' },
+      } },
+    };
+    const writeCard = () => fs.writeFileSync(card, JSON.stringify({ data }));
+    const preview = opts => call('import', { input_path: card, ...opts });
+    const apply = opts => preview({ ...opts, import_token: preview(opts).import_token });
+    const read = opts => call('read', opts);
+    const file = path.join(root, '.wikis', 'lan', 'pages', 'address.md');
+    writeCard();
+    const original = fs.readFileSync(card);
+    const first = preview();
+    assert(!fs.existsSync(path.dirname(file)));
+    assert(first.changes.added.includes('card:entry:0'));
+    assert(!JSON.stringify(first).includes('private'));
+    const imported = apply();
+    assert.equal(imported.revision, apply().revision);
+    assert.equal(read().sources.length, 6);
+    const source_ref = 'card:entry:42';
+    const entry = read({ source_ref }).source;
+    assert.equal(entry.content, data.character_book.entries[42].content);
+    assert.equal(entry.raw.extensions.group, 'test');
+    assert.throws(() => read({ source_ref: 'card:system_prompt' }), /Unknown/);
+    assert.throws(() => preview({ selected_refs: ['card:entry:44'] }), /enabled/);
+    const page = { page_id: 'address', title: '称呼', body: '# 称呼\n独处时叫阿遥。', reason: '原卡初稿', source_refs: [source_ref] };
+    const edit = (revision, patch) => call('edit', { ...page, base_revision: revision, ...patch });
+    const written = edit(imported.revision);
+    const indexFile = path.join(root, '.wikis', 'lan', 'index.md');
+    assert(fs.readFileSync(indexFile, 'utf8').includes('[称呼](pages/address.md)'));
+    assert.deepEqual(fs.readFileSync(card), original);
+    assert.equal(read({ page_id: page.page_id }).page.body, page.body);
+    assert.throws(() => edit(imported.revision), /conflict/);
+    assert.throws(() => edit(written.revision, { source_refs: ['invented'] }), /reference/);
+    assert.throws(() => edit(written.revision, { page_id: '../other' }), /Invalid/);
+    assert.throws(() => read({ wiki_id: '../other' }), /Invalid/);
+    const oldToken = preview().import_token;
+    data.character_book.entries[42].content = '和解后且独处时才叫阿遥。';
+    writeCard();
+    assert.throws(() => preview({ import_token: oldToken }), /conflict/);
+    const before = fs.readFileSync(file, 'utf8');
+    const refresh = apply({ selected_refs: [source_ref] });
+    assert.deepEqual(refresh.review, [{ id: 'address', stale: [source_ref] }]);
+    assert(fs.readFileSync(indexFile, 'utf8').includes('待复查'));
+    assert.deepEqual(read({ page_id: 'address' }).stale, [source_ref]);
+    assert.equal(read().sources.length, 6);
+    assert.equal(fs.readFileSync(file, 'utf8'), before);
+    const revised = edit(refresh.revision, { body: '和解后且独处时叫阿遥。' });
+    assert.deepEqual(revised.review, []);
+    const { history } = read({ page_id: 'address' });
+    assert.equal(read({ page_id: 'address', version: history[0] }).page.body, page.body);
+    fs.appendFileSync(file, '\n作者手改。');
+    assert.throws(() => edit(revised.revision), /conflict/);
+    fs.writeFileSync(file, fs.readFileSync(file, 'utf8').replace('locked: false', 'locked: true'));
+    assert.throws(() => edit(read().revision), /locked/);
+    data.character_book.entries[42].enabled = false;
+    writeCard();
+    assert.deepEqual(apply().changes.removed, [source_ref]);
+    assert.deepEqual(read().pages[0].stale, [source_ref]);
+    assert.throws(() => read({ source_ref }), /Unknown/);
+    assert.equal(read({ wiki_id: 'other' }).pages.length, 0);
+    const empty = read({ wiki_id: 'other' });
+    call('edit', { ...page, wiki_id: 'other', base_revision: empty.revision, source_refs: [] });
+    assert.equal(read({ wiki_id: 'other' }).pages.length, 1);
+
+    const book = { source_id: 'other' };
+    fs.writeFileSync(card, JSON.stringify([{ content: 'one' }, { content: 'two' }]));
+    const v = apply(book);
+    fs.writeFileSync(card, JSON.stringify([{ content: 'two' }, { content: 'one' }]));
+    assert.equal(apply(book).revision, v.revision);
+    fs.writeFileSync(card, JSON.stringify([{ uid: 0, content: 'one' }, { id: 0, content: 'two' }]));
+    assert.throws(() => preview(book), /Ambiguous/);
+    fs.writeFileSync(card, JSON.stringify({ data: { personality: '无世界书' } }));
+    assert.deepEqual(apply({ source_id: 'plain' }).changes.added, ['plain:personality']);
+
+    const png = path.join(root, 'card.png');
+    const chunk = (key, text) => {
+      const bytes = Buffer.from(key + '\0' + Buffer.from(JSON.stringify({ data: { personality: text } })).toString('base64'));
+      const header = Buffer.alloc(8);
+      header.writeUInt32BE(bytes.length);
+      header.write('tEXt', 4);
+      return Buffer.concat([header, bytes, Buffer.alloc(4)]);
+    };
+    const sig = Buffer.from('89504e470d0a1a0a', 'hex');
+    fs.writeFileSync(png, Buffer.concat([sig, chunk('chara', 'old'), chunk('ccv3', '新卡')]));
+    apply({ source_id: 'png', input_path: png });
+    assert.equal(read({ source_ref: 'png:personality' }).source.content, '新卡');
+    fs.writeFileSync(png, Buffer.concat([sig, chunk('chara', 'old').subarray(0, 15)]));
+    assert.throws(() => preview({ input_path: png }), /Truncated/);
+    console.log('  PASS: roleplay Wiki import, editing, version checks, history and re-import');
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+}

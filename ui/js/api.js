@@ -333,20 +333,39 @@ export async function updateLibrarianMemory(id, payload, maxOrder = null) {
 
 export async function fetchTreeIndex(corpusId, maxOrder = 0) {
   if (!forceLocalMode) {
-    const mo = maxOrder > 0 ? `&maxOrder=${maxOrder}` : '';
-    return reqJson(`/tree-index?corpus=${encodeURIComponent(corpusId)}${mo}`);
+    return reqJson(`/tree-index?corpus=${encodeURIComponent(corpusId)}&maxOrder=${maxOrder}`);
   }
   const { agent } = await getLocalAgentAndPack(corpusId);
-  return agent.getTreeIndex({ maxOrder: maxOrder > 0 ? maxOrder : null });
+  return agent.getTreeIndex({ maxOrder });
+}
+
+export function loadCharacters(index, corpusId, maxOrder) {
+  if (!index.charactersPromise) {
+    index.charactersPromise = fetchCharacters(corpusId, maxOrder).then(({ people }) =>
+      people.sort((a, b) => b.sceneCount - a.sceneCount || a.name.localeCompare(b.name, 'zh'))
+    ).catch(error => {
+      delete index.charactersPromise;
+      throw error;
+    });
+  }
+  return index.charactersPromise;
+}
+
+async function fetchCharacters(corpusId, maxOrder) {
+  if (!forceLocalMode) {
+    const params = new URLSearchParams({ corpus: corpusId, maxOrder, includeScenes: '1' });
+    return reqJson('/tree-characters?' + params);
+  }
+  const { agent } = await getLocalAgentAndPack(corpusId);
+  return agent.getCharacterIndex({ maxOrder, includeScenes: true });
 }
 
 export async function fetchSceneText(corpusId, nodeId, maxOrder = 0) {
   if (!forceLocalMode) {
-    const mo = maxOrder > 0 ? `&maxOrder=${maxOrder}` : '';
-    return reqJson(`/tree-scene?corpus=${encodeURIComponent(corpusId)}&id=${encodeURIComponent(nodeId)}${mo}`);
+    return reqJson(`/tree-scene?corpus=${encodeURIComponent(corpusId)}&id=${encodeURIComponent(nodeId)}&maxOrder=${maxOrder}`);
   }
   const { agent } = await getLocalAgentAndPack(corpusId);
-  const sc = agent.getSceneText(nodeId, { maxOrder: maxOrder > 0 ? maxOrder : null });
+  const sc = agent.getSceneText(nodeId, { maxOrder });
   if (!sc) throw new Error('scene not found');
   if (sc.blocked) throw new Error(`blocked by spoiler gate (order=${sc.order} > maxOrder=${sc.max_order})`);
   return sc;
@@ -361,7 +380,7 @@ export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone =
     });
     if (category && category !== '全部') params.set('category', category);
     if (tone && tone !== '全部') params.set('tone', tone);
-    if (maxOrder > 0) params.set('maxOrder', String(maxOrder));
+    params.set('maxOrder', String(maxOrder));
     return reqJson(`/tree-grep?${params.toString()}`);
   }
   const { agent } = await getLocalAgentAndPack(corpusId);
@@ -369,7 +388,7 @@ export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone =
     limit,
     category: category && category !== '全部' ? category : '',
     tone: tone && tone !== '全部' ? tone : '',
-    maxOrder: maxOrder > 0 ? maxOrder : null,
+    maxOrder,
   });
 }
 
@@ -853,7 +872,7 @@ export async function importCorpus(payload) {
                 currentLabel: '准备启动 LLM 目录构建...',
               };
               job.logs.push(
-                `[${stTag}] 启动 LLM 智能目录构建：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
+                `[${stTag}] 开始建立智能目录：${plan.totalArcs} 章 / ${plan.totalScenes} 幕 / 预计 ${plan.totalCalls} 次请求（并发 ${plan.effectiveWorkers}，参考耗时 ${be.formatDurationZh(plan.estMinMs)} ~ ${be.formatDurationZh(plan.estMaxMs)}）`
               );
               const res = await be.upgradeBrowserCorpusWithLLM(pack, apiCfg, {
                 workers,

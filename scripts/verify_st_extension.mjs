@@ -42,8 +42,15 @@ export const idbListCorpora = async () => globalThis.__lc.packs;
 export const idbGetCorpus = async (id) => globalThis.__lc.packs.find((p) => p.id === id) || null;
 export const idbSaveCorpus = async () => {};
 export const idbDeleteCorpus = async () => {};
-export const idbGetMeta = async (_k, fb = null) => fb;
-export const idbSetMeta = async () => {};
+export const idbGetMeta = async (k, fb = null) => globalThis.__lc.meta?.[k] ?? fb;
+export const idbSetMeta = async (k, value, { expectedRevision } = {}) => {
+  if (k.startsWith('canon_queue:')) await globalThis.__lc.queueGate;
+  else if (!k.startsWith('session:') && !k.startsWith('canon_roles:')) return;
+  const meta = globalThis.__lc.meta ||= {};
+  if (expectedRevision !== undefined && (meta[k]?.revision ?? 0) !== expectedRevision) return false;
+  meta[k] = value;
+  return true;
+};
 export const idbRecordRun = async () => ({ id: 'run_test' });
 export const decodeTextBufferAuto = noop;
 export const extractEpubTextInBrowser = noop;
@@ -62,9 +69,10 @@ export { parseWorldbookJson as parseLoreSenseWorldbook } from './engine/loresens
 export { runSemanticWorldbookSearch, clearSwipeCache as clearLoreSenseSwipeCache } from './engine/loresense/retrieval_engine.js';
 export { packWorldbookEntries, formatPromptPayload as formatLoreSensePayload } from './engine/loresense/injector.js';
 export { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/loresense/skill_builder.js';
+export { KNOWLEDGE_LAYERS, LAYER_LABELS, createEntityResolver, detectMissingCanonEntities, wikiToLoreSenseEntries, summarizeFastRecallForAgent, assembleUnifiedPrompt } from './engine/knowledge_layer.js';
 export function createBrowserTreeAgent(pack) {
   return {
-    id: pack.id,
+    id: pack.id, config: pack.config,
     async search(payload, _cfg, opts = {}) {
       globalThis.__lc.payloads.push(payload);
       if (globalThis.__lc.onSearch) globalThis.__lc.onSearch(opts);
@@ -88,6 +96,11 @@ function buildFakeSt() {
   fs.writeFileSync(path.join(stRoot, 'scripts', 'slash-commands', 'SlashCommandParser.js'), STUB_PARSER);
   fs.copyFileSync(path.join(EXT_SRC, 'index.js'), path.join(extDir, 'index.js'));
   fs.cpSync(path.join(EXT_SRC, 'engine', 'loresense'), path.join(extDir, 'engine', 'loresense'), { recursive: true });
+  for (const file of ['canon_jobs.js', 'engine/canon_research.js', 'engine/retrieval.js', 'engine/llm_stream.js']) {
+    fs.copyFileSync(path.join(EXT_SRC, file), path.join(extDir, file));
+  }
+  fs.copyFileSync(path.join(EXT_SRC, 'engine', 'role_wiki.js'), path.join(extDir, 'engine', 'role_wiki.js'));
+  fs.copyFileSync(path.join(EXT_SRC, 'engine', 'knowledge_layer.js'), path.join(extDir, 'engine', 'knowledge_layer.js'));
   fs.writeFileSync(path.join(extDir, 'browser_engine.js'), STUB_ENGINE);
   return { stRoot, extIndex: path.join(extDir, 'index.js') };
 }
@@ -115,6 +128,7 @@ function installGlobals() {
   const empty = {
     length: 0,
     html() { return this; },
+    text() { return this; },
     on() { return this; },
     val() { return ''; },
     prop() { return this; },
@@ -132,7 +146,214 @@ function installGlobals() {
 const userMsg = (mes) => ({ is_user: true, is_system: false, name: 'lena', mes });
 const aiMsg = (mes) => ({ is_user: false, is_system: false, name: '特市', mes });
 
+async function testLibraryDialog(openWikiEditor) {
+  const source = fs.readFileSync(path.join(EXT_SRC, 'index.js'), 'utf8');
+  assert.match(source, /initialTab === 'canon' && !corpus/);
+  assert.match(source, /initialTab !== 'canon' && !key/);
+  const panel = source.slice(source.indexOf('class="lorecodex-sec lorecodex-resources"'), source.indexOf('id="lorecodex_last_preview"'));
+  const advanced = panel.indexOf('<summary>高级选项</summary>');
+  assert.ok(panel.includes('data-resource="canon"') && panel.indexOf('data-resource="canon"') < advanced);
+  for (const id of ['wiki_open', 'memory_open', 'missing_canon', 'loresense_enabled']) {
+    assert.ok(panel.indexOf('id="lorecodex_' + id + '"') > advanced, id);
+  }
+  const elements = new Map();
+  const tabs = ['canon', 'wiki', 'memory'].map(tab => ({ dataset: { tab }, setAttribute() {} }));
+  const element = () => ({
+    dataset: {}, value: '', children: [], classList: { toggle() {} },
+    addEventListener() {}, setAttribute() {}, focus() {}, setSelectionRange() {}, showModal() {},
+    append(...nodes) { this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    hasChildNodes() { return !!this.children.length; },
+    contains(child) { return this.children.includes(child); },
+    hasAttribute() { return false; },
+    querySelectorAll(selector) { return selector === '[data-tab]' ? tabs : []; },
+    querySelector(selector) {
+      if (selector.startsWith('[data-')) assert(this.innerHTML.includes(selector.slice(1, -1)), selector);
+      if (!elements.has(selector)) elements.set(selector, element());
+      return elements.get(selector);
+    },
+  });
+  const get = name => elements.get('[data-' + name + ']');
+  const archive = { profiles: [], enabled: false };
+  const people = [2, 42].map(sceneCount => ({ name: '人物' + sceneCount, aliases: ['人物' + sceneCount], sceneCount }));
+  let single, batch, started, progress;
+  globalThis.document = { body: element(), getElementById: () => null, createElement: element };
+  try {
+    openWikiEditor({
+      initialTab: 'canon', corpus: 'demo', card: null, session: null, wiki: null, archive,
+      loadCharacters: async name => name ? { scenes: [] } : { people, maxOrder: 2 },
+      saveArchive: async (_, profiles) => { archive.profiles = profiles; },
+      research: {
+        subscribe(fn) { progress = fn; fn(null, false); },
+        start(name, options) { single = [name, options.mode]; },
+      },
+      batchQueue: {
+        subscribe() {}, getState: () => ({ options: {}, items: [] }),
+        enqueue(names) { batch = names; }, start(options) { started = options.mode; },
+      },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(tabs.map(t => t.disabled), [false, true, true]);
+    assert.equal(get('person').textContent, '人物42');
+    assert.equal(get('count').textContent, '原著索引 42 幕');
+    assert.equal(get('card-match').textContent, '无需建档即可查原文。');
+    assert.deepEqual(tabs.map(t => t.hidden), [false, true, true]);
+    assert.equal(get('badges').children[0].textContent, '原作扮演档案未创建');
+    assert.equal(get('tasks').hidden, true);
+    await get('generate').onclick();
+    assert.deepEqual(single, ['人物42', 'create']);
+    progress({ name: single[0], budget: { mode: 'create', turns: 32 }, turn: 2,
+      facts: [], elapsed: 1200, usage: { prompt: 10, completion: 20 } }, true);
+    assert.equal(get('job').hidden, false);
+    assert.equal(get('bar').value, 2);
+    assert.equal(get('pause').hidden || get('stop').hidden, false);
+    assert.equal(get('tasks').hidden, true);
+    progress(null, false);
+    for (const row of get('directory').children) {
+      const box = row.children[0];
+      box.checked = true;
+      box.onchange();
+    }
+    assert.match(get('batch-generate').textContent, /已选 2 人/);
+    await get('batch-generate').onclick();
+    assert.deepEqual(batch, ['人物42', '人物2']);
+    assert.equal(started, 'create');
+    get('manual').onclick();
+    assert.match(get('card').value, /## 身份与定位/);
+    get('card').value += '同伴';
+    get('card').oninput();
+    await get('canon-accept').onclick();
+    assert.deepEqual(archive.profiles[0].facts, []);
+    assert(!archive.profiles[0].unfiled);
+    assert.equal(get('canon-preview').hidden, false);
+    assert.equal(get('badges').children[0].textContent, '原作档案已建档');
+
+    elements.clear();
+    openWikiEditor({
+      initialTab: 'canon', corpus: 'demo', card: { name: '特市' }, wiki: null,
+      archive: { profiles: [], enabled: false },
+      loadCharacters: async name => name ? { scenes: [] } : { people, maxOrder: 2 },
+    });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(tabs.map(t => t.hidden), [false, true, true]);
+    assert.equal(get('card-match').textContent, '无需建档即可查原文。');
+
+    elements.clear();
+    const pages = ['HK416 的称呼', '可露凯的后期经历', 'HK4160'].map((title, i) =>
+      ({ title, id: 'card_' + i, body: '人物资料', order: i === 1 ? 3 : null }));
+    openWikiEditor({
+      initialTab: 'wiki', corpus: 'demo', card: { name: '特市' }, wiki: { enabled: false, pages },
+      archive: { profiles: [], enabled: true }, save: async () => {},
+      loadCharacters: async name => name ? { scenes: [] } : {
+        people: [{ name: '可露凯', aliases: ['可露凯', 'hk416'], sceneCount: 7 }], maxOrder: 2,
+      },
+    });
+    assert.deepEqual(tabs.map(t => t.hidden), [false, false, false]);
+    tabs[0].onclick();
+    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(get('count').textContent, '原著索引 7 幕');
+    assert.equal(get('card-match').textContent, '本卡 Wiki 1 页（读取已关） · HK416 的称呼。无需建档即可查原文。');
+    tabs[1].onclick();
+    get('enable').checked = true;
+    await get('save').onclick();
+    tabs[0].onclick();
+    assert.equal(get('card-match').textContent, '本卡 Wiki 1 页 · HK416 的称呼。无需建档即可查原文。');
+  } finally { delete globalThis.document; }
+}
+
+async function testRetrievalLadder() {
+  const { runSemanticWorldbookSearch } = await import('../extension/st-tree-lore/engine/loresense/retrieval_engine.js');
+  const { createTreeAgentCore } = await import('../extension/st-tree-lore/engine/tree_agent.js');
+  const rr = { rerankBase: 'https://mock.local/v1', rerankKey: 'rr', rerankModel: 'rank' };
+  const llm = { llmBase: 'https://mock.local/v1', llmKey: 'chat', llmModel: 'chat' };
+  const dec = { decisionKeys: 'dec-test', decisionBase: 'https://mock.local/v1beta/decisions' };
+  const query = '信号塔';
+  const calls = [];
+  let failRank = false, failChat = false, failDecision = true;
+  const fetchImpl = async (url, opts) => {
+    const body = JSON.parse(opts.body);
+    assert(!opts.body.includes('禁区'));
+    if (url.endsWith('/rerank')) {
+      calls.push('rerank');
+      return failRank ? new Response('', { status: 503 }) : Response.json({
+        results: body.documents.map((_, index) => ({ index, relevance_score: 0.95 })),
+      });
+    }
+    if (url.endsWith('/chat/completions')) {
+      calls.push('llm');
+      if (failChat) return new Response('', { status: 500 });
+      const content = JSON.stringify({ decisions: [{ index: 0, relevance: 1, need: 1 }] });
+      return Response.json({ choices: [{ message: { content } }] });
+    }
+    calls.push('decision');
+    if (!failDecision) return Response.json({ answers: { s_0: { score: 3 } } });
+    return new Response('', { status: 429 });
+  };
+  const sense = config => runSemanticWorldbookSearch({
+    entries: [{ uid: 1, key: ['远方'], content: '高塔上的灯光' }],
+    chatMessages: [userMsg(query)], config: { ...config, bypassCache: true }, fetchImpl,
+  });
+  for (const [cfg, mode] of [[llm, 'llm'], [rr, 'rerank']]) {
+    const result = await sense(cfg);
+    assert.equal(result.modeUsed, mode);
+    assert.equal(result.selected.length, 1);
+  }
+  const missing = await sense({ ...rr, mode: 'decision' });
+  assert.match(missing.fallbackNote, /未配置.*Rerank/);
+  calls.length = 0;
+  const all = { ...dec, ...rr, ...llm };
+  await sense({ ...all, mode: 'local' });
+  assert.deepEqual(calls, []);
+  for (const mode of ['rerank', 'llm', 'local']) {
+    failRank = mode !== 'rerank';
+    failChat = mode === 'local';
+    const result = await sense({ ...all, decisionKeys: 'test-' + mode });
+    assert.equal(result.modeUsed, mode);
+    assert.match(result.trace.fallbackNote, /429.*Rerank/);
+    assert.deepEqual(calls.splice(0), ['decision', 'rerank', 'llm'].slice(0, failRank ? 3 : 2));
+  }
+  const scenes = [{ node_id: 'n1', title: query, order: 1 }, { node_id: 'n2', title: query + '禁区', order: 2 }];
+  const agent = createTreeAgentCore({ id: 'test', config: { name: 'test' },
+    indexData: { arcs: [{ arc_id: '1', title: query, order: 1, scenes }] },
+    textsData: Object.fromEntries(scenes.map(s => [s.node_id, { arc_id: '1', text: s.title }])) });
+  const payload = { query, maxOrder: 1, roleWiki: { pages: scenes.map(s => ({
+    id: s.node_id, order: s.order, title: s.title, body: s.title,
+  })) } };
+  const original = globalThis.fetch;
+  globalThis.fetch = fetchImpl;
+  try {
+    failRank = false;
+    const chat = { chatBase: llm.llmBase, chatKey: llm.llmKey, llmStream: false };
+    for (const [cfg, engine] of [[{}, 'local-direct'], [rr, 'rerank-direct'], [{ ...dec, ...rr }, 'rerank-direct'],
+      [chat, 'local-direct'], [{ ...chat, ...rr, retrievalMode: 'low-cost' }, 'rerank-direct']]) {
+      const steps = [];
+      const out = await agent.search(payload, cfg, { onProgress: d => steps.push(d) });
+      assert.equal(out.engine, engine, out.fallback_note);
+      assert.deepEqual(out.scenes.map(s => s.node_id), ['n1']);
+      assert.deepEqual(out.wiki_pages.map(p => p.id), ['n1']);
+      assert.deepEqual(out.trace_steps.map(s => s.summary), steps.map(s => s.summary));
+      assert.equal(steps.at(-1).stage, 'done');
+      if (cfg.chatKey || cfg.decisionKeys) assert(out.fallback_note && out.trace.includes(out.fallback_note));
+      if (!cfg.rerankKey && !cfg.chatKey) assert.equal(calls.length, 0);
+    }
+    failDecision = false;
+    const success = await agent.search(payload, { ...dec, decisionKeys: 'fresh-decision' });
+    assert.equal(success.engine, 'decision-direct');
+    assert.deepEqual(success.scenes.map(s => s.node_id), ['n1']);
+    failDecision = failRank = true;
+    const degraded = await agent.search(payload, { ...dec, ...rr, decisionKeys: 'fail-decision' });
+    assert.equal(degraded.engine, 'local-direct');
+    assert.match(degraded.fallback_note, /429.*重排直出.*Rerank.*纯本地/);
+    assert.deepEqual(degraded.scenes.map(s => s.node_id), ['n1']);
+    await assert.rejects(agent.search({ ...payload, canonResearch: {} }, {}), /手动编写/);
+    await assert.rejects(agent.search(payload, {}, { signal: AbortSignal.abort() }), { name: 'AbortError' });
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
 export async function testStExtension() {
+  await testRetrievalLadder();
   console.log('\n[7.6/9] Testing SillyTavern extension trigger (generate_interceptor, literal-only retrieval input)...');
 
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_SRC, 'manifest.json'), 'utf8'));
@@ -288,6 +509,8 @@ export async function testStExtension() {
         className: '',
         textContent: '',
         attrs: {},
+        hidden: true,
+        insertAdjacentHTML(_, row) { this.rows = (this.rows || '') + row; },
         children: [],
         parentNode: null,
         setAttribute(k, v) { this.attrs[k] = v; },
@@ -305,17 +528,31 @@ export async function testStExtension() {
         removeChild(el) { this.kids = this.kids.filter((k) => k !== el); el.parentNode = null; },
       };
       globalThis.document = { getElementById: (id) => (id === 'form_sheld' ? formSheld : null), createElement: mkEl };
-      let seenDuring = null;
+      let seenDuring = null, preview = '';
+      const jq = globalThis.$, search = lc.searchResult;
+      const step = { stage: 'fallback', engine: 'local-direct', summary: '回退 <测试>', ms: 1 };
+      lc.searchResult = () => ({ ...search(), engine: step.engine, fallback_note: '超时', trace_steps: [step] });
+      globalThis.$ = sel => sel === '#lorecodex_last_preview'
+        ? { length: 1, html(value) { preview = value; } } : jq(sel);
       lc.onSearch = (opts) => {
         const chip = formSheld.kids.find((k) => k.className === 'lorecodex-progress');
         assert(chip, 'progress chip must be mounted inside #form_sheld while searching');
         assert.strictEqual(typeof opts.onProgress, 'function', 'local search must receive onProgress');
         opts.onProgress({ turn: 2, kind: 'tool', toolNames: ['read_scene'] });
         seenDuring = chip.querySelector('.lorecodex-progress-text').textContent;
+        const toggle = chip.querySelector('.lorecodex-trace-toggle');
+        toggle.onclick();
+        opts.onProgress(step);
+        assert.equal(toggle.attrs['aria-expanded'], 'true');
+        assert.match(chip.querySelector('.lorecodex-timeline').rows, /回退 &lt;测试&gt;/);
+        assert.match(chip.querySelector('.lorecodex-progress-time').textContent, /1 步/);
       };
       try {
         await run([userMsg('雷达室那晚的信号')]);
+        assert.match(preview, /纯本地[\s\S]*已回退[\s\S]*超时[\s\S]*lorecodex-timeline[\s\S]*回退 &lt;测试&gt;/);
       } finally {
+        globalThis.$ = jq;
+        lc.searchResult = search;
         lc.onSearch = null;
         delete globalThis.document;
       }
@@ -369,7 +606,7 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 1, 'a failed retrieval must not be cached');
     }
 
-    // 10) Parallel LoreSense semantic worldbook pipeline injects <loresense_worldbook> at Depth 3 and clears when disabled.
+    // 10) Unified LoreSense -> Tree Agent -> Single Assembler pipeline (and standalone LoreSense mode when Tree Agent is disabled).
     {
       lc.worldbooks = {
         demo_wb: {
@@ -381,11 +618,28 @@ export async function testStExtension() {
       settings.loreSenseEnabled = true;
       settings.loreSenseMode = 'local';
       await run([userMsg('拔出霜鸣刃迎战！')]);
-      const lsPrompt = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
-      assert(lsPrompt && lsPrompt.text.includes('霜鸣刃') && lsPrompt.depth === 3, 'LoreSense must inject matched worldbook entry at depth 3');
+      const unifiedPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
+      assert(unifiedPrompt && unifiedPrompt.text.includes('霜鸣刃') && unifiedPrompt.text.includes('世界书设定'), 'Unified mode must assemble matched worldbook entry into <lorecodex_context>');
+      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text), 'Unified mode must not double-inject into <loresense_worldbook>');
+      assert(lc.payloads[0]?.fastRecall?.worldbook?.some((w) => w.title === '霜鸣刃'), 'Tree Agent must receive LoreSense fastRecall worldbook summary');
       const lsSnap = globalThis.__loreCodexTestHooks.getLastLoreSenseSnapshot();
       assert(lsSnap && lsSnap.selected.length === 1 && lsSnap.selected[0].title === '霜鸣刃', 'LoreSense snapshot must expose selected entries');
       assert(lsSnap.selected[0].sources.includes('keyword') && lsSnap.selected[0].reason.includes('霜鸣刃'), 'LoreSense snapshot must expose why each entry was selected');
+
+      // Tree Agent can explicitly trim fast-recalled worldbook entries via selected_worldbook_ids.
+      const prevSearchResult = lc.searchResult;
+      lc.searchResult = (p) => ({ ...prevSearchResult(p), selected_worldbook_ids: [] });
+      await run([userMsg('拔出霜鸣刃但是本轮不用世界书')]);
+      const trimmedPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
+      assert(trimmedPrompt && !trimmedPrompt.text.includes('霜鸣刃'), 'Tree Agent selected_worldbook_ids=[] must trim worldbook entry from unified output');
+      lc.searchResult = prevSearchResult;
+
+      // Standalone LoreSense mode (Tree Agent disabled) still injects directly to <loresense_worldbook> at Depth 3.
+      settings.enabled = false;
+      await run([userMsg('仅开世界书拔出霜鸣刃！')]);
+      const standaloneLs = lc.prompts.find((p) => p.tag === 'loresense_worldbook' && p.text);
+      assert(standaloneLs && standaloneLs.text.includes('霜鸣刃') && standaloneLs.depth === 3, 'Standalone LoreSense must inject matched worldbook entry at depth 3');
+      settings.enabled = true;
 
       // A superseded worldbook load must not clear the later injection when it resolves empty.
       {
@@ -396,11 +650,11 @@ export async function testStExtension() {
         await new Promise((resolve) => setImmediate(resolve));
         lc.worldbooks.demo_wb = currentBook;
         await run([userMsg('新的霜鸣刃请求')]);
-        const latest = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
-        assert(latest?.text.includes('霜鸣刃'), 'newer worldbook must inject');
+        const latest = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
+        assert(latest?.text.includes('霜鸣刃'), 'newer unified injection must include worldbook');
         finishOldLoad(null);
         await oldTurn;
-        assert.deepStrictEqual(lc.prompts.filter((p) => p.tag === 'loresense_worldbook'), [latest]);
+        assert.deepStrictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text), [latest]);
       }
 
       // 10a) LoreSense swipe cache must hit even when ctx.chat still holds the AI reply being swiped AND entry has sticky/cooldown.
@@ -503,6 +757,43 @@ export async function testStExtension() {
       assert.strictEqual(decRes.selected.length, 1, 'Relevant entry with conservative need must not be choked');
       assert.strictEqual(decRes.trace.skillMetaCount, 1, 'trace must report skillMetaCount');
 
+      // 10b-cors) ST browser CORS fallback via /proxy/<encodedUrl> with CSRF header and origin caching
+      {
+        const origWin = globalThis.window;
+        const origLoc = globalThis.location;
+        const origSt = globalThis.SillyTavern;
+        globalThis.window = globalThis;
+        globalThis.location = { protocol: 'http:', origin: 'http://127.0.0.1:8000' };
+        globalThis.SillyTavern = { getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'csrf-st-1' }) }) };
+        try {
+          const seenUrls = [];
+          const corsFetch = async (url, init) => {
+            seenUrls.push(String(url));
+            if (String(url).startsWith('https://cors-drex.example.com')) throw new TypeError('Failed to fetch');
+            assert.strictEqual(init.headers?.['X-CSRF-Token'], 'csrf-st-1', 'ST proxy request must include X-CSRF-Token');
+            assert.strictEqual(init.headers?.Authorization, 'Bearer sk-drex', 'ST proxy request must preserve Authorization');
+            return { ok: true, status: 200, json: async () => ({ answers: { r_0: { score: 3 }, v_0: { noul: 0.9 }, n_0: { noul: 0.9 } } }) };
+          };
+          const corsCfg = {
+            mode: 'decision',
+            decisionBase: 'https://cors-drex.example.com/v1/decisions',
+            decisionKeys: 'sk-drex',
+            decisionModel: 'drex-max-v1.2',
+            bypassCache: true,
+          };
+          const r1 = await runSemanticWorldbookSearch({ entries: parsedSkillBook.entries, chatMessages: [userMsg('可露凯拔枪')], config: corsCfg, fetchImpl: corsFetch });
+          const r2 = await runSemanticWorldbookSearch({ entries: parsedSkillBook.entries, chatMessages: [userMsg('可露凯掩护')], config: corsCfg, fetchImpl: corsFetch });
+          assert.strictEqual(r1.modeUsed, 'decision', 'first CORS failure must fall back to ST /proxy/');
+          assert.strictEqual(r2.modeUsed, 'decision', 'second request to cached origin must go directly via ST /proxy/');
+          assert.strictEqual(seenUrls.length, 3, 'cached origin should skip failed direct fetch on second call');
+          assert(seenUrls[2].startsWith('/proxy/'), 'cached origin call must target /proxy/');
+        } finally {
+          if (origWin === undefined) delete globalThis.window; else globalThis.window = origWin;
+          if (origLoc === undefined) delete globalThis.location; else globalThis.location = origLoc;
+          if (origSt === undefined) delete globalThis.SillyTavern; else globalThis.SillyTavern = origSt;
+        }
+      }
+
       // 10c) Incremental LLM Skill metadata builder & cache merger.
       const { generateWorldbookSkillMeta, mergeCachedSkillMeta } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'skill_builder.js')).href);
       const plainBook = parseWorldbookJson({
@@ -570,7 +861,10 @@ export async function testStExtension() {
       assert.strictEqual(extRes.trace.query.latestUserText, '拔出霜鸣刃', '<本轮用户输入> must be extracted cleanly');
       assert.strictEqual(extRes.selected.length, 1 && extRes.selected[0].title === '霜鸣刃' ? 1 : 0, 'only real worldbook entry should be selected');
       const lcPrompt = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
-      assert(lcPrompt, 'LoreCodex tree retrieval must still run in parallel');
+      assert(lcPrompt, 'LoreCodex unified retrieval must inject');
+      settings.enabled = false;
+      await run([userMsg('单独模式拔出霜鸣刃')]);
+      assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')));
       settings.loreSenseEnabled = false;
       await run([userMsg('关掉世界书语义接管')]);
       const clearedLs = lc.prompts.find((p) => p.tag === 'loresense_worldbook' && p.text === '');
@@ -585,6 +879,7 @@ export async function testStExtension() {
       await run([userMsg('触发世界书读取异常')]);
       lc.worldbooks = savedWb;
       assert(lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text === ''), 'error in LoreSense must clear stale injection');
+      settings.enabled = true;
 
       // 11) Zero-config auto-cleaning (ST reasoning delimiters + keyword CoT/status tags) + custom stripTags override.
       lc.context.powerUserSettings = { reasoning: { prefix: '【思考】', suffix: '【/思考】' } };
@@ -597,7 +892,7 @@ export async function testStExtension() {
       let sp = lc.payloads[0];
       assert.strictEqual(sp.query, '我们出发吧', 'auto-clean strips CoT tag from user query');
       assert.strictEqual(sp.recentChat[0].text, '她轻轻点了点头。', 'auto-clean strips ST reasoning delimiters and arbitrary CoT/status tags while preserving <正文>');
-      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'auto-clean prevents LoreSense from matching keywords inside stripped CoT');
+      assert(!lc.prompts.some((p) => p.text.includes('霜鸣刃')), 'auto-clean prevents LoreSense from matching keywords inside stripped CoT');
 
       // Custom stripTags still strips uncommon tags that do not contain CoT keywords.
       settings.stripTags = '<xyz>, 秘档';
@@ -609,7 +904,7 @@ export async function testStExtension() {
       sp = lc.payloads[0];
       assert.strictEqual(sp.query, '明天见', 'custom tag stripped from user query');
       assert.strictEqual(sp.recentChat[0].text, '窗外下起了雨。', 'custom tags stripped from AI recentChat');
-      assert(!lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text.includes('霜鸣刃')), 'custom stripTags prevents LoreSense from matching keywords inside custom stripped tags');
+      assert(!lc.prompts.some((p) => p.text.includes('霜鸣刃')), 'custom stripTags prevents LoreSense from matching keywords inside custom stripped tags');
       delete lc.context.powerUserSettings;
       settings.stripTags = '';
 
@@ -624,20 +919,20 @@ export async function testStExtension() {
       settings.loreSenseMaxEntries = 1;
       settings.loreSenseMaxChars = 0;
       await run([userMsg('同时提起霜鸣刃和剑鞘')]);
-      const cappedByEntries = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      const cappedByEntries = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(cappedByEntries && cappedByEntries.text, 'maxEntries=1 must still inject top entry');
       assert.strictEqual((cappedByEntries.text.match(/^### /gm) || []).length, 1, 'loreSenseMaxEntries=1 must cap injected entries to 1');
 
       settings.loreSenseMaxEntries = 0;
       settings.loreSenseMaxChars = 0;
       await run([userMsg('不限上限查看霜鸣刃')]);
-      const uncapped = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
+      const uncapped = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(uncapped && (uncapped.text.match(/^### /gm) || []).length === 2, 'loreSenseMaxEntries=0 & loreSenseMaxChars=0 must allow both entries');
 
       settings.loreSenseMaxChars = 10;
       await run([userMsg('极小字数上限查看霜鸣刃')]);
-      const tinyCap = lc.prompts.find((p) => p.tag === 'loresense_worldbook');
-      assert(!tinyCap || tinyCap.text === '', 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
+      const tinyCap = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
+      assert(!tinyCap || !tinyCap.text.includes('霜鸣刃'), 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
       lc.worldbooks.demo_wb = prevDemoWb;
       settings.loreSenseMaxChars = 16000;
       settings.loreSenseMaxEntries = 0;
@@ -659,7 +954,298 @@ export async function testStExtension() {
       settings.maxOrder = null;
     }
 
-    console.log('  PASS: interceptor retrieval uses literal user text only; stale injections cleared; quiet/depth handled; progress chip shown/removed; reroll reuses the last retrieval; LoreSense parallel worldbook pipeline verified');
+    const { wikiStorageKey, cardWikiSources, createWikiReader } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
+    const card = { avatar: 'lan.png', data: { personality: '寡言', character_book: { entries: [
+      { key: ['AM0022'], content: '本局记录' }, { comment: 'TavernDB-ACU-纪要', content: '本局摘要' },
+      { content: '短句' }, { enabled: false, content: '停用' }, { content: '{{setvar::foo::1}}' },
+    ] } } };
+    assert.deepStrictEqual(cardWikiSources(card).map(r => r.body), ['寡言', '短句']);
+    lc.context.characters = [card];
+    lc.context.characterId = 0;
+    const key = wikiStorageKey(lc.context, 'demo');
+    const page = { id: 'voice', title: '口吻', body: '关心时先行动。', order: null };
+    const { wikiPackAdditions, openWikiEditor } = await import(pathToFileURL(path.join(EXT_SRC, 'wiki_editor.js')).href);
+    await testLibraryDialog(openWikiEditor);
+    const pack = { format: 'lorecodex-role-wiki', version: 1, pages: [page] };
+    assert.equal(wikiPackAdditions(pack, [])[0].body, page.body);
+    assert.deepStrictEqual(wikiPackAdditions(pack, [page]), []);
+    assert.throws(() => wikiPackAdditions(pack, [{ ...page, body: '已编辑' }]), /不同版本/);
+    assert.throws(() => wikiPackAdditions({ ...pack, pages: [page, page] }, []), /重复 ID/);
+    assert.throws(() => wikiPackAdditions({ ...pack, pages: [{ ...page, body: '{{xbgetvar::变量}}' }] }, []), /动态宏/);
+    assert.throws(() => wikiPackAdditions({ ...pack, pages: [{ ...page, lockedSections: ['无此节'] }] }, []), /锁定/);
+    const large = Array.from({ length: 25 }, (_, i) => ({ ...page, id: 'role_' + i, body: '字'.repeat(10000) }));
+    assert.equal(wikiPackAdditions({ ...pack, pages: large }, []).length, 25);
+    assert.throws(() => wikiPackAdditions({ ...pack, pages: large }, large.map(p => ({ ...p, id: p.id + '_a', body: '字'.repeat(12000) }))), /1.5 MiB/);
+    const cast = ['闪电', '可露凯（HK416）', '索米', '莱娜', '洛塔'].map((title, i) => ({
+      ...page, title, id: 'cast_' + i, body: '## 扮演速记\n' + '字'.repeat(3100) + '人物' + i + '\n## 秘密\n不应外发',
+    }));
+    const batch = createWikiReader({ pages: cast });
+    const castIds = cast.map(p => p.id);
+    assert.deepEqual(batch.open(castIds, ['扮演速记']).meta.page_ids, castIds);
+    assert.equal(batch.select(castIds).length, 5);
+    lc.meta = { [key]: { enabled: true, revision: 0, pages: cast } };
+    // No hidden forWriter bypass: skip=true must NOT force-inject Wiki pages behind the Agent's back,
+    // while LoreSense fastRecall still surfaces all 5 matched Wiki pages to the Tree Agent.
+    lc.searchResult = () => ({ skip: true, scenes: [] });
+    await run([userMsg('闪电、HK416、索米、莱娜、洛塔欢迎维普蕾')]);
+    assert.equal(lc.payloads[0]?.fastRecall?.wiki?.length, 5, 'LoreSense unified fast recall must surface all 5 matched Wiki pages to Tree Agent');
+    assert(!lc.prompts.at(-1).text, 'skip=true must not bypass Tree Agent via hard-coded forWriter');
+    // When Tree Agent reads & selects those Wiki sections, all 5 are assembled cleanly without leaking locked/unread sections.
+    lc.searchResult = () => ({
+      skip: false, scenes: [],
+      wiki_pages: cast.map((p) => ({ id: p.id })),
+      traversal: { read_wiki: castIds, read_wiki_sections: Object.fromEntries(castIds.map((id) => [id, ['扮演速记']])) },
+    });
+    await run([userMsg('闪电、HK416、索米、莱娜、洛塔再次欢迎维普蕾')]);
+    const castPrompt = lc.prompts.at(-1).text;
+    assert(castPrompt.length > 15000 && !castPrompt.includes('不应外发'));
+    cast.forEach((_, i) => assert(castPrompt.includes('人物' + i)));
+    const wiki = { enabled: true, revision: 1, pages: [page] };
+    lc.meta = { [key]: wiki };
+    const reader = createWikiReader(wiki, 2);
+    assert.equal(reader.draft({ page_id: 'voice', ...page }), null);
+    reader.open(['voice']);
+    assert.equal(reader.select(['voice'], 2).length, 0);
+    lc.searchResult = () => ({ wiki_pages: [page], traversal: { read_wiki: ['voice'] }, scenes: [], skip: false });
+    const turn = [userMsg('手好冷。')];
+    await run(turn);
+    assert.deepStrictEqual(lc.payloads[0].roleWiki.pages, [page]);
+    assert(lc.prompts.at(-1).text.includes('关心时先行动。') && !lc.prompts.at(-1).text.includes('原著场景'));
+    await run(turn, 'swipe');
+    assert.equal(lc.payloads.length, 0);
+    wiki.revision++;
+    page.body = '改稿。';
+    await run(turn, 'swipe');
+    assert.equal(lc.payloads.length, 1);
+    assert(lc.prompts.at(-1).text.includes('改稿。'));
+    card.avatar = 'other.png';
+    await run(turn);
+    assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
+    card.avatar = 'lan.png';
+    settings.retrievalMode = 'low-cost';
+    await run(turn);
+    assert(!lc.payloads[0].roleWiki);
+    settings.retrievalMode = 'agent';
+    const { patchWikiSection, wikiSections, sessionStorageKey, sessionState } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
+    const profile = { ...page, body: '## 口吻\n少说话。\n## 秘密\n不能透露。\n## 动作\n递杯子。', lockedSections: ['秘密'] };
+    wiki.pages = [profile];
+    wiki.revision++;
+    wiki.allowDraft = true;
+    const partial = createWikiReader(wiki, null);
+    assert.equal(partial.open(['voice'], ['不存在']).text, '[]');
+    partial.open(['voice'], ['动作']);
+    partial.open(['voice'], ['口吻']);
+    assert.equal(partial.select(['voice'], 100)[0].body, '## 口吻\n少说话。\n\n## 动作\n递杯子。');
+    const propose = section => partial.draft({ page_id: 'voice', title: '整页', body: '说短句。', section });
+    assert.equal(propose('秘密'), null);
+    assert.equal(propose(), null);
+    assert.equal(propose('口吻').section, '口吻');
+    partial.open(['voice']);
+    assert.equal(propose('秘密'), null);
+    assert.equal(propose(), null);
+    assert.equal(patchWikiSection(profile, '口吻', '## 秘密\n换掉'), null);
+    assert.equal(patchWikiSection(profile, '口吻', '说短句。'), '## 口吻\n说短句。\n\n## 秘密\n不能透露。\n## 动作\n递杯子。');
+    assert.deepStrictEqual(wikiSections('## 重名\n## 重名\n~~~\n## 代码\n~~~\n## 正文').map(s => s.name), ['正文']);
+    lc.searchResult = () => ({ wiki_pages: [{ id: 'voice', body: '伪造正文' }], traversal: { read_wiki: ['voice'], read_wiki_sections: { voice: ['口吻'] } } });
+    await run(turn);
+    assert(lc.prompts.at(-1).text.includes('少说话。') && !/伪造|不能透露|递杯子/.test(lc.prompts.at(-1).text));
+    lc.context.chatId = 'chat-a';
+    const sk = sessionStorageKey(key, lc.context.chatId);
+    assert(!sessionStorageKey(key, ''));
+    assert.notEqual(sk, sessionStorageKey(key, 'chat-b'));
+    const promise = '明早八点在南门见。';
+    const first = [aiMsg(promise), userMsg('好，我会准时到。')];
+    lc.searchResult = () => ({ skip: true, session_update: { section: '约定进展', quote: promise } });
+    await run(first);
+    assert(!lc.payloads[0].roleWiki.session && !lc.meta[sk]);
+    lc.meta[sk] = { revision: 1, enabled: true, history: [] };
+    await run(first);
+    assert.deepStrictEqual(lc.payloads[0].roleWiki.session, []);
+    assert.equal(lc.meta[sk].history[0].floor, 1);
+    assert.equal(lc.meta[sk].history[0].speaker, '角色');
+    await run([...first, aiMsg('一条准备换掉的回复')], 'swipe');
+    assert.equal(lc.payloads.length, 0);
+    assert.equal(lc.meta[sk].revision, 2);
+    const second = [...first, aiMsg('就这样说定了。'), userMsg('在哪里碰头？')];
+    lc.searchResult = () => ({
+      wiki_pages: [{ id: '@session' }], traversal: { read_wiki: ['@session'], read_wiki_sections: { '@session': ['约定进展'] } },
+      session_update: { section: '当前状态', quote: '编造的进展' },
+    });
+    await run(second);
+    assert(lc.prompts.at(-1).text.includes(promise) && lc.prompts.at(-1).text.includes('本局记忆'));
+    assert.equal(lc.meta[sk].revision, 2);
+    lc.extension_settings.st_decision_memory = { enabled: true };
+    globalThis.decisionMemoryInterceptor = () => { throw Error('must never call another plugin'); };
+    try {
+      await run(second);
+      assert(!lc.payloads[0].roleWiki.session && !lc.prompts.at(-1).text);
+      assert(lc.payloads[0].roleWiki.pages.length === 1 && lc.extension_settings.st_decision_memory.enabled);
+      assert.equal(lc.meta[sk].revision, 2);
+    } finally {
+      delete globalThis.decisionMemoryInterceptor;
+      delete lc.extension_settings.st_decision_memory;
+    }
+    await run([...first, userMsg('在哪里？<recall>AM0022</recall>')]);
+    assert(!lc.payloads[0].roleWiki.session && !lc.prompts.at(-1).text);
+    await run(second);
+    assert(!createWikiReader(lc.payloads[0].roleWiki, 1).directory.some(([id]) => id === '@session'));
+    assert.deepStrictEqual(sessionState([aiMsg('更改历史'), ...second.slice(1)], lc.meta[sk]).items, []);
+    await run([...first, userMsg('在哪里？\n# 记忆召回\nAM0022(约好在南门见面)')]);
+    assert.deepStrictEqual(lc.payloads[0].sessionRecall, ['AM0022 约好在南门见面']);
+    assert(lc.payloads[0].disableMemoryWrite && !lc.payloads[0].roleWiki.session && !lc.prompts.at(-1).text);
+    await run([...first, userMsg('在哪里？\n# 记忆召回\nAM0022')]);
+    assert(!lc.payloads[0].roleWiki.session && !lc.prompts.at(-1).text);
+    const changed = [...second, aiMsg('改成周六北门见。'), userMsg('好的，就这样。')];
+    const update = { section: '约定进展', quote: '改成周六北门见。' };
+    lc.searchResult = () => ({ skip: true, session_update: update });
+    await run(changed);
+    assert.equal(lc.meta[sk].revision, 2, 'must read the existing section before replacing it');
+    lc.searchResult = () => ({ skip: true, traversal: { read_wiki: ['@session'], read_wiki_sections: { '@session': ['约定进展'] } }, session_update: update });
+    settings.reuseOnReroll = false;
+    await run(changed);
+    assert.equal(lc.meta[sk].revision, 3);
+    assert.equal(sessionState(changed, lc.meta[sk]).items[0].quote, update.quote);
+    assert.equal(sessionState(second, lc.meta[sk]).items[0].quote, promise);
+    await run(changed, 'swipe');
+    assert.equal(lc.meta[sk].revision, 3, 'reroll without cache cannot append a duplicate');
+    settings.reuseOnReroll = true;
+    await run([aiMsg('时间取消。'), ...second.slice(1)]);
+    assert.deepStrictEqual(lc.payloads[0].roleWiki.session, []);
+    assert(!lc.prompts.at(-1).text);
+    lc.context.chatId = 'chat-b';
+    await run(second);
+    assert(!lc.payloads[0].roleWiki.session && !lc.prompts.at(-1).text);
+    const { canonStorageKey, canonPage, verifyCanonProfile } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);
+    const source = { text: '小岚在旧港当了三年领航员。她亲历了大潮淹没老码头的那一晚。', order: 3 };
+    const person = verifyCanonProfile({ name: '小岚', facts: [
+      { section: '身份与来历', text: '旧港领航员', quote: '小岚在旧港当了三年领航员', node_id: 'test' },
+      { section: '原初记忆', text: '曾亲历大潮', quote: '她亲历了大潮淹没老码头的那一晚', node_id: 'test' },
+    ] }, () => source);
+    const canonId = canonPage(person).id;
+    assert(!Object.hasOwn(person, 'audit'));
+    const reviewed = verifyCanonProfile({ ...person, card: '## 身份\n领航员\n## 记忆\n大潮',
+      audit: { status: 'issues', checkedQuotes: -1, checkedAt: 123,
+        issues: [{ severity: 'warn', category: 'generic_labels', detail: '<补充行为>' + '字'.repeat(500) }] },
+    }, () => source);
+    assert.equal(reviewed.audit.checkedQuotes, 0);
+    assert.equal(reviewed.audit.checkedAt, 123);
+    assert(!/[<>]/.test(reviewed.audit.issues[0].detail));
+    assert(reviewed.audit.issues[0].detail.length <= 300);
+    assert(!canonPage(reviewed).body.includes('补充行为'));
+    const ck = canonStorageKey('demo');
+    lc.meta[ck] = { enabled: true, revision: 0, profiles: [] };
+    lc.searchResult = () => ({ skip: true, canon_draft: person });
+    await run([userMsg('小岚来了')]);
+    assert(!lc.meta[ck].drafts, 'in-chat retrieval must not write auto-generated canon drafts into archive');
+    assert.deepEqual(lc.meta[ck].profiles, []);
+    assert.deepEqual(lc.payloads[0].roleWiki.canon, []);
+    assert(!JSON.stringify(lc.payloads[0].roleWiki).includes('领航员'));
+    lc.meta[ck] = { enabled: true, revision: 1, profiles: [person] };
+    lc.searchResult = () => ({ wiki_pages: [{ id: canonId }], traversal: { read_wiki: [canonId], read_wiki_sections: { [canonId]: ['原初记忆'] } } });
+    settings.maxOrder = 3;
+    for (const avatar of ['card-one.png', 'card-two.png']) {
+      card.avatar = avatar;
+      await run([userMsg('小岚还记得那晚吗？')]);
+      assert.equal(lc.payloads[0].roleWiki.canon[0].name, '小岚');
+      const prompt = lc.prompts.at(-1).text;
+      assert(prompt.includes('原作人物档案') && prompt.includes('亲历大潮') && !prompt.includes('领航员'));
+    }
+    const queueKey = 'canon_queue:"demo"';
+    lc.packs[0].config.aliases = { 林舟: ['小舟'] };
+    const encounter = [userMsg('小岚和小舟还记得那晚吗？')];
+    assert.equal(settings.autoQueueMissingCanon, 'off');
+    await run(encounter);
+    await new Promise(resolve => setTimeout(resolve, 10));
+    assert(!lc.meta[queueKey]);
+    settings.autoQueueMissingCanon = 'queue';
+    let releaseQueue;
+    lc.queueGate = new Promise(resolve => { releaseQueue = resolve; });
+    try {
+      await run([userMsg('小岚和小舟在旧港见面了吗？')]);
+      assert(lc.prompts.at(-1).text.includes('亲历大潮'));
+      assert(!lc.meta[queueKey]);
+    } finally {
+      releaseQueue();
+    }
+    for (let i = 0; i < 100 && !lc.meta[queueKey]; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.deepEqual(lc.meta[queueKey]?.queue.items, [{ name: '林舟', status: 'pending' }]);
+    settings.autoQueueMissingCanon = 'off';
+    delete lc.packs[0].config.aliases;
+    settings.maxOrder = 2;
+    await run([userMsg('小岚还记得那晚吗？')]);
+    assert(!lc.prompts.at(-1).text);
+    assert(!createWikiReader({ pages: [], canon: [person] }, 2).directory.length);
+    assert.notEqual(ck, canonStorageKey('other'));
+    lc.meta[ck] = { enabled: false, revision: 2, profiles: [person] };
+    settings.maxOrder = 3;
+    await run([userMsg('小岚还记得那晚吗？')]);
+    assert(!lc.payloads[0].roleWiki && !lc.prompts.at(-1).text);
+
+    // 14) Unified knowledge_layer: shared entity resolution (HK416 <-> 可露凯) & multi-layer coexistence (L1->L2->L3->L4).
+    {
+      const { createEntityResolver, detectMissingCanonEntities, wikiToLoreSenseEntries, assembleUnifiedPrompt } = await import(
+        pathToFileURL(path.join(EXT_SRC, 'engine', 'knowledge_layer.js')).href
+      );
+      assert.deepEqual(detectMissingCanonEntities({
+        entityResolver: createEntityResolver({ Alpha: ['First'], Beta: ['Second'], Gamma: ['Third'] }),
+        canonProfiles: [{ name: 'FIRST' }], queuedNames: ['second', 'other'],
+        mentionedEntities: ['Alpha', 'Beta', 'Other', 'third', 'Gamma', ' New ', 'NEW', '', 'a\nb', '<x>', 'x'.repeat(49)],
+      }), ['Gamma', 'New']);
+      const resolver = createEntityResolver({ 可露凯: ['HK416', '416'] });
+      assert.strictEqual(resolver.resolveId('HK416'), resolver.resolveId('可露凯'));
+      assert.strictEqual(resolver.resolveId('416'), resolver.resolveId('可露凯'));
+      const klukaCanon = verifyCanonProfile({
+        name: '可露凯',
+        facts: [
+          { section: '身份与来历', text: '原404小队核心成员HK416', quote: '可露凯曾以HK416之名活跃于404小队', node_id: 'k1' },
+          { section: '原初记忆', text: '经历过蝴蝶事件后的长期流亡', quote: '她在流亡途中学会了独自承担一切', node_id: 'k1' },
+        ],
+        card: '## 性格与底色\n外冷内热，嘴硬心软。\n## 关键经历\n曾在404小队担任主力。',
+      }, () => ({ text: '可露凯曾以HK416之名活跃于404小队。\n她在流亡途中学会了独自承担一切。', order: 2 }), ['HK416', '416']);
+      const klukaEntries = wikiToLoreSenseEntries({
+        pages: [{ id: 'kluka_card', title: '可露凯（特市世界线）', body: '## 当前立场\n在特市经营情报屋。', order: null }],
+        canon: [klukaCanon],
+      }, { maxOrder: 5, entityResolver: resolver });
+      assert.strictEqual(klukaEntries.length, 2, 'both L2 card Wiki and L3 canon profile must adapt into LoreSense entries');
+      assert(klukaEntries.every((e) => e.keys.includes('HK416') && e._entityIds.includes(resolver.resolveId('可露凯'))), 'shared entity aliases must bind L2 and L3');
+      const mixed = { ...klukaCanon, facts: [klukaCanon.facts[0], { ...klukaCanon.facts[1], order: 20 }] };
+      const recall = maxOrder => wikiToLoreSenseEntries({ pages: [], canon: [mixed] }, { maxOrder });
+      assert.deepEqual(recall(1), []);
+      const [entry] = recall(5);
+      assert.deepEqual([entry._sliced, entry._slicedOrder, entry._hiddenFactCount, entry._order], [true, 5, 1, 2]);
+      assert(entry.content.includes(mixed.facts[0].text));
+      assert.doesNotMatch(entry.content, /流亡|担任主力/);
+      for (const limit of [25, null]) {
+        const [complete] = recall(limit);
+        assert.equal(complete.content, mixed.card);
+        assert.equal(complete._sliced, false);
+      }
+      const unified = assembleUnifiedPrompt({
+        framing: { xmlTag: 'lorecodex_context', header: '【原作参考】', priorityRule: '本局优先' },
+        data: { guide: '416 皱了皱眉。', scenes: [{ node_id: 'k1', arc_title: '旧档', title: '404', text: '原文证据。' }] },
+        wikiPages: [
+          { id: '@session', title: '本局记忆', body: '## 当前状态\n刚抵达特市门口。' },
+          { id: 'kluka_card', title: '可露凯（特市世界线）', body: '## 当前立场\n在特市经营情报屋。' },
+          canonPage(mixed, { maxOrder: 5 }),
+        ],
+        worldbookEntries: [{ id: 'wb:1', title: '特市规矩', content: '入城须登记武器。' }],
+      });
+      const idxL1 = unified.text.indexOf('本局记忆 (L1');
+      const idxL2Wiki = unified.text.indexOf('本卡 Wiki (L2');
+      const idxL2Wb = unified.text.indexOf('世界书设定 (L2');
+      const idxL3 = unified.text.indexOf('原作人物档案 (L3');
+      const idxL4 = unified.text.indexOf('原著场景 1');
+      assert(unified.text.includes('在特市经营情报屋') && unified.text.includes(mixed.facts[0].text));
+      assert(unified.text.includes('当前同人卡设(L2)与本局记忆(L1)对世界观、关系与当下认知状态优先，严禁强行套用其他时间线记忆'));
+      assert(unified.text.includes('已按当前进度(序 <= 5)安全切片，隐藏 1 条后期事实'));
+      assert.doesNotMatch(unified.text, /流亡|担任主力/);
+      assert(idxL1 > 0 && idxL1 < idxL2Wiki && idxL2Wiki < idxL2Wb && idxL2Wb < idxL3 && idxL3 < idxL4,
+        'unified assembler must preserve L1 -> L2(Wiki/Worldbook) -> L3(Canon) -> L4(Scenes) order without dropping canon layer');
+    }
+    console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
+    console.log('  PASS: cross-card canon profiles, progress gating and disable');
+    console.log('  PASS: section edits, chat isolation, swipe rollback and external memory coexistence');
+    console.log('  PASS: interceptor, reroll, LoreSense and card-scoped Wiki injection verified');
   } finally {
     fs.rmSync(stRoot, { recursive: true, force: true });
     delete globalThis.__lc;

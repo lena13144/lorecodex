@@ -9,7 +9,7 @@ import {
   getMarks,
   highlightEscapedText,
 } from './state.js';
-import { fetchSceneText } from './api.js';
+import { fetchSceneText, loadCharacters } from './api.js';
 
 let stageRenderSeq = 0;
 
@@ -131,6 +131,14 @@ export function openCover() {
   if (window.innerWidth <= 860) actions.setMobilePane?.('stage');
 }
 
+export function openCharacter(name) {
+  state.view = { type: 'character', name };
+  setStageTab('book');
+  actions.renderToc?.();
+  $('#bookScroll').scrollTop = 0;
+  if (window.innerWidth <= 860) actions.setMobilePane?.('stage');
+}
+
 export function openArc(aid) {
   if (!state.arcMap.has(aid)) return;
   state.highlightTerms = [];
@@ -177,7 +185,7 @@ export async function renderStage() {
   const seq = ++stageRenderSeq;
   const sheet = $('#bookSheet');
   if (state.stageMode === 'dossier') {
-    $('#stageStatus').textContent = '检索选段卷宗';
+    $('#stageStatus').textContent = '检索结果';
     renderDossierSheet(sheet);
     updateReadProgress();
     return;
@@ -188,6 +196,11 @@ export async function renderStage() {
     renderCoverSheet(sheet);
     updateReadProgress();
     return;
+  }
+  if (v.type === 'character') {
+    $('#stageStatus').textContent = '人物出场档案';
+    updateReadProgress();
+    return renderCharacterSheet(sheet, v.name, seq);
   }
   if (v.type === 'arc') {
     const arc = state.arcMap.get(v.arcId);
@@ -212,6 +225,41 @@ export async function renderStage() {
     await renderContinuousArcSheet(sheet, arc, seq);
     if (seq !== stageRenderSeq) return;
     updateReadProgress();
+  }
+}
+
+async function renderCharacterSheet(sheet, name, seq) {
+  sheet.textContent = '正在整理出场记录…';
+  try {
+    const { index, corpusId, maxOrder } = state;
+    const people = await loadCharacters(index, corpusId, maxOrder);
+    if (seq !== stageRenderSeq || state.index !== index || state.corpusId !== corpusId || state.maxOrder !== maxOrder) return;
+    const person = people.find(p => p.name === name);
+    if (!person) {
+      sheet.textContent = '当前进度下暂无此人的出场记录。';
+      return;
+    }
+    const ids = new Set(person.nodeIds);
+    const scenes = [...state.sceneMap.values()].filter(sc => ids.has(sc.node_id));
+    const order = sc => sc.order ?? state.arcMap.get(sc.arc_id)?.order ?? Infinity;
+    scenes.sort((a, b) => order(a) - order(b));
+    const aliases = person.aliases.filter(a => a !== name);
+    const embedded = document.body.classList.contains('embed-mode') && window.parent !== window;
+    sheet.innerHTML = `
+      <div class="running-head"><span>${esc(corpusName())}</span><span>人物出场档案</span></div>
+      <h1 class="book-h1">${esc(name)}</h1>
+      ${aliases.length ? `<div class="colophon-tags">别名 ${aliases.map(a => `<span class="cast-alias">${esc(a)}</span>`).join('')}</div>` : ''}
+      <div class="cast-summary"><strong>出场 ${scenes.length} 幕</strong>
+        ${embedded ? '<button type="button" class="btn-seal" data-canon>打开原作人物图鉴</button>' : ''}
+      </div>
+      ${scenes.map((sc, i) => `<button type="button" class="cast-row" data-nid="${esc(sc.node_id)}">
+        <strong>${i + 1} · ${esc(sc.title || sc.group_title || sc.node_id)}</strong><span>阅读 →</span>
+        <small>${esc(sc.arc_title)}</small>
+      </button>`).join('') || '书中仅标注了人物，暂无具体分幕记录。'}`;
+    sheet.querySelector('[data-canon]')?.addEventListener('click', () => actions.openCanon(name));
+    sheet.querySelectorAll('[data-nid]').forEach(el => el.addEventListener('click', () => openScene(el.dataset.nid)));
+  } catch (error) {
+    if (seq === stageRenderSeq) sheet.textContent = '人物加载失败，' + error.message;
   }
 }
 
@@ -240,56 +288,53 @@ function renderCoverSheet(sheet) {
     )
     .join('');
 
-  const aliases = state.index.aliases || [];
-  const aliasPreview = aliases.length
-    ? `<details class="colophon-box" style="margin-top:22px;text-align:left;">
-        <summary style="cursor:pointer;font-weight:600;">人物别名展开组（共 ${aliases.length} 组）</summary>
-        <div class="colophon-tags">${aliases
-          .slice(0, 14)
-          .map((g) => `<span class="colophon-tag">${esc(g.slice(0, 3).join(' / '))}</span>`)
-          .join('')}${aliases.length > 14 ? `<span class="colophon-tag">…+${aliases.length - 14}</span>` : ''}</div>
-      </details>`
-    : '';
-
-  const desc =
-    state.index.corpus?.description ||
-    '左侧浏览目录与全文检索，中央阅读原著与检索选段，右侧可测试 Agent 翻书过程。';
-
+  const aliases = state.index.max_order ? [] : state.index.aliases || [];
+  const desc = state.index.corpus?.description;
+  const resume = state.lastRead?.type === 'arc-read'
+    ? state.arcMap.has(state.lastRead.arcId) : state.sceneMap.has(state.lastRead?.nodeId);
   const firstArc = (state.index.arcs || [])[0];
   const totalScenes = st.scenes || 0;
   const llmScenes = st.llm_scenes || 0;
   const pendingLlm = Math.max(0, totalScenes - llmScenes);
   const llmBtnLabel =
     totalScenes === 0
-      ? 'LLM 建立目录'
+      ? '建立智能目录'
       : pendingLlm > 0
-      ? `LLM 建立目录 (${llmScenes}/${totalScenes} 幕)`
-      : `LLM 目录已就绪 (${llmScenes}/${totalScenes} 幕)`;
+      ? `建立智能目录 (${llmScenes}/${totalScenes} 幕)`
+      : `智能目录已就绪 (${llmScenes}/${totalScenes} 幕)`;
 
   sheet.innerHTML = `
     <div class="running-head">
       <span>${esc(corpusName())} · 典籍档案总目</span>
-      <span>LoreCodex v3.0 · 模型 ${esc(state.modelName)}</span>
+      <span>LoreCodex · 模型 ${esc(state.modelName)}</span>
     </div>
     <div class="cover-hero">
       <h1 class="book-h1">${esc(corpusName())}</h1>
-      <p class="cover-desc">${esc(desc)}</p>
+      ${desc ? `<p class="cover-desc">${esc(desc)}</p>` : ''}
 
       <div class="cover-meta-line">
-        <span><strong>${Number(st.arcs) || 0}</strong> 卷宗</span>
-        <span><strong>${Number(totalScenes) || 0}</strong> 场景幕</span>
+        <span><strong>${Number(st.arcs) || 0}</strong> 卷</span>
+        <span><strong>${Number(totalScenes) || 0}</strong> 幕</span>
         <span><strong>${fmtChars(st.total_chars || 0)}</strong> 总字数</span>
         <span><strong>${Number(llmScenes) || 0}/${Number(totalScenes) || 0}</strong> 智能目录</span>
       </div>
 
       <div class="quick-actions">
-        ${firstArc ? `<button id="covReadBtn" class="btn-seal">开始阅读</button>` : ''}
+        ${firstArc ? `<button id="covReadBtn" class="btn-seal">${resume ? '继续阅读' : '开始阅读'}</button>` : ''}
+        <button id="covCharactersBtn">查看人物</button>
+        <button id="covImportBtn">导入典籍</button>
+      </div>
+      <div class="quick-actions">
         <button id="covUpgradeBtn" class="${pendingLlm > 0 && !firstArc ? 'btn-seal' : 'text-action'}">${esc(llmBtnLabel)}</button>
         <button id="covManageBtn" class="text-action" title="管理全部书库、导出或删除">管理书库</button>
       </div>
 
       <div class="vol-grid">${cards}</div>
-      ${aliasPreview}
+      ${aliases.length ? `<details class="colophon-box">
+        <summary>人物别名（${aliases.length} 组）</summary>
+        <div class="colophon-tags">${aliases.slice(0, 14).map(g =>
+          `<span class="colophon-tag">${esc(g.slice(0, 3).join(' / '))}</span>`).join('')}</div>
+      </details>` : ''}
     </div>
   `;
 
@@ -301,13 +346,24 @@ function renderCoverSheet(sheet) {
     });
   });
   $('#covReadBtn')?.addEventListener('click', () => {
-    if (firstArc) openArc(firstArc.arc_id);
+    if (resume && state.lastRead.type === 'arc-read') openArcRead(state.lastRead.arcId);
+    else if (resume) openScene(state.lastRead.nodeId);
+    else if (firstArc) openArc(firstArc.arc_id);
+  });
+  $('#covImportBtn').addEventListener('click', () => actions.openImportModal());
+  $('#covCharactersBtn').addEventListener('click', () => {
+    if ($('#tocPane').classList.contains('collapsed')) $('#toggleTocBtn').click();
+    $('#tocSearch').value = state.searchTerm = '';
+    $('[data-search-mode="chars"]').click();
+    if (window.innerWidth <= 860) actions.setMobilePane('toc');
+    $('#tocSearch').focus();
   });
   $('#covUpgradeBtn')?.addEventListener('click', () => actions.openCorpusModal?.('upgrade'));
   $('#covManageBtn')?.addEventListener('click', () => actions.openLibraryModal?.());
 }
 
-function renderArcOverviewSheet(sheet, arc) {
+async function renderArcOverviewSheet(sheet, arc) {
+  const seq = stageRenderSeq;
   const { read, selected } = getMarks();
   const scenesHtml = (arc.scenes || [])
     .map((s, i) => {
@@ -341,7 +397,7 @@ function renderArcOverviewSheet(sheet, arc) {
     <div class="colophon-box">
       <div><strong>本卷题要：</strong>${esc(arc.description || '无题要记录')}</div>
       ${(arc.tone_tags || []).length ? `<div class="colophon-tags"><span style="font-size:11px;color:var(--ink-muted);align-self:center;">氛围：</span>${arc.tone_tags.map((t) => `<span class="colophon-tag">${esc(t)}</span>`).join('')}</div>` : ''}
-      ${(arc.characters || []).length ? `<div class="colophon-tags"><span style="font-size:11px;color:var(--ink-muted);align-self:center;">出场：</span>${arc.characters.map((c) => `<span class="colophon-tag">${esc(c)}</span>`).join('')}</div>` : ''}
+      <div class="colophon-tags" data-cast></div>
       ${(arc.key_items || []).length ? `<div class="colophon-tags"><span style="font-size:11px;color:var(--ink-muted);align-self:center;">索引节要：</span>${arc.key_items.map((k) => `<span class="colophon-tag">${esc(k)}</span>`).join('')}</div>` : ''}
     </div>
 
@@ -361,6 +417,28 @@ function renderArcOverviewSheet(sheet, arc) {
   });
   $('#startReadFirstBtn')?.addEventListener('click', () => openScene(arc.scenes[0].node_id, arc.arc_id));
   $('#readContinuousBtn')?.addEventListener('click', () => openArcRead(arc.arc_id));
+  const cast = sheet.querySelector('[data-cast]');
+  const names = new Set([...(arc.characters || []), ...(arc.scenes || []).flatMap(sc => sc.characters || [])]);
+  if (!names.size) return;
+  if (String(arc.arc_key || '').startsWith('lore_')) {
+    cast.textContent = '关键词：' + [...names].join('、');
+    return;
+  }
+  try {
+    const { index, corpusId, maxOrder } = state;
+    const people = await loadCharacters(index, corpusId, maxOrder);
+    if (seq !== stageRenderSeq || state.index !== index || state.corpusId !== corpusId || state.maxOrder !== maxOrder) return;
+    const byAlias = new Map();
+    for (const p of people) for (const alias of p.aliases) byAlias.set(alias.toLowerCase(), p.name);
+    const buttons = [...names].map(label => {
+      const name = byAlias.get(String(label).trim().toLowerCase());
+      return name ? `<button type="button" class="colophon-tag" data-person="${esc(name)}">${esc(label)}</button>` : '';
+    }).join('');
+    if (buttons) cast.innerHTML = '出场：' + buttons;
+    cast.querySelectorAll('button').forEach(el => el.addEventListener('click', () => openCharacter(el.dataset.person)));
+  } catch (error) {
+    if (seq === stageRenderSeq) cast.textContent = '人物加载失败，' + error.message;
+  }
 }
 
 async function renderSingleSceneSheet(sheet, nid, arc, seq = ++stageRenderSeq) {
@@ -376,6 +454,7 @@ async function renderSingleSceneSheet(sheet, nid, arc, seq = ++stageRenderSeq) {
       state.sceneCache.set(cacheKey, sc);
     }
     if (seq !== stageRenderSeq || state.corpusId !== reqCorpusId) return;
+    state.lastRead = state.view;
     const parentArc = arc || state.arcMap.get(sc.arc_id);
     const scenes = parentArc?.scenes || [];
     const idx = scenes.findIndex((x) => x.node_id === nid);
@@ -472,6 +551,7 @@ async function renderContinuousArcSheet(sheet, arc, seq = ++stageRenderSeq) {
     );
     if (seq !== stageRenderSeq || state.corpusId !== reqCorpusId || loaded.some((x) => !x)) return;
     const { read, selected } = getMarks();
+    state.lastRead = state.view;
     const sections = loaded
       .map((sc, idx) => {
         const stamp = selected.has(sc.node_id)
@@ -533,7 +613,7 @@ function renderDossierSheet(sheet) {
   if (out.skip) {
     sheet.innerHTML = `
       <div class="running-head">
-        <span>检索判定卷宗 · ${esc(out.corpus_name || out.corpus_id || '')}</span>
+        <span>检索结果 · ${esc(out.corpus_name || out.corpus_id || '')}</span>
         <span>耗时 ${Number(out.took_ms) || 0} ms · ${Number(out.turns) || 0} 轮</span>
       </div>
       <div class="guide-card" style="border-left-color:var(--ochre);">
@@ -597,7 +677,7 @@ function renderDossierSheet(sheet) {
 
   sheet.innerHTML = `
     <div class="running-head">
-      <span>检索选段与记忆导读卷宗 · ${esc(out.corpus_name || out.corpus_id || '')}</span>
+      <span>检索结果与导读 · ${esc(out.corpus_name || out.corpus_id || '')}</span>
       <span>入选 ${(out.scenes || []).length} 幕${(out.outlines || []).length ? ` · ${out.outlines.length} 卷大纲` : ''} · ${totalChars.toLocaleString()} 字 · ${Number(out.took_ms) || 0} ms${out.max_order ? ` · 序<=${Number(out.max_order) || 0}` : ''}</span>
     </div>
     <div class="guide-card">

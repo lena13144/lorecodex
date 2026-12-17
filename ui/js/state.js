@@ -123,6 +123,7 @@ export const state = {
   onlyPath: false,
   stageMode: 'book',
   view: { type: 'cover', arcId: null, nodeId: null },
+  lastRead: null,
   runs: [],
   runsInitialized: false,
   lastSeenTopRunId: '',

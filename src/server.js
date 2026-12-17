@@ -1178,6 +1178,15 @@ const server = http.createServer(async (req, res) => {
     return send({ ok: true, job });
   }
 
+  if (req.method === 'GET' && pathname === '/tree-characters') {
+    const agent = corpusManager.getAgent(pickCorpusId(parsedUrl.searchParams.get('corpus')));
+    if (!agent?.loaded) return send({ error: 'corpus not loaded' }, 404);
+    return send(await agent.getCharacterIndex({
+      maxOrder: parsedUrl.searchParams.get('maxOrder'), name: parsedUrl.searchParams.get('name'),
+      includeScenes: parsedUrl.searchParams.get('includeScenes') === '1',
+    }));
+  }
+
   if (req.method === 'GET' && pathname === '/tree-index') {
     const cid = pickCorpusId(parsedUrl.searchParams.get('corpus'));
     const agent = corpusManager.getAgent(cid);
@@ -1233,13 +1242,24 @@ const server = http.createServer(async (req, res) => {
         return send({ error: `corpus "${cid}" not found or not loaded` }, 404);
       }
       const effCfg = mergeCfg(payload.apiConfig || {});
-      const out = await agent.search(payload, effCfg);
-      const run = recordTreeRun(payload, out);
+      const stream = req.headers.accept === 'application/x-ndjson' && !payload.canonResearch;
+      const controller = stream || payload.canonResearch ? new AbortController() : null;
+      if (controller) res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+      const onProgress = stream ? step => {
+        if (!res.headersSent) res.writeHead(200, { ...getCorsHeaders(req), 'Content-Type': 'application/x-ndjson; charset=utf-8' });
+        res.write(JSON.stringify({ step }) + '\n');
+      } : null;
+      const out = await agent.search(payload, effCfg, { signal: controller?.signal, onProgress });
+      const run = payload.canonResearch || payload.roleWiki?.session ? null : recordTreeRun(payload, out);
       console.log(
         `[${new Date().toISOString()}] /tree-search corpus=${cid} maxOrder=${out.max_order ?? '-'} skip=${out.skip} turns=${out.turns} scenes=${out.scenes.length} took=${out.took_ms}ms tokens=${out.usage?.prompt || 0}+${out.usage?.completion || 0}`
       );
-      return send({ ...out, run_id: run.id });
+      const result = { ...out, run_id: run?.id || '' };
+      if (res.headersSent) return res.end(JSON.stringify({ result }) + '\n');
+      return send(result);
     } catch (e) {
+      if (res.destroyed) return;
+      if (res.headersSent) return res.end(JSON.stringify({ error: e.message }) + '\n');
       console.error('[tree-search error]', e);
       return send({ error: e.message }, e.statusCode || 500);
     }

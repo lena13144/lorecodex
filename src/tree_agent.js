@@ -376,7 +376,6 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
               buildUserMessage,
               fallbackSearchFn,
               allowProseGuideFallback: true,
-              missingAuthError: 'chatBase or chatKey not configured',
               validateSearchPayload: (p) => {
                 const q = String(p?.query || '').trim();
                 const od = String(p?.onDemand || '').trim();
@@ -512,6 +511,7 @@ function createTreeAgent({ corpusId, corpusDir, corpusConfig: rawConfig, fallbac
     },
     grepScenes,
     getCharacterTimeline,
+    async getCharacterIndex(options) { return (await getSharedCoreAgent()).getCharacterIndex(options); },
     crossfireSearch,
     search,
   };

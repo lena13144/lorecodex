@@ -437,6 +437,20 @@ a.colophon-tag {
   padding: 2px 6px; border-radius: var(--radius); color: var(--ink);
   transition: background-color var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
 }
+.show-characters :is(#catBar, #toneBar, #tocTraceLegend) { display: none !important; }
+button.cast-row {
+  display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) auto; gap: 4px 12px;
+  align-items: baseline; padding: 12px 9px; text-align: left; border: 0; border-bottom: 1px solid var(--rule);
+  border-radius: 0; background: transparent; white-space: normal; overflow-wrap: anywhere;
+}
+.cast-row strong { font: 600 var(--text-ui) var(--heading-font); }
+.cast-row span, button.colophon-tag { color: var(--seal); font-size: var(--text-meta); }
+.cast-row small { grid-column: 1 / -1; color: var(--ink-muted); font-size: var(--text-meta); }
+#tocList .cast-row small { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+button.cast-row:hover, .cast-row[aria-current="true"] { background: var(--paper-hover); color: var(--seal); }
+.cast-summary { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 24px 0 6px; padding-bottom: 12px; border-bottom: 1px solid var(--rule-strong); }
+.cast-alias { border: 1px solid var(--rule-strong); border-radius: 2em; padding: 2px 10px; font-size: var(--text-meta); }
+button.colophon-tag:hover { text-decoration: underline; }
 a.colophon-tag:hover { background: var(--paper-hover); color: var(--seal); }
 
 .prose {

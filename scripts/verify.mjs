@@ -6,6 +6,8 @@ import { spawn, execFile, execFileSync, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import { testStExtension } from './verify_st_extension.mjs';
+import { testWiki } from './verify_wiki.mjs';
+import { testCanonResearch } from './verify_canon_research.mjs';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
@@ -2062,6 +2064,14 @@ async function testMcpAndBrowserEngine() {
     const seen = [];
     let rejectStream = false;
     let nextReadFocus = '';
+    let wikiMode = false;
+    let canonMode = '';
+    const canonSeed = { name: '苏璃', facts: [
+      { section: '身份与来历', text: '在银鸢号旁出现。', quote: '苏璃靠在货船舷梯旁', node_id: sceneId },
+      { section: '原初记忆', text: '在星港与队友碰面。', quote: '你迟到了整整十七分钟', node_id: sceneId },
+      { section: '认知边界', text: '无效证据', quote: '杜撰一条根本不存在的台词', node_id: sceneId },
+      { section: '性格与行为', text: '未读场景', quote: '苏璃靠在货船舷梯旁', node_id: '0004' },
+    ] };
     const streamSrv = http.createServer((req, res) => {
       const chunks = [];
       req.on('data', (c) => chunks.push(c));
@@ -2078,6 +2088,8 @@ async function testMcpAndBrowserEngine() {
           toolsCount: Array.isArray(body.tools) ? body.tools.length : 0,
           toolChoice: body.tool_choice,
           sysPrompt: String(body.messages?.find((m) => m.role === 'system')?.content || ''),
+          userPrompt: String(body.messages?.find((m) => m.role === 'user')?.content || ''),
+          wikiTool: body.tools?.some(t => t.function.name === 'read_wiki'),
           toolContent: String(body.messages?.find((m) => m.role === 'tool')?.content || ''),
         });
         if (rejectStream && body.stream) {
@@ -2086,6 +2098,26 @@ async function testMcpAndBrowserEngine() {
           return;
         }
         const toolRound = !body.messages.some((m) => m.role === 'tool');
+        if (canonMode === 'read') {
+          const id = '@canon-82cf-7483';
+          return replyChat(res, body, toolRound ? {
+            content: null, tool_calls: [{ id: 'call_canon', type: 'function', function: {
+              name: 'read_wiki', arguments: JSON.stringify({ page_ids: [id], sections: ['原初记忆'] }),
+            } }],
+          } : { content: JSON.stringify({ selected_wiki: [id], skip: false, wiki_draft: { page_id: id, section: '原初记忆', body: '不允许修改' } }) });
+        }
+        if (wikiMode) {
+          return replyChat(res, body, toolRound ? {
+            content: null, tool_calls: [{ id: 'call_wiki', type: 'function', function: {
+              name: 'read_wiki', arguments: JSON.stringify({ page_ids: ['voice', 'hidden', 'voice', 'made-up'],
+                ...(wikiMode === 'section' ? { sections: ['口吻'] } : {}) }),
+            } }],
+          } : { content: JSON.stringify({
+            skip: false, selected_nodes: [], selected_wiki: ['hidden', 'unread', 'voice', 'voice'],
+            wiki_draft: { page_id: 'voice', title: '语气', body: '新建议，未经确认', ...(wikiMode === 'section' ? { section: '口吻' } : {}) },
+            session_update: { section: '当前状态', quote: '她已经到了。' },
+          }) });
+        }
         if (toolRound) {
           const readArgs = nextReadFocus ? { scene_node_ids: [sceneId], focus_query: nextReadFocus } : { scene_node_ids: [sceneId] };
           replyChat(
@@ -2102,7 +2134,7 @@ async function testMcpAndBrowserEngine() {
           replyChat(
             res,
             body,
-            { content: JSON.stringify({ skip: false, selected_nodes: [sceneId], selected_arcs: [], timeline_note: '开篇', guide: `导读 [${sceneId}]` }) },
+            { content: JSON.stringify({ skip: false, selected_nodes: [sceneId], selected_arcs: [], timeline_note: '开篇', guide: `导读 [${sceneId}]`, ...(canonMode === 'draft' ? { canon_draft: canonSeed } : {}) }) },
             { usage: { prompt_tokens: 80, completion_tokens: 20 } }
           );
         }
@@ -2132,6 +2164,63 @@ async function testMcpAndBrowserEngine() {
       assert.strictEqual(nOut.scenes[0].present, true, 'Node agent present must expand pov aliases (Zero-7 -> 苏璃)');
       assert(seen.every((x) => x.stream), 'Node agent must stream by default');
       assert.strictEqual(nOut.usage.prompt, 130, 'Node agent must read usage from the final stream chunk');
+      assert(!seen[0].wikiTool, 'No Wiki tool for unbound cards');
+      wikiMode = true;
+      const roleWiki = { allowDraft: true, pages: [
+        { id: 'voice', title: '语气', body: '先递杯子，再问冷不冷。', order: null },
+        { id: 'hidden', title: '未来标题', body: '未来真相', order: 5 },
+        { id: 'unread', title: '没读过', body: '未读正文', order: 1 },
+      ] };
+      for (const agent of [localAgent, nodeAgent]) {
+        seen.length = 0;
+        const out = await agent.search({ ...q, maxOrder: 2, roleWiki }, apiCfg);
+        assert(seen[0].wikiTool && seen[0].userPrompt.includes('语气'));
+        assert(!seen[0].userPrompt.includes('先递杯子'));
+        assert(!JSON.stringify(seen).includes('未来') && !JSON.stringify(seen).includes('未读正文'));
+        assert(seen[1].toolContent.includes('先递杯子'));
+        assert.deepStrictEqual(out.traversal.read_wiki, ['voice']);
+        assert.deepStrictEqual(out.traversal.selected_wiki, ['voice']);
+        assert.deepStrictEqual(out.wiki_pages, [roleWiki.pages[0]]);
+        assert(!out.skip && !out.guide && !out.scenes.length);
+        assert.equal(out.wiki_draft.body, '新建议，未经确认');
+        assert.equal(out.session_update, undefined);
+        assert.equal(out.librarian_memory.saved, null);
+      }
+      wikiMode = 'section';
+      for (const agent of [localAgent, nodeAgent]) {
+        seen.length = 0;
+        const profile = { ...roleWiki.pages[0], body: '## 口吻\n简短回答。\n## 秘密\n这句不应出现。' };
+        const out = await agent.search({ ...q, roleWiki: { allowDraft: true, pages: [profile], session: [] } }, apiCfg);
+        assert.equal(seen.length, 2);
+        assert(seen[1].toolContent.includes('简短回答') && !seen[1].toolContent.includes('这句不应出现'));
+        assert.equal(out.wiki_pages[0].body, '## 口吻\n简短回答。');
+        assert.deepStrictEqual(out.traversal.read_wiki_sections.voice, ['口吻']);
+        assert.equal(out.wiki_draft.section, '口吻');
+        assert.equal(out.session_update.section, '当前状态');
+        assert.equal(out.librarian_memory.saved, null);
+      }
+      wikiMode = false;
+      for (const agent of [localAgent, nodeAgent]) {
+        canonMode = 'draft';
+        const seed = await agent.search({ ...q, maxOrder: 1, roleWiki: { pages: [], canon: [] } }, apiCfg);
+        assert(!seed.canon_draft, 'in-chat retrieval must not auto-create canon_draft');
+        const canon = [{
+          name: canonSeed.name,
+          facts: canonSeed.facts.slice(0, 2).map((f) => ({ ...f, order: 1 })),
+        }];
+        canonMode = 'read';
+        seen.length = 0;
+        const out = await agent.search({ ...q, roleWiki: { pages: [], canon, allowDraft: true } }, apiCfg);
+        assert(seen[0].userPrompt.includes('原作 · 苏璃'));
+        assert.equal(out.wiki_pages?.[0].title, '原作 · 苏璃');
+        assert(out.wiki_pages[0].body.includes('你迟到了整整十七分钟') && !out.wiki_pages[0].body.includes('舷梯旁'));
+        assert(!out.wiki_draft);
+        canon[0].facts[0].quote = '书库已经变更且没有这句话';
+        seen.length = 0;
+        const stale = await agent.search({ ...q, roleWiki: { pages: [], canon } }, apiCfg);
+        assert(!seen[0].userPrompt.includes('原作 · 苏璃') && !stale.wiki_pages);
+      }
+      canonMode = '';
 
       // Final-turn prompt-cache preservation: keep identical tools array and pass tool_choice='none'
       seen.length = 0;
@@ -2312,6 +2401,7 @@ async function testMcpAndBrowserEngine() {
 
     const toolsRes = await callRpc(2, 'tools/list');
     const toolNames = (toolsRes.result?.tools || []).map((t) => t.name);
+    for (const op of ['import', 'read', 'edit']) assert(toolNames.includes('lorecodex_wiki_' + op));
     assert(
       toolNames.includes('lorecodex_list_corpora') &&
         toolNames.includes('lorecodex_grep_scenes') &&
@@ -2427,7 +2517,8 @@ async function testMcpAndBrowserEngine() {
       corporaDir: path.join(ROOT, 'corpora'),
       defaultCorpus: 'demo-chronicles',
     });
-    assert.strictEqual(regList.length, 12, 'DSH plugin must register all 12 LoreCodex tools');
+    assert.deepStrictEqual(regList.slice().sort(), toolNames.slice().sort());
+    assert(registeredTools.get('lorecodex_wiki_edit').parameters.base_revision.required);
     assert(registeredTools.has('lorecodex_crossfire_search'), 'lorecodex_crossfire_search must be registered');
     assert(registeredTools.has('lorecodex_character_timeline'), 'lorecodex_character_timeline must be registered');
     assert(registeredTools.has('lorecodex_librarian_memory'), 'lorecodex_librarian_memory must be registered');
@@ -3956,13 +4047,15 @@ async function testMcpAndBrowserEngine() {
       }
     }
 
-    console.log('  PASS: MCP stdio server (12 tools), DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
+    console.log('  PASS: MCP stdio server, DeepSeek Harness (Cordis) plugin, .lorepack export, ST-Files backend storage, and In-Browser Serverless Engine verified');
   } finally {
     mcpProc.kill();
   }
 }
 
 async function main() {
+  testWiki();
+  await testCanonResearch();
   await testEpubAndBuilders();
 
   const cfgPath = path.join(ROOT, 'config.json');
@@ -4139,6 +4232,17 @@ async function main() {
       body: '{invalid-json',
     });
     assert.strictEqual(badJsonResp.status, 400, 'POST /tree-search malformed JSON must return 400');
+    if (!origSrvCfg.chatKey && !origSrvCfg.decisionKeys && !origSrvCfg.rerankKey) {
+      const stream = await fetch(BASE + '/tree-search', {
+        method: 'POST', headers: { Accept: 'application/x-ndjson', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ corpus: 'demo-chronicles', query: 'Zero-7', maxOrder: 3 }),
+      });
+      const events = (await stream.text()).trim().split('\n').map(line => JSON.parse(line));
+      assert.equal(events[0].step.stage, 'engine');
+      assert.equal(events.at(-2).step.stage, 'done');
+      assert.equal(events.at(-1).result.engine, 'local-direct');
+      assert(events.at(-1).result.scenes.every(s => s.order <= 3));
+    }
     console.log('  PASS: POST /corpora/:id/config persisted, invalidated cache, and restored');
 
     console.log('\n[5/9] Testing web drag-upload import & build job (/corpora/import -> /jobs/:id)...');
@@ -4234,6 +4338,20 @@ async function main() {
     assert(ch5Arc, 'Ch.5 arc exists in unfiltered index');
     const ch5Node = ch5Arc.scenes[0].node_id;
 
+    const cast = await getJson('/tree-characters?corpus=demo-chronicles&maxOrder=3');
+    assert.equal(cast.status, 200);
+    assert.equal(cast.data.maxOrder, 3);
+    assert(cast.data.people.some(p => p.aliases.includes('卡伦')), 'visible cameo missing from arc metadata');
+    assert(!cast.data.people.some(p => p.name === '推进器'), 'worldbook tags are not cast');
+    const timeline = await getJson('/tree-characters?corpus=demo-chronicles&maxOrder=3&includeScenes=1');
+    assert.equal(timeline.status, 200);
+    assert(timeline.data.people.some(p => p.nodeIds.length > 0));
+    const visibleIds = new Set(fullDemoIdx.data.arcs.flatMap(a => a.scenes.filter(sc => (sc.order ?? a.order) <= 3).map(sc => sc.node_id)));
+    assert(timeline.data.people.every(p => p.sceneCount === p.nodeIds.length && p.nodeIds.every(id => visibleIds.has(id))));
+    const cameo = await getJson('/tree-characters?corpus=demo-chronicles&maxOrder=3&name=' +
+      encodeURIComponent(cast.data.people.find(p => p.aliases.includes('卡伦')).name));
+    assert(cameo.data.scenes.some(sc => sc.order === 2));
+    assert(cameo.data.scenes.every(sc => !sc.text && !(sc.order > 3)));
     const gatedIdx = await getJson('/tree-index?corpus=demo-chronicles&maxOrder=3');
     assert.strictEqual(gatedIdx.status, 200);
     assert(gatedIdx.data.arcs.every((a) => a.order === null || a.order <= 3), 'No arc > maxOrder=3');

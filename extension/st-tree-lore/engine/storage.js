@@ -1134,13 +1134,21 @@ export async function idbGetMeta(key, fallback = null) {
     }
 }
 
-export async function idbSetMeta(key, value) {
+export async function idbSetMeta(key, value, { expectedRevision } = {}) {
     try {
         const db = await openIdb();
         return await new Promise((resolve) => {
             const tx = db.transaction(IDB_META_STORE, 'readwrite');
             const st = tx.objectStore(IDB_META_STORE);
-            st.put({ key, value, updatedAt: new Date().toISOString() });
+            const put = () => st.put({ key, value, updatedAt: new Date().toISOString() });
+            if (expectedRevision === undefined) put();
+            else {
+                const req = st.get(key);
+                req.onsuccess = () => {
+                    if ((req.result?.value?.revision ?? 0) === expectedRevision) put();
+                    else tx.abort();
+                };
+            }
             tx.oncomplete = () => resolve(true);
             tx.onerror = () => resolve(false);
             tx.onabort = () => resolve(false);
@@ -1151,7 +1159,7 @@ export async function idbSetMeta(key, value) {
 }
 
 export async function idbRecordRun(inputPayload, outputData) {
-    const { apiConfig: _omit, ...safeInput } = inputPayload || {};
+    const { apiConfig: _omit, roleWiki: _privateWiki, ...safeInput } = inputPayload || {};
     const run = {
         id: 'run_local_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6),
         ts: new Date().toISOString(),

@@ -26,7 +26,7 @@ function renderSplitPreviewHtml(report, estimate, { autoUncheckedLlm = false } =
     : '';
 
   const blockNotice = autoUncheckedLlm
-    ? `<div class="split-warn-item err"><b>防误烧护栏已拦截</b>：已自动取消勾选「启用 LLM 智能目录构建」，避免按异常切分白白调用 API。如确认无误仍要构建，可手动重新勾选后再导入。</div>`
+    ? `<div class="split-warn-item err"><b>防误烧护栏已拦截</b>：已自动取消勾选「启用智能目录构建」，避免按异常切分白白调用 API。如确认无误仍要构建，可手动重新勾选后再导入。</div>`
     : '';
 
   const warnsHtml = report.warnings.length
@@ -208,7 +208,7 @@ export function openImportModal() {
 
       <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;font-size:12px;">
         <div style="flex:1;min-width:220px;line-height:1.5;color:var(--ink-soft);">
-          <b>两步建库</b>：点击「开始导入」先做免费、秒级离线切分入库；核对结构无误后，再手动点击「开始 LLM 建立目录」（也可稍后在「语料配置 → LLM 目录补全」按卷升级）。
+          <b>两步建库</b>：点击「开始导入」先做免费、秒级离线切分入库；核对结构无误后，再手动点击「开始建立智能目录」（也可稍后在「语料配置 → 智能目录补全」按卷升级）。
         </div>
         <div class="fld-group" style="width:130px;flex-shrink:0;">
           <label class="fld">LLM 建库并发数</label>
@@ -226,7 +226,7 @@ export function openImportModal() {
       </div>
     </div>
     <div class="modal-foot">
-      <button id="impStartLlmBtn" class="btn-seal" style="display:none;">开始 LLM 建立目录</button>
+      <button id="impStartLlmBtn" class="btn-seal" style="display:none;">开始建立智能目录</button>
       <button id="impDoneSwitchBtn" class="btn-seal" style="display:none;">立即打开新书库</button>
       <button data-close-modal>关闭</button>
       <button id="impStartBtn" class="btn-seal">开始导入</button>
@@ -415,7 +415,7 @@ export function openImportModal() {
     if (startLlmBtn) {
       startLlmBtn.style.display = 'none';
       startLlmBtn.disabled = false;
-      startLlmBtn.textContent = '开始 LLM 建立目录';
+      startLlmBtn.textContent = '开始建立智能目录';
     }
     const lower = file.name.toLowerCase();
     const isLorepack = bundleKind === 'lorepack';
@@ -572,17 +572,17 @@ export function openImportModal() {
             const p = j?.progress;
             if (p && p.totalCalls > 0) {
               const etaStr = p.etaMs !== null && p.etaMs !== undefined ? ` · 剩余约 ${formatDurationZh(p.etaMs)}` : '';
-              return `正在执行 LLM 建立目录 (${p.percent}%${etaStr})...`;
+              return `正在建立智能目录 (${p.percent}%${etaStr})...`;
             }
-            return `正在执行 LLM 建立目录 (${j.kind})...`;
+            return `正在建立智能目录 (${j.kind})...`;
           },
           onDone: async (j) => {
             state.sceneCache.clear();
             const listRes = await fetchCorpora();
             state.corpora = listRes.corpora || [];
-            showToast(`书库「${targetId}」LLM 智能目录构建完成！`, 'ok');
+            showToast(`书库「${targetId}」智能目录构建完成！`, 'ok');
             if (seq !== getModalSeq()) return;
-            $('#impJobStatus').textContent = `LLM 目录构建完成（耗时 ${formatDurationZh(j?.progress?.elapsedMs)}）！书库 "${targetId}" 已就绪`;
+            $('#impJobStatus').textContent = `智能目录构建完成（耗时 ${formatDurationZh(j?.progress?.elapsedMs)}）！书库 "${targetId}" 已就绪`;
             if (startLlmBtn) startLlmBtn.style.display = 'none';
             switchBtn.style.display = 'inline-flex';
           },
@@ -592,16 +592,16 @@ export function openImportModal() {
             state.corpora = listRes.corpora || [];
             showToast(`书库「${targetId}」已保存断点，可随时继续`, 'ok');
             if (seq !== getModalSeq()) return;
-            $('#impJobStatus').textContent = `已暂停 LLM 建立目录并保存断点，可随时点击「继续 LLM 建立目录」续传`;
+            $('#impJobStatus').textContent = `已暂停建立智能目录并保存断点，可随时点击「继续建立智能目录」续传`;
             if (startLlmBtn) {
               startLlmBtn.disabled = false;
-              startLlmBtn.textContent = '继续 LLM 建立目录';
+              startLlmBtn.textContent = '继续建立智能目录';
               startLlmBtn.style.display = 'inline-flex';
             }
           },
           onError: (j) => {
             if (seq !== getModalSeq()) return;
-            $('#impJobStatus').textContent = `LLM 目录构建失败: ${j.error}`;
+            $('#impJobStatus').textContent = `智能目录构建失败: ${j.error}`;
             if (startLlmBtn) startLlmBtn.disabled = false;
           },
         });
@@ -621,7 +621,7 @@ export function openImportModal() {
           state.corpora = listRes.corpora || [];
           const canManualLlm = kind === 'novel' && !isLorepack;
           showToast(
-            canManualLlm ? `书库「${targetId}」已离线入库，确认无误后可手动启动 LLM 建目录` : `书库「${targetId}」导入成功！`,
+            canManualLlm ? `书库「${targetId}」已离线入库，确认无误后可手动启动智能目录` : `书库「${targetId}」导入成功！`,
             'ok'
           );
           if (seq !== getModalSeq()) return;
@@ -631,7 +631,7 @@ export function openImportModal() {
             wrap.style.display = 'flex';
           }
           $('#impJobStatus').textContent = canManualLlm
-            ? `离线切分完成（耗时 ${formatDurationZh(job?.progress?.elapsedMs)}）！书库 "${targetId}" 已入库，请确认结构无误后点击「开始 LLM 建立目录」`
+            ? `离线切分完成（耗时 ${formatDurationZh(job?.progress?.elapsedMs)}）！书库 "${targetId}" 已入库，请确认结构无误后点击「开始建立智能目录」`
             : `导入完成（耗时 ${formatDurationZh(job?.progress?.elapsedMs)}）！书库 "${targetId}" 已入库`;
           if (kind === 'lore' && loreEntries) {
             const activeImported = loreEntries.filter((e) => e.state !== 'disabled' && loreChecked.has(e.uid)).length;
@@ -648,10 +648,10 @@ export function openImportModal() {
           if (startLlmBtn && canManualLlm) {
             startLlmBtn.style.display = 'inline-flex';
             startLlmBtn.disabled = false;
-            startLlmBtn.textContent = '开始 LLM 建立目录';
+            startLlmBtn.textContent = '开始建立智能目录';
             startLlmBtn.onclick = async () => {
               startLlmBtn.disabled = true;
-              $('#impJobStatus').textContent = '正在提交 LLM 目录构建任务...';
+              $('#impJobStatus').textContent = '正在提交智能目录构建任务...';
               try {
                 const upgRes = await upgradeCorpus(targetId, {
                   workers: Math.min(Math.max(Number($('#impWorkers')?.value) || 8, 1), 24),

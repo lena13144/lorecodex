@@ -148,6 +148,7 @@ function main() {
   for (const f of [
     'dsh_plugin.js',
     'mcp_server.js',
+    'wiki.js',
     'corpus_manager.js',
     'tree_agent.js',
     'engine_bridge.js',
@@ -159,7 +160,7 @@ function main() {
   ]) {
     fs.copyFileSync(path.join(ROOT, 'src', f), path.join(agentStage, 'src', f));
   }
-  for (const f of ['core_utils.js', 'llm_stream.js', 'librarian_memory.js', 'retrieval.js', 'prompts.js', 'tree_agent.js']) {
+  for (const f of ['core_utils.js', 'llm_stream.js', 'librarian_memory.js', 'retrieval.js', 'prompts.js', 'role_wiki.js', 'canon_research.js', 'tree_agent.js']) {
     fs.copyFileSync(
       path.join(ROOT, 'extension', 'st-tree-lore', 'engine', f),
       path.join(agentStage, 'src', 'core', f)
@@ -167,6 +168,8 @@ function main() {
   }
   copyRecursive(path.join(ROOT, 'builders'), path.join(agentStage, 'builders'));
   copyRecursive(path.join(ROOT, 'skills'), path.join(agentStage, 'skills'));
+  const wikiExample = path.join('examples', 'wiki', 'lan.json');
+  copyRecursive(path.join(ROOT, wikiExample), path.join(agentStage, wikiExample));
   copyRecursive(path.join(ROOT, 'corpora', 'demo-chronicles'), path.join(agentStage, 'corpora', 'demo-chronicles'));
   fs.copyFileSync(path.join(ROOT, 'cordis.patch.yml'), path.join(agentStage, 'cordis.patch.yml'));
   fs.copyFileSync(path.join(ROOT, 'config.example.json'), path.join(agentStage, 'config.example.json'));
@@ -217,7 +220,7 @@ function main() {
       '```bash',
       'dsh plugin --profile web add "github:lena13144/lorecodex"',
       '```',
-      '或将本包解压后在您的 `cordis.patch.yml` 中引用 `src/dsh_plugin.js`。插件会自动通过 `ctx.tools.register` 向 DeepSeek Harness 注册全部 8 个三层树与毫秒级 Grep 工具。',
+      '或将本包解压后在您的 `cordis.patch.yml` 中引用 `src/dsh_plugin.js`。插件会自动注册原作检索、建库与角色 Wiki 工具。',
       '',
       '## 2. 作为标准 MCP Server 挂载 (Claude Code / Cursor / Antigravity)',
       '',
@@ -245,6 +248,7 @@ function main() {
 
   // 4. Build Full Desktop Server + Archival Codex Workbench UI zip
   const fullStage = path.join(STAGE_ROOT, 'full-workbench');
+  copyRecursive(path.join(ROOT, wikiExample), path.join(fullStage, wikiExample));
   for (const dirName of ['src', 'ui', 'builders', 'extension', 'skills', 'docs', 'scripts']) {
     copyRecursive(path.join(ROOT, dirName), path.join(fullStage, dirName));
   }
