@@ -1483,6 +1483,7 @@ export async function testStExtension() {
       assert(idxL1 > 0 && idxL1 < idxL2Wiki && idxL2Wiki < idxL2Wb && idxL2Wb < idxL3 && idxL3 < idxL4,
         'unified assembler must preserve L1 -> L2(Wiki/Worldbook) -> L3(Canon) -> L4(Scenes) order without dropping canon layer');
     }
+    await testStProxyConfig();
     await testNativeLorebook();
     console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
     console.log('  PASS: cross-card canon profiles, progress gating and disable');
@@ -1497,6 +1498,91 @@ export async function testStExtension() {
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.
+async function testStProxyConfig() {
+  const url = 'https://relay.example.test/v1/models';
+  const proxyUrl = '/proxy/' + encodeURIComponent(url);
+  const initial = { chatBase: 'https://relay.example.test/v1', chatKey: 'test-only-key', chatModel: 'previous' };
+  const rows = new Map([['local_api_config', { key: 'local_api_config', value: initial }]]);
+  let quota = false;
+  let legacyWrites = 0;
+  const seen = [];
+  const db = { transaction(_store, mode) {
+    const tx = {
+      objectStore: () => ({
+        get(key) {
+          const req = {};
+          queueMicrotask(() => {
+            req.result = structuredClone(rows.get(key));
+            req.onsuccess?.();
+            if (mode === 'readwrite') queueMicrotask(() => tx.oncomplete?.());
+          });
+          return req;
+        },
+        put(row) {
+          queueMicrotask(() => {
+            if (quota) tx.onabort?.();
+            else { rows.set(row.key, structuredClone(row)); tx.oncomplete?.(); }
+          });
+        },
+      }),
+    };
+    return tx;
+  } };
+  const overrides = {
+    window: { location: { search: '?local=1' } },
+    location: { protocol: 'http:', origin: 'http://127.0.0.1:8000' },
+    SillyTavern: { getContext: () => ({ getRequestHeaders: () => ({ 'X-CSRF-Token': 'test-csrf' }) }) },
+    localStorage: {
+      getItem(key) { return key === 'lorecodex.stProxyMode' ? 'direct' : null; },
+      setItem() { legacyWrites++; throw new DOMException('storage is full', 'QuotaExceededError'); },
+    },
+    indexedDB: { open() {
+      const req = { result: db };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    } },
+    fetch: async (target) => { seen.push(target); return Response.json({ data: [{ id: 'mock-model' }] }); },
+  };
+  const originals = Object.keys(overrides).map(key => [key, Object.getOwnPropertyDescriptor(globalThis, key)]);
+  for (const [key, value] of Object.entries(overrides)) Object.defineProperty(globalThis, key, { value, writable: true, configurable: true });
+  try {
+    const cfgApi = pathToFileURL(path.join(EXT_SRC, 'ui/js/api.js'));
+    const api = await import(cfgApi.href + '?st-proxy-config');
+    const { fetchWithStCorsProxyFallback: request } = await import('../extension/st-tree-lore/engine/llm_stream.js');
+    const { idbSetMeta } = await import('../extension/st-tree-lore/engine/storage.js');
+    assert.equal((await api.fetchConfig()).stProxyMode, 'direct', 'legacy mode remains readable');
+    await api.saveConfig({ chatModel: 'migrated' });
+    assert.equal(rows.get('local_api_config').value.stProxyMode, 'direct', 'legacy route migrates atomically on next save');
+    assert.equal((await api.saveConfig({ chatModel: 'committed', stProxyMode: 'proxy' })).config.stProxyMode, 'proxy');
+    assert.equal(legacyWrites, 0, 'never write localStorage, even when it is over quota');
+    assert(await idbSetMeta('local_api_config', initial, { onlyIfMissing: true }));
+    assert.equal(rows.get('local_api_config').value.stProxyMode, 'proxy', 'reopening workbench cannot seed stale config');
+    await assert.rejects(api.saveConfig({ stProxyMode: 'invalid' }), /无效/);
+    quota = true;
+    await assert.rejects(api.saveConfig({ chatModel: 'not written', stProxyMode: 'direct' }), /IndexedDB/);
+    quota = false;
+    const reload = await import(cfgApi.href + '?st-proxy-config-reload');
+    const cfg = await reload.fetchConfig();
+    assert.equal(cfg.chatModel, 'committed');
+    assert.equal(cfg.chatKey, '***');
+    assert.equal(cfg.stProxyMode, 'proxy', 'aborted transaction preserves both old model and route');
+    await reload.fetchModels();
+    await reload.fetchModels(undefined, undefined, undefined, 'direct');
+    assert.deepEqual(seen, [proxyUrl, url], 'models use saved proxy unless explicitly overridden');
+    await request(globalThis.fetch, url, {});
+    assert.equal(seen.at(-1), proxyUrl, 'engine fetches share the same persisted route');
+    await reload.saveConfig({ stProxyMode: 'auto' });
+    await request(globalThis.fetch, 'https://elsewhere.example.test/v1/models', {});
+    assert.equal(seen.at(-1), 'https://elsewhere.example.test/v1/models', 'stored Auto is distinct from forced proxy');
+  } finally {
+    db.onclose?.();
+    for (const [key, desc] of originals) {
+      if (desc) Object.defineProperty(globalThis, key, desc); else delete globalThis[key];
+    }
+  }
+  console.log('  PASS: ST proxy config migrates atomically, rejects failed writes and preserves routing');
+}
+
 async function testNativeLorebook() {
   const { syncRoleToBook, retireNativeEntry } = await import(pathToFileURL(path.join(EXT_SRC, 'native_lorebook.js')).href);
   const files = { '作者主书': { entries: { 0: { uid: 0, key: ['特市'], content: '作者世界规则', disable: false } } },

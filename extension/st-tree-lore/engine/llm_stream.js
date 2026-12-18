@@ -421,8 +421,14 @@ async function fetchViaStCorsProxy(runnerFetch, url, init) {
 
 const ST_PROXY_KEY = 'lorecodex.stProxyMode';
 
-export function getStProxyMode() {
+export async function getStProxyMode(config) {
     if (!isStBrowser()) return undefined;
+    if (config === undefined && typeof indexedDB !== 'undefined') {
+        const { idbGetMeta } = await import('./storage.js');
+        config = await idbGetMeta('local_api_config', null);
+    }
+    const saved = config?.stProxyMode;
+    if (saved === 'direct' || saved === 'proxy' || saved === 'auto') return saved;
     try {
         const mode = localStorage.getItem(ST_PROXY_KEY);
         return mode === 'direct' || mode === 'proxy' ? mode : 'auto';
@@ -431,13 +437,11 @@ export function getStProxyMode() {
     }
 }
 
-export function setStProxyMode(mode) {
-    localStorage.setItem(ST_PROXY_KEY, mode);
-}
-
-export async function fetchWithStCorsProxyFallback(runnerFetch, url, init, mode = getStProxyMode()) {
+export async function fetchWithStCorsProxyFallback(runnerFetch, url, init, mode) {
     const crossOrigin = getStCrossOriginProxyOrigin(url);
-    if (!crossOrigin || mode === 'direct') return runnerFetch(url, init);
+    if (!crossOrigin) return runnerFetch(url, init);
+    mode ??= await getStProxyMode();
+    if (mode === 'direct') return runnerFetch(url, init);
     if (mode === 'proxy' || stCorsProxyOrigins.has(crossOrigin)) {
         return fetchViaStCorsProxy(runnerFetch, url, init);
     }

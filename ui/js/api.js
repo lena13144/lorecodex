@@ -132,6 +132,7 @@ function parseOptionalReasoningEffort(val) {
 async function getLocalApiConfig(be) {
   const cfg = (await be.idbGetMeta('local_api_config', null)) || {};
   return {
+    stProxyMode: await be.getStProxyMode(cfg),
     defaultCorpus: cfg.defaultCorpus || 'demo-chronicles',
     chatBase: cfg.chatBase || 'https://api.openai.com/v1',
     chatKey: cfg.chatKey || '',
@@ -443,7 +444,6 @@ export async function fetchConfig() {
   const cfg = await getLocalApiConfig(be);
   return {
     ...cfg,
-    stProxyMode: be.getStProxyMode(),
     chatKey: cfg.chatKey ? '***' : '',
     rerankKey: cfg.rerankKey ? '***' : '',
     decisionKeys: cfg.decisionKeys ? '***' : '',
@@ -487,7 +487,12 @@ export async function saveConfig(patch) {
     }
     return prev;
   })();
+  if (patch.stProxyMode !== undefined && !['auto', 'direct', 'proxy'].includes(patch.stProxyMode)) {
+    throw new Error('无效的酒馆跨域代理模式');
+  }
+  const stProxyMode = patch.stProxyMode ?? cur.stProxyMode;
   const next = {
+    ...(stProxyMode !== undefined ? { stProxyMode } : {}),
     defaultCorpus: patch.defaultCorpus || cur.defaultCorpus,
     chatBase: nextChatBase,
     chatKey:
@@ -539,8 +544,9 @@ export async function saveConfig(patch) {
     customRetrievalPrompt: patch.customRetrievalPrompt !== undefined ? String(patch.customRetrievalPrompt).trim() : cur.customRetrievalPrompt || '',
     retrievalLimits: nextRetrievalLimits,
   };
-  await be.idbSetMeta('local_api_config', next);
-  if (patch.stProxyMode) be.setStProxyMode(patch.stProxyMode);
+  if (!await be.idbSetMeta('local_api_config', next)) {
+    throw new Error('未能写入 IndexedDB（存储空间不足或不可用），原配置未更改');
+  }
   return {
     ok: true,
     config: {
@@ -589,7 +595,7 @@ export async function fetchModels(baseUrl, apiKey, customHeaders = undefined, st
     : { Authorization: `Bearer ${key}` };
   const r = await be.fetchWithStCorsProxyFallback(fetch, `${cleanBase}/models`, {
     headers: mergedHeaders,
-  }, stProxyMode);
+  }, stProxyMode ?? cur.stProxyMode);
   if (!r.ok) {
     const txt = await r.text().catch(() => '');
     throw new Error(`HTTP ${r.status}${txt ? ': ' + txt.slice(0, 120) : ''}`);

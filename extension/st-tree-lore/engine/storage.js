@@ -1134,18 +1134,19 @@ export async function idbGetMeta(key, fallback = null) {
     }
 }
 
-export async function idbSetMeta(key, value, { expectedRevision } = {}) {
+export async function idbSetMeta(key, value, { expectedRevision, onlyIfMissing = false } = {}) {
     try {
         const db = await openIdb();
         return await new Promise((resolve) => {
             const tx = db.transaction(IDB_META_STORE, 'readwrite');
             const st = tx.objectStore(IDB_META_STORE);
             const put = () => st.put({ key, value, updatedAt: new Date().toISOString() });
-            if (expectedRevision === undefined) put();
+            if (expectedRevision === undefined && !onlyIfMissing) put();
             else {
                 const req = st.get(key);
                 req.onsuccess = () => {
-                    if ((req.result?.value?.revision ?? 0) === expectedRevision) put();
+                    if (onlyIfMissing && req.result) return;
+                    if (expectedRevision === undefined || (req.result?.value?.revision ?? 0) === expectedRevision) put();
                     else tx.abort();
                 };
             }

@@ -667,11 +667,13 @@ function applySharedApiConfig(cfg, src, {
     }
 }
 
-function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}) {
-    if (cfg.chatBase || cfg.chatKey || cfg.chatModel) {
-        idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg)).catch(() => {});
+async function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' } = {}) {
+    const { embedUrl, standaloneUrl, isLocalUi } = buildWorkbenchUrls(cfg, { runId, corpusId, action });
+    if (isLocalUi && (cfg.chatBase || cfg.chatKey || cfg.chatModel)) {
+        // Only seed legacy ST settings; the workbench may already have a newer saved configuration.
+        const ok = await idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg), { onlyIfMissing: true });
+        if (!ok && typeof toastr !== 'undefined') toastr.warning('未能将旧模型设置写入工作台的 IndexedDB');
     }
-    const { embedUrl, standaloneUrl } = buildWorkbenchUrls(cfg, { runId, corpusId, action });
     const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
     const cName = corporaMap.get(cid)?.name || cid || 'LoreCodex';
 
@@ -2497,7 +2499,7 @@ jQuery(async () => {
     const syncConfigFromServer = async ({ overwriteExisting = false } = {}) => {
         if (cfg.localMode) {
             const localCfg = await idbGetMeta('local_api_config', null);
-            applySharedApiConfig(cfg, localCfg, { overwrite: overwriteExisting });
+            applySharedApiConfig(cfg, localCfg, { overwrite: true });
             return;
         }
         try {
