@@ -236,104 +236,99 @@ function createGrepEngine(searchableScenes, corpusConfig) {
       return true;
     });
 
-    const collectHits = (requireAll) => {
-      const matched = [];
-      for (const sc of eligible) {
-        let groupsHit = 0;
-        let totalOccurrences = 0;
-        const matchedTerms = [];
+    // Retain partial matches only until an exact match rules out fallback.
+    const exact = [];
+    const partial = [];
+    for (const sc of eligible) {
+      let groupsHit = 0;
+      let totalOccurrences = 0;
+      const matchedTerms = [];
 
-        for (const grp of groups) {
-          let grpCount = 0;
-          if (grp.kind === 'regex') {
-            grp.re.lastIndex = 0;
-            const ms = sc.cleanText.match(grp.re);
-            if (ms && ms.length) {
-              grpCount = ms.length;
-              if (!matchedTerms.includes(grp.label)) matchedTerms.push(grp.label);
-            }
-          } else {
-            for (const term of grp.terms) {
-              let idx = sc.lowerText.indexOf(term);
-              if (idx >= 0) {
-                if (!matchedTerms.includes(term)) matchedTerms.push(term);
-                while (idx >= 0) {
-                  grpCount += 1;
-                  idx = sc.lowerText.indexOf(term, idx + term.length);
-                }
-              } else if (sc.lowerTitle.includes(term)) {
+      for (const grp of groups) {
+        let grpCount = 0;
+        if (grp.kind === 'regex') {
+          grp.re.lastIndex = 0;
+          const ms = sc.cleanText.match(grp.re);
+          if (ms && ms.length) {
+            grpCount = ms.length;
+            if (!matchedTerms.includes(grp.label)) matchedTerms.push(grp.label);
+          }
+        } else {
+          for (const term of grp.terms) {
+            let idx = sc.lowerText.indexOf(term);
+            if (idx >= 0) {
+              if (!matchedTerms.includes(term)) matchedTerms.push(term);
+              while (idx >= 0) {
                 grpCount += 1;
-                if (!matchedTerms.includes(term)) matchedTerms.push(term);
+                idx = sc.lowerText.indexOf(term, idx + term.length);
               }
+            } else if (sc.lowerTitle.includes(term)) {
+              grpCount += 1;
+              if (!matchedTerms.includes(term)) matchedTerms.push(term);
             }
           }
-          if (grpCount > 0) {
-            groupsHit += 1;
-            totalOccurrences += grpCount;
-          }
         }
-
-        if (groupsHit === 0 || (requireAll && groupsHit < groups.length)) continue;
-
-        const inMeta = !activeRegexes.length && flatAliases.some((a) => sc.metaHay.includes(a));
-        const cameo = !inMeta;
-
-        const snippets = [];
-        const usedLine = new Set();
-        for (let i = 0; i < sc.lines.length; i++) {
-          const line = sc.lines[i];
-          const low = line.toLowerCase();
-          const lineHit =
-            flatAliases.some((a) => low.includes(a)) ||
-            activeRegexes.some((re) => {
-              re.lastIndex = 0;
-              return re.test(line);
-            });
-          if (lineHit) {
-            const lo = Math.max(0, i - 1);
-            const hi = Math.min(sc.lines.length - 1, i + 1);
-            const win = [];
-            for (let j = lo; j <= hi; j++) {
-              if (!usedLine.has(j)) {
-                win.push(sc.lines[j]);
-                usedLine.add(j);
-              }
-            }
-            if (win.length) snippets.push(win.join(' / '));
-            if (snippets.length >= 2) break;
-          }
+        if (grpCount > 0) {
+          groupsHit += 1;
+          totalOccurrences += grpCount;
         }
-
-        matched.push({
-          node_id: sc.node_id,
-          arc_id: sc.arc_id,
-          arc_title: sc.arc_title,
-          series: sc.series || '',
-          category: sc.category,
-          title: sc.title,
-          order: sc.order ?? null,
-          tone_tags: sc.tone_tags || [],
-          chars: sc.chars,
-          groups_hit: groupsHit,
-          match_count: totalOccurrences,
-          cameo,
-          matched_terms: matchedTerms.slice(0, 4),
-          snippet: snippets.join('  …  ').slice(0, 260),
-        });
       }
-      return matched;
-    };
 
-    let allMatched = true;
-    let pool = collectHits(true);
-    if (!pool.length && groups.length > 1) {
-      allMatched = false;
-      pool = collectHits(false);
+      if (groupsHit < groups.length && (!groupsHit || exact.length)) continue;
+
+      const inMeta = !activeRegexes.length && flatAliases.some((a) => sc.metaHay.includes(a));
+      const cameo = !inMeta;
+
+      (groupsHit === groups.length ? exact : partial).push({
+        sc,
+        node_id: sc.node_id,
+        arc_id: sc.arc_id,
+        arc_title: sc.arc_title,
+        series: sc.series || '',
+        category: sc.category,
+        title: sc.title,
+        order: sc.order ?? null,
+        tone_tags: sc.tone_tags || [],
+        chars: sc.chars,
+        groups_hit: groupsHit,
+        match_count: totalOccurrences,
+        cameo,
+        matched_terms: matchedTerms.slice(0, 4),
+      });
     }
-
+    const allMatched = exact.length > 0 || groups.length <= 1;
+    const pool = allMatched ? exact : partial;
     const cameosCount = pool.reduce((acc, x) => acc + (x.cameo ? 1 : 0), 0);
     const ordered = orderMatchedHits(pool, sortBy);
-    const picked = ordered.slice(offset, offset + limit);
+    // Context windows are display data. Only materialize the requested page.
+    const picked = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
+      const snippets = [];
+      const usedLine = new Set();
+      for (let i = 0; i < sc.lines.length; i++) {
+        const line = sc.lines[i];
+        const low = line.toLowerCase();
+        const lineHit =
+          flatAliases.some((a) => low.includes(a)) ||
+          activeRegexes.some((re) => {
+            re.lastIndex = 0;
+            return re.test(line);
+          });
+        if (lineHit) {
+          const lo = Math.max(0, i - 1);
+          const hi = Math.min(sc.lines.length - 1, i + 1);
+          const win = [];
+          for (let j = lo; j <= hi; j++) {
+            if (!usedLine.has(j)) {
+              win.push(sc.lines[j]);
+              usedLine.add(j);
+            }
+          }
+          if (win.length) snippets.push(win.join(' / '));
+          if (snippets.length >= 2) break;
+        }
+      }
+      return { ...hit, snippet: snippets.join('  …  ').slice(0, 260) };
+    });
     const hasMore = offset + picked.length < ordered.length;
     const nextOffset = hasMore ? offset + picked.length : null;
     const { buckets: rawBuckets } = buildOrderBuckets(pool);

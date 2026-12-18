@@ -72,6 +72,7 @@ export { packWorldbookEntries, formatPromptPayload as formatLoreSensePayload } f
 export { mergeCachedSkillMeta, generateWorldbookSkillMeta } from './engine/loresense/skill_builder.js';
 export { KNOWLEDGE_LAYERS, LAYER_LABELS, createEntityResolver, detectMissingCanonEntities, wikiToLoreSenseEntries, summarizeFastRecallForAgent, assembleUnifiedPrompt } from './engine/knowledge_layer.js';
 export function createBrowserTreeAgent(pack) {
+  globalThis.__lc.agentBuilds = (globalThis.__lc.agentBuilds || 0) + 1;
   return {
     id: pack.id, config: pack.config,
     getSceneText(id, { maxOrder }) {
@@ -428,6 +429,48 @@ export async function testStExtension() {
     assert.strictEqual(lc.storageOpts.getHeaders()['X-CSRF-Token'], 'stub-csrf', 'getHeaders callback returns ST CSRF header');
     settings.storageMode = 'idb';
     await globalThis.__loreCodexTestHooks.refreshCorpora();
+
+    {
+      const { refreshCorpora, getLastTiming } = globalThis.__loreCodexTestHooks;
+      const [book] = lc.packs;
+      const lookup = () => run([userMsg('same book')]);
+      book.updatedAt = '2026-01-01T00:00:00Z';
+      await refreshCorpora();
+      await lookup();
+      const builds = lc.agentBuilds;
+      assert.equal(getLastTiming().agentHit, false);
+      assert.ok(getLastTiming().search >= 0 && getLastTiming().history >= 0);
+      await lookup();
+      assert.equal(lc.payloads.length, 0);
+      assert.equal(getLastTiming().search, undefined, 'reroll must not show old timings');
+      lc.packs = [{ ...book }];
+      await refreshCorpora();
+      await run([userMsg('a different question')]);
+      assert.equal(lc.agentBuilds, builds, 'read-only refresh should retain the index');
+      assert.equal(getLastTiming().agentHit, true);
+      assert.ok(getLastTiming().total >= 0 && getLastTiming().build == null);
+      for (const patch of [{ updatedAt: '2026-01-02T00:00:00Z' }, { rev: 2 }]) {
+        lc.packs = [{ ...lc.packs[0], ...patch }];
+        await refreshCorpora();
+        await run([userMsg('a different question')]);
+        assert.equal(lc.payloads.length, 1, 'book updates invalidate reroll too');
+        assert.equal(getLastTiming().agentHit, false);
+      }
+      settings.storageMode = 'st-files';
+      await refreshCorpora();
+      await lookup();
+      assert.equal(getLastTiming().agentHit, false, 'never share agents across backends');
+      const saved = lc.packs;
+      lc.packs = [];
+      await refreshCorpora();
+      lc.packs = saved;
+      await refreshCorpora();
+      settings.corpus = 'demo';
+      await lookup();
+      assert.equal(getLastTiming().agentHit, false, 'deletion evicts the old edition');
+      settings.storageMode = 'idb';
+      await refreshCorpora();
+    }
 
     // 1) Literal input only: AI-side markers and memory-recall blocks are ignored, no state hints.
     await run([

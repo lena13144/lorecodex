@@ -118,6 +118,8 @@ const corporaMap = new Map();
 let localPacksCache = [];
 const localPacksMap = new Map();
 const localAgentsCache = new Map();
+let localPackStorage;
+let packRefresh = 0;
 let serverDefaultCorpus = '';
 let lastHealthInfo = null;
 let lastLocalStorageError = '';
@@ -727,10 +729,12 @@ async function probeServerHealthAndCorpora(base) {
     return { hr, cr };
 }
 
+function sameEdition(a, b) {
+    return Boolean(a?.updatedAt && a.updatedAt === b?.updatedAt && a.rev === b.rev);
+}
+
 async function refreshLocalPacks() {
-    localPacksCache = [];
-    localPacksMap.clear();
-    localAgentsCache.clear();
+    const refresh = ++packRefresh;
     lastLocalStorageError = '';
     const storageMode = normalizeStorageMode(extension_settings[MODULE_NAME]?.storageMode);
     const demoSeededKey = storageMode === 'st-files' ? 'demo_seeded:st-files' : 'demo_seeded';
@@ -756,13 +760,25 @@ async function refreshLocalPacks() {
                 } catch (_) {}
             }
         }
+        if (refresh !== packRefresh) return;
+        // Both storage backends publish a new updatedAt on save. Never reuse unversioned rows across refreshes.
+        const next = new Map(rows.map(p => [p.id, p]));
+        const unchanged = id => storageMode === localPackStorage && sameEdition(localPacksMap.get(id), next.get(id));
+        for (const id of localAgentsCache.keys()) {
+            if (!unchanged(id)) localAgentsCache.delete(id);
+        }
+        const cachedId = lastRetrievalCache?.snapshot.corpus_id;
+        if (cachedId && (localPacksMap.has(cachedId) || next.has(cachedId)) && !unchanged(cachedId)) lastRetrievalCache = null;
+        localPackStorage = storageMode;
         localPacksCache = rows;
         localPacksMap.clear();
-        localAgentsCache.clear();
-        for (const p of rows) {
-            localPacksMap.set(p.id, p);
-        }
+        for (const p of rows) localPacksMap.set(p.id, p);
     } catch (e) {
+        if (refresh !== packRefresh) return;
+        localPacksCache = [];
+        localPacksMap.clear();
+        localAgentsCache.clear();
+        lastRetrievalCache = null;
         lastLocalStorageError = e?.message || String(e);
         console.warn(`[LoreCodex] Local storage (${storageMode}) unavailable:`, e);
     }
@@ -775,13 +791,23 @@ function isUsingLocalEngine(cfg) {
     return false;
 }
 
-async function getLocalAgent(corpusId) {
+async function getLocalAgent(corpusId, timing) {
     const id = String(corpusId || '').trim() || (localPacksCache[0]?.id || '');
     if (!id || !localPacksMap.has(id)) return null;
+    if (timing) timing.agentHit = localAgentsCache.has(id);
     if (!localAgentsCache.has(id)) {
+        const row = localPacksMap.get(id);
+        const storage = localPackStorage;
+        const start = performance.now();
         const fullPack = await idbGetCorpus(id);
-        if (!fullPack) return null;
-        localAgentsCache.set(id, createBrowserTreeAgent(fullPack));
+        const loaded = performance.now();
+        if (!fullPack || storage !== localPackStorage ||
+            (row !== localPacksMap.get(id) && !sameEdition(row, localPacksMap.get(id)))) return null;
+        if (!localAgentsCache.has(id)) localAgentsCache.set(id, createBrowserTreeAgent(fullPack));
+        if (timing) {
+            timing.load = Math.round(loaded - start);
+            timing.build = Math.round(performance.now() - loaded);
+        }
     }
     return localAgentsCache.get(id);
 }
@@ -1010,6 +1036,40 @@ async function readOriginalScene(corpus, id, maxOrder, local, server, signal) {
     return response.ok ? response.json() : null;
 }
 
+function startTurnTimer() {
+    const start = performance.now();
+    let last = start;
+    const phases = {};
+    return {
+        phases,
+        mark(name) {
+            const now = performance.now();
+            phases[name] = Math.round(now - last);
+            phases.total = Math.round(now - start);
+            last = now;
+        },
+    };
+}
+
+function timingPreview(snap) {
+    const t = snap.phases;
+    if (!t) return '';
+    const labels = { prepare: '读取对话与设定', world: '世界书与人物匹配', load: '加载书库', build: '创建检索引擎',
+        search: '检索与模型请求', remote: '服务端检索往返', failed: '检索失败前等待', history: '保存记录', finish: '整理与注入' };
+    const lines = Object.entries(labels).filter(([key]) => t[key] != null).map(([key, label]) => label + ' ' + t[key] + ' ms');
+    if (t.agentHit) lines.push('沿用已加载的书库');
+    const detail = snap.reused ? null : snap.timing;
+    const inside = [];
+    if (detail?.bm25_build_ms != null) inside.push('建立词法索引 ' + Number(detail.bm25_build_ms) + ' ms');
+    if (detail?.grep_count) inside.push('全文查找 ' + Number(detail.grep_count) + ' 次 ' + Math.round(detail.grep_ms) + ' ms');
+    if (Array.isArray(detail?.chat) && detail.chat.length) {
+        inside.push('检索模型 ' + detail.chat.length + ' 次 ' + detail.chat.reduce((sum, req) => sum + (Number(req.ms) || 0), 0) + ' ms');
+    }
+    return `<details class="lorecodex-muted"><summary>耗时明细 · LoreCodex 共 ${t.total} ms</summary>
+        <div>${lines.join(' · ')}</div>${inside.length ? '<div>检索中包含 ' + inside.join(' · ') + '</div>' : ''}
+        <div>送入正文的参考资料 ${snap.prompt_chars || 0} 字符</div></details>`;
+}
+
 function renderLastPreview(cfg) {
     $('#lorecodex_wiki_open').text(lastInjectionSnapshot?.wikiDraft ? '审阅改稿' : '打开 Wiki');
     $('#lorecodex_canon_open').text(lastInjectionSnapshot?.canonDraft ? '审阅档案' : '打开图鉴');
@@ -1066,9 +1126,10 @@ function renderLastPreview(cfg) {
                     ${orderPill}
                     ${snap.fallback_note ? `<span class="lorecodex-ls-warn">已回退 · ${escHtml(snap.fallback_note)}</span>` : ''}
                 </span>
-                <span class="lorecodex-muted" style="flex-shrink:0;">${Number(snap.took_ms) || 0}ms · ${Number(snap.turns) || 0}轮</span>
+                <span class="lorecodex-muted" style="flex-shrink:0;">${snap.phases?.total ?? (Number(snap.took_ms) || 0)}ms · ${snap.reused ? 0 : Number(snap.turns) || 0}轮</span>
             </summary>
             <div class="lorecodex-last-body">
+                ${timingPreview(snap)}
                 ${snap.trace_steps?.length ? `<ol class="lorecodex-timeline">${snap.trace_steps.map(traceRow).join('')}</ol>` : ''}
                 ${memBlock}
                 ${snap.skip
@@ -1084,10 +1145,11 @@ function renderLastPreview(cfg) {
     );
 }
 
-async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null } = {}) {
+async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null, timer } = {}) {
     const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
-        let localAgent = await getLocalAgent(cid);
+        let localAgent = await getLocalAgent(cid, timer?.phases);
+        timer?.mark('book');
         if (signal?.aborted) return;
         if (!localAgent && !cid && payload.roleWiki) {
             localAgent = createBrowserTreeAgent({ id: 'role-wiki', config: { name: '角色 Wiki' }, indexData: { arcs: [] }, textsData: {} });
@@ -1096,8 +1158,10 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signa
             throw new Error(`内置免服务端引擎中尚未导入书库 "${cid || '空'}"，请在下方「免服务端内置书库管理」导入小说或世界书`);
         }
         const out = await localAgent.search(payload, buildApiConfig(cfg), { onProgress, signal });
+        timer?.mark('search');
         if (signal?.aborted) return;
         const run = payload.canonResearch || payload.roleWiki?.session ? null : await idbRecordRun(payload, out).catch(() => null);
+        if (run) timer?.mark('history');
         return run ? { ...out, run_id: run.id } : out;
     }
     const server = getServerBase(cfg);
@@ -1140,7 +1204,7 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, fastRecallBundle = null, carry }) {
+async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, fastRecallBundle = null, carry, timer }) {
     const depth = normalizeDepth(cfg.depth);
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
     const corpusMeta = corporaMap.get(corpusId) || null;
@@ -1169,9 +1233,11 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             ...(fastRecall ? { fastRecall } : {}),
             ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
             ...(sessionRecall?.length ? { disableMemoryWrite: true } : {}),
-        }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal });
+        }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
+        if (timer.phases.book == null) timer.mark('remote');
     } catch (err) {
         if (signal.aborted) return false;
+        timer.mark('failed');
         const errMsg = err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
         if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
@@ -1190,7 +1256,6 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         if (!carry.length) {
             clear();
             lastInjectionSnapshot = data;
-            renderLastPreview(cfg);
             return false;
         }
     }
@@ -1226,6 +1291,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         updateRetrievalProgress(step);
     }
     const wikiInfo = {
+        timing: data.timing,
         engine: data.engine, fallback_note: data.fallback_note, trace_steps: traceSteps,
         characterLookups,
         wikiKey, wikiRevision: wiki?.revision, wikiRead: [...reader.read], wikiTitles: wikiPages.map(p => p.title),
@@ -1289,7 +1355,6 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             scenes: [],
             outlines: [],
         };
-        renderLastPreview(cfg);
         lastRetrievalCache = cacheKey && !data.fallback_note ? { key: cacheKey, promptText: '', skip: true, snapshot: lastInjectionSnapshot } : null;
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
         clear();
@@ -1326,7 +1391,6 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         run_id: data.run_id || '',
         prompt_chars: promptText.length,
     };
-    renderLastPreview(cfg);
     lastRetrievalCache = cacheKey && !data.fallback_note ? { key: cacheKey, promptText, skip: !assembled.hasContent, snapshot: lastInjectionSnapshot } : null;
 
     console.log(`[LoreCodex] Unified inject [${data.corpus_id}] ${mergedScenes.length} scenes, ${wikiPages.length} wiki, ${assembled.worldbookCount} worldbook (${data.took_ms}ms, turns=${data.turns})`, data.trace);
@@ -1403,6 +1467,8 @@ function getActiveCorpusAliases(cfg) {
 
 let activeRetrievalAbort = null;
 async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preloaded = null } = {}) {
+    const timer = preloaded?.timer || startTurnTimer();
+    const previous = lastInjectionSnapshot;
     const cfg = getSettings();
     if (!cfg.enabled) { clearInjection(cfg); return false; }
     const clear = () => clearInjection(cfg);
@@ -1422,8 +1488,7 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
         const carry = preloaded?.carry || [];
         const cacheKey = carry.length ? '' : retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig]);
         if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
-            lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true };
-            renderLastPreview(cfg);
+            lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true, timing: null };
             clearLoreSenseInjection();
             if (lastRetrievalCache.skip || !lastRetrievalCache.promptText) {
                 clear();
@@ -1436,7 +1501,7 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
         lastRetrievalCache = null;
         if (!retrievalProgress.el) startRetrievalProgress(cfg);
         const turns = memory ? collectRecentChat(msgs.slice(0, memory.state.through + 1), cfg.recentTurns, cfg.stripTags) : recentChat;
-        return await runTreeRetrieval(cfg, ctx, turns, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey, signal, chatIdAtStart, wikiKey, wiki, memory, fastRecallBundle, carry });
+        return await runTreeRetrieval(cfg, ctx, turns, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey, signal, chatIdAtStart, wikiKey, wiki, memory, fastRecallBundle, carry, timer });
     } catch (err) {
         if (signal.aborted) return false;
         console.warn('[LoreCodex] retrieval failed:', err);
@@ -1455,9 +1520,13 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
             scenes: [],
             outlines: [],
         };
-        renderLastPreview(cfg);
         return false;
     } finally {
+        if (!signal.aborted && lastInjectionSnapshot && previous !== lastInjectionSnapshot) {
+            timer.mark('finish');
+            lastInjectionSnapshot.phases = timer.phases;
+            renderLastPreview(cfg);
+        }
         if (!signal.aborted) stopRetrievalProgress();
     }
 }
@@ -1958,6 +2027,7 @@ async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
 
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') return;
+    const timer = startTurnTimer();
     // Unified pipeline owns the same generation. Late completions must not clear a newer prompt.
     activeRetrievalAbort?.abort();
     const ctrl = new AbortController();
@@ -1984,6 +2054,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
         if (ctrl.signal.aborted) return;
 
         // Stage 1: Unified LoreSense fast recall across ST worldbooks, card Wiki, and canon profiles.
+        timer.mark('prepare');
         const fastRecallBundle = await runLoreSenseWorldbook(chat, type, ctrl.signal, {
             wiki: wikiState.wiki,
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
@@ -1993,9 +2064,10 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
         if (ctrl.signal.aborted) return;
 
         // Stage 2: Tree Agent unified decision + single prompt assembly.
+        timer.mark('world');
         const agentOk = await runLoreRetrieval(chat, ctrl.signal, {
             fastRecallBundle,
-            preloaded: { msgs, input, wikiState, carry },
+            preloaded: { msgs, input, wikiState, carry, timer },
         }).catch((e) => {
             console.warn('[LoreCodex]', e);
             return false;
@@ -2031,6 +2103,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
 };
 // 仅供离线测试（scripts/verify_st_extension.mjs）在不挂载设置面板时加载书库。
 globalThis.__loreCodexTestHooks = {
+    getLastTiming: () => lastInjectionSnapshot?.phases,
     showHistory: picker => showHistory(picker, getSettings()),
     updateCarry: msg => updateCarry(getSettings(), msg),
     refreshCorpora: () => fetchCorporaAndHealth(getSettings()),

@@ -2128,7 +2128,7 @@ async function testMcpAndBrowserEngine() {
               reasoning_content: '先读第一幕核实。',
               tool_calls: [{ id: 'call_r1', type: 'function', function: { name: 'read_scene', arguments: JSON.stringify(readArgs) } }],
             },
-            { usage: { prompt_tokens: 50, completion_tokens: 10 }, finish: 'tool_calls' }
+            { usage: { prompt_tokens: 50, completion_tokens: 10, prompt_tokens_details: { cached_tokens: 32 } }, finish: 'tool_calls' }
           );
         } else {
           replyChat(
@@ -2154,6 +2154,10 @@ async function testMcpAndBrowserEngine() {
       assert(progress.some((d) => d.kind === 'tool' && d.toolNames.includes('read_scene')), 'onProgress must report streamed tool names');
       assert(progress.some((d) => d.kind === 'reasoning' && d.reasoningChars > 0), 'onProgress must report streamed reasoning');
       assert.strictEqual(bOut.steps[0].reasoning, '先读第一幕核实。', 'streamed reasoning_content must be kept on the step');
+      assert.equal(bOut.timing.chat.length, 2);
+      assert.equal(bOut.timing.chat[0].cached_tokens, 32);
+      assert.ok(bOut.timing.chat.every(r => r.first_delta_ms >= 0 && r.ms >= r.first_delta_ms && r.retries === 0));
+      assert.ok(bOut.steps[0].calls[0].ms >= 0);
 
       assert.strictEqual(typeof browserMod.idbGetCorpus, 'function', 'browser_engine.js must export idbGetCorpus');
 
@@ -2251,6 +2255,24 @@ async function testMcpAndBrowserEngine() {
       const rarRes = nodeAgent.grepScenes('苏璃', { sort_by: 'rarity', limit: 2, offset: 2 });
       assert.strictEqual(rarRes.sort_by, 'rarity');
       assert.strictEqual(rarRes.offset, 2);
+      for (const engine of [nodeAgent, localAgent]) {
+        const find = (q, opts) => engine.grepScenes(q, opts);
+        const all = find('Zero-7');
+        const partial = find('Zero-7 nonexistent_98765');
+        assert.equal(partial.all_matched, false);
+        assert.deepEqual(partial.hits, all.hits, 'partial match fallback preserves snippets and counts');
+        const exact = find('Zero-7 卡伦');
+        assert.ok(exact.hits.every(h => h.groups_hit === (exact.all_matched ? 2 : 1)));
+        const gated = find('Zero-7', { maxOrder: 1 });
+        assert.ok(gated.total < all.total && gated.hits.every(h => h.order == null || h.order <= 1));
+        assert.deepEqual(find('Zero-7').hits, all.hits, 'changing visibility never poisons cached counts');
+        for (const sort_by of ['rarity', 'relevance', 'diversity']) {
+          const page = find('Zero-7', { sort_by, offset: 1, limit: 1 });
+          assert.deepEqual(page.hits, find('Zero-7', { sort_by }).hits.slice(1, 2));
+          assert.equal(page.total, all.total);
+          assert.ok(page.hits[0].snippet && !('sc' in page.hits[0]), 'only public fields leave the engine');
+        }
+      }
       const toolDefs = buildTools({ corpusConfig: demoCfgData, stats: demoIdxData.stats, categories: [], seriesList: [], toneTags: [], hasGraph: false });
       const grepToolSchema = toolDefs.find((t) => t.function.name === 'grep_scenes')?.function?.parameters?.properties || {};
       const readToolSchema = toolDefs.find((t) => t.function.name === 'read_scene')?.function?.parameters?.properties || {};
