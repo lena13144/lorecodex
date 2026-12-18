@@ -30,6 +30,17 @@
     -webkit-font-smoothing: antialiased;
 }
 
+#lorecodex_history, #lorecodex_carry { overflow-wrap: anywhere; font-size: 13px; }
+#lorecodex_history { border-bottom: 1px solid var(--lc-hairline); padding-bottom: 8px; }
+#lorecodex_history summary { cursor: pointer; padding: 7px 0; color: var(--lc-ink-soft); }
+#lorecodex_history section { max-height: 48vh; overflow: auto; overscroll-behavior: contain; margin-top: 8px; }
+#lorecodex_history section > details { border-top: 1px solid var(--lc-hairline); }
+#lorecodex_history label { display: flex; align-items: center; gap: 8px; cursor: pointer; padding: 8px; border-radius: 6px; }
+#lorecodex_history label:has(input:checked) { background: var(--lc-jade-soft); }
+#lorecodex_history input { flex: none; margin: 0; width: 18px; height: 18px; accent-color: var(--lc-jade); }
+#lorecodex_history div > details { padding-left: 34px; font-size: 12px; }
+#lorecodex_history p { white-space: pre-wrap; line-height: 1.65; font-size: 14px; }
+#lorecodex_carry ul { margin: 4px 0; padding-left: 20px; max-height: 120px; overflow: auto; }
 .lorecodex-resources .lorecodex-conn-bar + .lorecodex-conn-bar { border-top: 1px solid var(--lc-hairline); padding-top: 10px; }
 .lorecodex-resources strong { color: var(--lc-ink); font-size: 14px; }
 .lorecodex-resources button { flex-shrink: 0; }

@@ -10,6 +10,7 @@ import {
   highlightEscapedText,
 } from './state.js';
 import { fetchSceneText, loadCharacters } from './api.js';
+import { getExpectedParentOrigin, requestStParent } from './modal_core.js';
 
 let stageRenderSeq = 0;
 
@@ -604,6 +605,41 @@ async function renderContinuousArcSheet(sheet, arc, seq = ++stageRenderSeq) {
   }
 }
 
+let carryListener;
+function bindCarry(sheet, corpusId) {
+  if (carryListener) window.removeEventListener('message', carryListener);
+  const panel = sheet.querySelector('#carryPanel');
+  if (!panel) return;
+  const boxes = sheet.querySelectorAll('.dos-carry');
+  const label = panel.querySelector('span');
+  const clear = panel.querySelector('button');
+  const sync = async (patch = {}) => {
+    boxes.forEach(box => { box.disabled = true; });
+    clear.disabled = true;
+    try {
+      const reply = await requestStParent('lorecodex:carry', { corpusId, ...patch }, 'lorecodex:carry-state');
+      if (reply.error) throw new Error(reply.error);
+      const ids = new Set(reply.ids);
+      boxes.forEach(box => {
+        box.checked = ids.has(box.value);
+        box.disabled = false;
+      });
+      label.textContent = ids.size ? '下轮携带 ' + ids.size + ' 幕 · ' + [...ids].join('、') : '勾选下方原幕，可跨记录挑选。';
+      clear.disabled = !ids.size;
+    } catch (err) {
+      label.textContent = '未能同步选择，请重新打开卷宗。' + err.message;
+    }
+  };
+  boxes.forEach(box => box.addEventListener('change', () => sync({ nodeId: box.value, title: box.dataset.title, selected: box.checked })));
+  clear.addEventListener('click', () => sync({ clear: true }));
+  carryListener = ev => {
+    if (ev.source === window.parent && ev.origin === getExpectedParentOrigin() &&
+        ev.data?.type === 'lorecodex:carry-consumed' && panel.isConnected) sync();
+  };
+  window.addEventListener('message', carryListener);
+  sync();
+}
+
 function renderDossierSheet(sheet) {
   const out = state.activeRunData;
   if (!out) {
@@ -627,6 +663,7 @@ function renderDossierSheet(sheet) {
   const totalChars = (out.scenes || []).reduce((a, b) => a + (b.chars || b.text?.length || 0), 0);
   const tr = out.traversal || {};
   const knownNodeIds = new Set((out.scenes || []).map((s) => s.node_id));
+  const canCarry = window.parent !== window && document.body.classList.contains('embed-mode') && knownNodeIds.size > 0;
 
   const excerpts = (out.scenes || [])
     .map((s, idx) => {
@@ -637,6 +674,7 @@ function renderDossierSheet(sheet) {
         <div style="display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin-bottom:6px;flex-wrap:wrap;">
           <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;">摘录 ${idx + 1} · 节点 ${esc(s.node_id)} · ${esc(s.category)}${s.order != null ? ` · 序 ${esc(s.order)}` : ''} · ${Number(s.chars) || 0} 字${tones ? ' · ' + tones : ''} ${povNote}</span>
           <div style="display:flex;gap:6px;">
+            ${canCarry ? `<label class="btn-sm" style="cursor:pointer"><input type="checkbox" class="dos-carry" value="${esc(s.node_id)}" data-title="${esc(s.title || s.arc_title || String(s.text).slice(0, 35))}" disabled> 下次回复参考这段</label>` : ''}
             <button class="dos-open-scene btn-sm" data-nid="${esc(s.node_id)}" data-aid="${esc(s.arc_id)}">单幕阅读</button>
             <button class="dos-open-arc btn-sm" data-aid="${esc(s.arc_id)}">连读整卷 →</button>
           </div>
@@ -691,17 +729,22 @@ function renderDossierSheet(sheet) {
 
     <details class="colophon-box" style="padding:10px 14px;margin-bottom:18px;">
       <summary style="cursor:pointer;font-weight:600;display:flex;align-items:center;justify-content:space-between;gap:8px;">
-        <span>酒馆实际注入上下文预览（${previewText.length.toLocaleString()} 字符 · 约 ${estTokens.toLocaleString()} tokens）</span>
+        <span>检索结果预览（不含手选追加 · ${previewText.length.toLocaleString()} 字符 · 约 ${estTokens.toLocaleString()} tokens）</span>
         <button type="button" id="copyInjectionBtn" class="btn-sm">复制完整注入文本</button>
       </summary>
       <pre class="raw-pre" style="max-height:300px;margin-top:10px;">${esc(previewText)}</pre>
     </details>
 
+    ${canCarry ? `<div id="carryPanel" class="colophon-box" style="margin-bottom:18px;overflow-wrap:anywhere">
+      <span role="status">正在读取选择…</span> <button type="button" class="btn-sm" disabled>清空选择</button>
+      <div>仅下轮追加所选原幕，照常检索。切换聊天、书库或刷新酒馆会清空选择。</div>
+    </div>` : ''}
     ${outlinesHtml}
     ${excerpts}
     ${relHtml}
   `;
 
+  bindCarry(sheet, out.corpus_id || state.corpusId);
   $('#copyInjectionBtn')?.addEventListener('click', async (e) => {
     e.preventDefault();
     e.stopPropagation();

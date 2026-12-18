@@ -39,6 +39,7 @@ const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject()
 const STUB_ENGINE = `
 const noop = () => {};
 export const idbListCorpora = async () => globalThis.__lc.packs;
+export const idbListRuns = async () => globalThis.__lc.runs || [];
 export const idbGetCorpus = async (id) => globalThis.__lc.packs.find((p) => p.id === id) || null;
 export const idbSaveCorpus = async () => {};
 export const idbDeleteCorpus = async () => {};
@@ -73,6 +74,10 @@ export { KNOWLEDGE_LAYERS, LAYER_LABELS, createEntityResolver, detectMissingCano
 export function createBrowserTreeAgent(pack) {
   return {
     id: pack.id, config: pack.config,
+    getSceneText(id, { maxOrder }) {
+      if (maxOrder > 0 && maxOrder < 2) return { blocked: true };
+      return { node_id: id, order: 2, text: '手选原文' + id };
+    },
     async search(payload, _cfg, opts = {}) {
       globalThis.__lc.payloads.push(payload);
       if (globalThis.__lc.onSearch) globalThis.__lc.onSearch(opts);
@@ -152,6 +157,7 @@ async function testLibraryDialog(openWikiEditor) {
   assert.match(source, /initialTab !== 'canon' && !key/);
   const panel = source.slice(source.indexOf('class="lorecodex-sec lorecodex-resources"'), source.indexOf('id="lorecodex_last_preview"'));
   const advanced = panel.indexOf('<summary>高级选项</summary>');
+  assert.ok(panel.includes('从历史记录选原文') && panel.indexOf('id="lorecodex_history"') < advanced);
   assert.ok(panel.includes('data-resource="canon"') && panel.indexOf('data-resource="canon"') < advanced);
   for (const id of ['wiki_open', 'memory_open', 'missing_canon', 'loresense_enabled']) {
     assert.ok(panel.indexOf('id="lorecodex_' + id + '"') > advanced, id);
@@ -446,6 +452,83 @@ export async function testStExtension() {
     await run([userMsg('轮数上限测试')]);
     assert.strictEqual(lc.payloads[0].maxTurns, 12, 'maxTurns is clamped to 12');
     settings.maxTurns = 8;
+
+    {
+      const { updateCarry } = globalThis.__loreCodexTestHooks;
+      lc.context.chatId = 'carry-test';
+      const previewText = {};
+      const preview = { querySelector: () => previewText };
+      const input = { value: '1', nextElementSibling: { textContent: '摄影棚' },
+        closest: () => ({ querySelector: () => preview }) };
+      const list = { replaceChildren() {}, querySelectorAll: () => [input] };
+      const picker = { open: true, dataset: {}, querySelector: () => list };
+      const show = () => globalThis.__loreCodexTestHooks.showHistory(picker);
+      await show();
+      assert.match(list.textContent, /还没有可选的原文/);
+      const record = { corpus_id: 'demo', ts: Date.now(), input: { query: '上次 <婚纱>' },
+        output: { scenes: [{ node_id: '1', title: '摄影棚', text: '原文', order: 1 },
+          { node_id: '2', title: '剧透', text: '后文', order: 3 }] } };
+      lc.runs = [record, { ...record, input: {query: '另一条'} },
+        { ...record, corpus_id: 'other', input: {query: '其他书库'} }];
+      const oldLimit = settings.maxOrder;
+      settings.maxOrder = 2;
+      await show();
+      assert.match(list.innerHTML, /上次 &lt;婚纱&gt;[\s\S]*摄影棚[\s\S]*另一条/);
+      assert.doesNotMatch(list.innerHTML, /剧透|其他书库/);
+      preview.open = true;
+      preview.ontoggle();
+      assert.equal(previewText.textContent, '原文');
+      input.checked = true;
+      input.onchange();
+      assert.deepEqual(updateCarry({ corpusId: 'demo' }).ids, ['1']);
+      input.checked = false;
+      input.onchange();
+      assert.deepEqual(updateCarry({ corpusId: 'demo' }).ids, []);
+      settings.maxOrder = oldLimit;
+      const pick = (nodeId, selected = true) => updateCarry({ corpusId: 'demo', nodeId, selected }).ids;
+      assert.ok(updateCarry({ corpusId: 'other', nodeId: '0001', selected: true }).error);
+      assert.deepEqual(pick('0001'), ['0001']);
+      pick('0002');
+      assert.deepEqual(pick('0002', false), ['0001']);
+      const msg = [userMsg('再读一次')];
+      await run(msg, 'quiet');
+      await run(msg);
+      const text = lc.prompts.at(-1).text;
+      assert.ok(text.includes('手选原文0001') && !text.includes('手选原文0002'));
+      assert.equal(text.split('[node:0001]').length, 2);
+      assert.deepEqual(pick(), []);
+      await run(msg, 'swipe');
+      assert.ok(!lc.prompts.at(-1).text.includes('手选原文'));
+      pick('0002');
+      await run(msg);
+      assert.ok(lc.prompts.at(-1).text.includes('手选原文0002') && lc.prompts.at(-1).text.includes('信号又来了'));
+      const savedSearch = lc.searchResult;
+      lc.searchResult = () => ({ skip: true, scenes: [], guide: '不应携带' });
+      pick('0002');
+      pick('0003');
+      await run(msg);
+      assert.match(lc.prompts.at(-1).text, /手选原文0002[\s\S]*手选原文0003/);
+      assert.ok(!lc.prompts.at(-1).text.includes('不应携带'));
+      pick('0003');
+      const savedOrder = settings.maxOrder;
+      settings.maxOrder = 1;
+      await run(msg);
+      assert.equal(lc.prompts.at(-1).text, '');
+      settings.maxOrder = 0;
+      lc.searchResult = () => { throw new Error('offline search failure'); };
+      pick('0003');
+      await run(msg);
+      assert.ok(lc.prompts.at(-1).text.includes('手选原文0003'));
+      lc.searchResult = () => ({ skip: true, scenes: [] });
+      settings.maxOrder = savedOrder;
+      pick('0002');
+      lc.context.chatId = 'different';
+      await run(msg);
+      assert.equal(lc.prompts.at(-1).text, '');
+      assert.deepEqual(pick(), []);
+      delete lc.context.chatId;
+      lc.searchResult = savedSearch;
+    }
 
     // 1b) Database recall in the real wrapper format: keep only "id(summary)" items, drop bare ids and <supplement>.
     await run([
