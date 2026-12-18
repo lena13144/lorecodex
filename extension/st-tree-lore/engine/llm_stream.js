@@ -92,7 +92,7 @@ export function resolveMaskedCustomHeaders(submitted, existing, sameBase = true)
     return out;
 }
 
-export async function postChatCompletion({ url, key, body, headers = null, stream = true, idleMs = 90000, totalMs = 60000, signal = null, onDelta = null }) {
+export async function postChatCompletion({ transport, url, key, body, headers = null, stream = true, idleMs = 90000, totalMs = 60000, signal = null, onDelta = null }) {
     const effectiveTotalMs = Number(totalMs) > 0 ? Number(totalMs) : 60000;
     const attemptOnce = async (useStream) => {
         const ctrl = new AbortController();
@@ -201,13 +201,16 @@ export async function postChatCompletion({ url, key, body, headers = null, strea
             }
         }
     };
-    if (!stream) return attemptOnce(false);
+    if (!stream || transport?.streamUnsupported) return attemptOnce(false);
     try {
         return await attemptOnce(true);
     } catch (err) {
         if (err && [400, 404, 415, 422].includes(err.status)) {
             // Some relays reject `stream` / `stream_options`; fall back to a plain request once.
-            return attemptOnce(false);
+            const result = await attemptOnce(false);
+            // Only remember a successful fallback within this Agent search.
+            if (transport) transport.streamUnsupported = true;
+            return result;
         }
         throw err;
     }

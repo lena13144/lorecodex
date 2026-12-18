@@ -169,10 +169,6 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const charLen = sc.chars || cleanText.length;
                 countedChars += charLen;
                 if (!customGrep) {
-                    const lines = cleanText
-                        .split(/\r?\n+/)
-                        .map((l) => l.trim())
-                        .filter(Boolean);
                     searchableScenes.push({
                         slot: searchableScenes.length,
                         node_id: sc.node_id,
@@ -188,7 +184,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         lowerTitle: `${arc.title || ''} ${sc.title || ''}`.toLowerCase(),
                         cleanText,
                         lowerText: cleanText.toLowerCase(),
-                        lines,
+                        lines: null,
                     });
                 }
             }
@@ -650,6 +646,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         // Context windows are display data. Only materialize the requested page.
         const hits = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
             const snippets = [];
+            sc.lines ??= sc.cleanText.split(/\r?\n+/).map(line => line.trim()).filter(Boolean);
             for (let i = 0; i < sc.lines.length; i++) {
                 const low = sc.lines[i].toLowerCase();
                 if (flatAliases.some((a) => low.includes(a))) {
@@ -678,7 +675,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
     }
 
-    async function callChat({ timing, base, key, model, messages, tools, maxAttempts = 2, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, customHeaders = null, onDelta = null, signal = null }) {
+    async function callChat({ timing, transport, base, key, model, messages, tools, maxAttempts = 2, toolChoice = 'auto', maxTokens, temperature, reasoningEffort, stream = true, customHeaders = null, onDelta = null, signal = null }) {
         const cleanBase = String(base || '')
             .trim()
             .replace(/\/+$/, '')
@@ -708,7 +705,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             if (signal?.aborted) throw new Error('检索请求已中止');
             try {
                 request.retries = attempt;
-                const response = await postChatCompletion({ url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta: trackDelta });
+                const response = await postChatCompletion({ transport, url: `${cleanBase}/chat/completions`, key, body, headers: customHeaders, stream: stream !== false, idleMs: 90000, totalMs: 45000, signal, onDelta: trackDelta });
                 request.ms = Math.round(performance.now() - started);
                 const usage = response?.usage;
                 const cached = usage?.prompt_tokens_details?.cached_tokens ?? usage?.prompt_cache_hit_tokens;
@@ -1930,6 +1927,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         }
         const turnLimit = maxTurns;
         const turnTools = tools;
+        const transport = {};
         const messages = [
             { role: 'system', content: sysPrompt },
             { role: 'user', content: userPromptText },
@@ -2332,7 +2330,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             }
             const tReq = Date.now();
             const resp = await callChat({
-                timing,
+                timing, transport,
                 base: apiCfg.chatBase,
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',
@@ -2420,7 +2418,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             });
             const tFinal = Date.now();
             const finalResp = await callChat({
-                timing,
+                timing, transport,
                 base: apiCfg.chatBase,
                 key: apiCfg.chatKey,
                 model: apiCfg.chatModel || 'deepseek-chat',

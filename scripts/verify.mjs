@@ -1746,6 +1746,26 @@ async function testMcpAndBrowserEngine() {
     corpusId: 'demo-local',
   });
   const localAgent = browserMod.createBrowserTreeAgent(importedPack);
+  {
+    const { createLinkLookup } = await import('../extension/st-tree-lore/engine/loresense/worldbook_adapter.js');
+    const cache = {};
+    const src = { id: 's', content: 'Alpha Bravo' };
+    const targets = [{ id: 'a', title: 'Alpha' }, { id: 'b', title: 'Bravo' }];
+    const lookup = () => createLinkLookup(targets, cache)(src, src.id);
+    const first = lookup();
+    assert.deepStrictEqual(first.map(e => e.targetId), ['a', 'b']);
+    assert.strictEqual(lookup(), first, 'reuse matches for unchanged input');
+    targets.reverse();
+    assert.deepStrictEqual(lookup().map(e => e.targetId), ['b', 'a']);
+    targets[0].disabled = true;
+    assert.deepStrictEqual(lookup().map(e => e.targetId), ['a']);
+    src.content = 'Charlie';
+    assert.deepStrictEqual(lookup(), []);
+    targets[1].keys = ['Charlie'];
+    assert.strictEqual(lookup()[0].matchedTerm, 'Charlie');
+    src.preventRecursion = true;
+    assert.deepStrictEqual(lookup(), []);
+  }
   const localGrep = localAgent.grepScenes('Zero-7');
   assert(localGrep.total >= 2, 'In-Browser engine must expand Zero-7 alias and hit Ch.1 & Ch.4');
   const localCameo = localAgent.grepScenes('卡伦');
@@ -2367,7 +2387,10 @@ async function testMcpAndBrowserEngine() {
       const fbOut = await localAgent.search(q, apiCfg);
       rejectStream = false;
       assert.deepStrictEqual(fbOut.scenes.map((x) => String(x.node_id)), [sceneId], 'stream rejected with HTTP 400 must fall back to a plain request');
-      assert.deepStrictEqual(seen.map((x) => x.stream), [true, false, true, false], 'each round tries stream first, then falls back');
+      assert.deepStrictEqual(seen.map((x) => x.stream), [true, false, false], 'reuse successful plain fallback for this search');
+      seen.length = 0;
+      await localAgent.search(q, apiCfg);
+      assert(seen.length >= 2 && seen.every(x => x.stream), 'a new search must retry streaming');
 
       let stallErr = null;
       const tStall = Date.now();

@@ -66,6 +66,23 @@ function renderWaterfall(out) {
   </div>`;
 }
 
+function renderTimings(timing) {
+  if (!timing) return '';
+  const summary = [];
+  if (timing.bm25_build_ms != null) summary.push(`建立词法索引 ${Number(timing.bm25_build_ms)} ms`);
+  if (timing.grep_count) summary.push(`全文查找 ${Number(timing.grep_count)} 次，共 ${Math.round(timing.grep_ms)} ms`);
+  const calls = Array.isArray(timing.chat) ? timing.chat : [];
+  for (const [i, req] of calls.entries()) {
+    const row = [`检索模型请求 ${i + 1} · ${Number(req.ms)} ms`];
+    if (req.first_delta_ms != null) row.push(`首个输出 ${Number(req.first_delta_ms)} ms`);
+    if (req.retries) row.push(`重试 ${Number(req.retries)} 次，等待 ${Number(req.backoff_ms)} ms`);
+    if (req.cached_tokens != null) row.push(`命中缓存 ${Number(req.cached_tokens)} tokens`);
+    summary.push(row.join(' · '));
+  }
+  return summary.length ? `<details class="raw-block"><summary>检索耗时明细</summary>
+    <div>${summary.join('</div><div>')}</div></details>` : '';
+}
+
 export function renderTrace(out) {
   const box = $('#traceBody');
   if (!out) {
@@ -102,6 +119,7 @@ export function renderTrace(out) {
         ${Number(out.took_ms) || 0} ms · ${Number(out.turns) || 0} 轮 · tokens ${Number(out.usage?.prompt) || 0}+${Number(out.usage?.completion) || 0}
       </div>
       ${lmRow}
+      ${renderTimings(out.timing)}
       ${!out.skip ? `<button type="button" class="btn-seal btn-sm mobile-only-inline trace-open-dossier" style="margin-top:7px;">查看检索结果与导读 →</button>` : ''}
     </div>
   `;
@@ -170,7 +188,7 @@ export function renderTrace(out) {
         <div class="tool-row">
           <div class="tool-head">
             <span class="tool-name">${esc(c.name)}</span>
-            <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;">${Number(c.result_chars) || 0} 字</span>
+            <span style="font-size:var(--text-meta);color:var(--ink-muted);font-variant-numeric:tabular-nums;">${c.ms != null ? Number(c.ms) + ' ms · ' : ''}${Number(c.result_chars) || 0} 字</span>
           </div>
           <div class="tool-args">${esc(JSON.stringify(c.args))}</div>
           <div class="tool-outcome">${esc(c.summary)}</div>

@@ -105,7 +105,10 @@ let decisionKeyRot = 0;
 const decisionKeyCooldownUntil = new Map();
 const decisionSchemaCache = new Map(); // url -> 'state' | 'input'
 
+let linkCache = {};
+
 export function clearSwipeCache() {
+    linkCache = {};
     swipeCache.clear();
     decisionKeyCooldownUntil.clear();
     decisionSchemaCache.clear();
@@ -768,7 +771,9 @@ export async function runSemanticWorldbookSearch({
         const seedIds = (Number.isFinite(linkMaxSeeds) ? sortedSeeds.slice(0, linkMaxSeeds) : sortedSeeds)
             .map((c) => c.id);
 
-        const lookup = seedIds.length ? createLinkLookup(eligibleEntries) : null;
+        const chatId = runtimeState?.chatId || context.chatId || 'default';
+        if (linkCache.chatId !== chatId) linkCache = { chatId };
+        const lookup = seedIds.length ? createLinkLookup(eligibleEntries, linkCache) : null;
         let frontier = seedIds;
         const visited = new Set(seedIds);
 

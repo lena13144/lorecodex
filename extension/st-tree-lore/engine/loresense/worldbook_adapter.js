@@ -639,7 +639,7 @@ export function matchEntryLexical(entry, scanText, options = {}) {
 const linkId = (entry, idx) => String(entry?.id ?? entry?.uid ?? idx);
 
 // Prepare targets once per turn. Only entries reached by diffusion need outgoing edges.
-export function createLinkLookup(entries) {
+export function createLinkLookup(entries, cache = null) {
     const targets = entries
         .map((entry, idx) => ({ entry, id: linkId(entry, idx) }))
         .filter(({ entry }) => entry && !entry.disabled && !entry.disable && !entry.excludeRecursion)
@@ -663,9 +663,21 @@ export function createLinkLookup(entries) {
         })
         .filter((t) => t.terms.length > 0);
 
+    // Only cache source-to-target matches. Eligibility and target order can change every turn.
+    if (cache) {
+        const signature = JSON.stringify(targets);
+        if (cache.signature !== signature) {
+            cache.signature = signature;
+            cache.rows = new Map();
+        }
+    }
+    const rows = cache?.rows;
     return (src, srcId) => {
         if (!src || src.disabled || src.disable || src.preventRecursion) return [];
-        const contentLower = String(src.content || '').toLowerCase();
+        const content = String(src.content || '');
+        const hit = rows?.get(srcId);
+        if (hit?.content === content) return hit.edges;
+        const contentLower = content.toLowerCase();
         if (!contentLower) return [];
 
         const edges = [];
@@ -687,6 +699,10 @@ export function createLinkLookup(entries) {
             }
         }
         edges.sort((a, b) => b.weight - a.weight);
+        if (rows && content.length <= 65536 && edges.length <= 256) {
+            if (!rows.has(srcId) && rows.size >= 256) rows.delete(rows.keys().next().value);
+            rows.set(srcId, { content, edges });
+        }
         return edges;
     };
 }

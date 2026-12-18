@@ -408,7 +408,7 @@ function estimateStCacheEntryBytes(entry) {
     }
 }
 
-async function stHotCacheGet(cid) {
+async function stHotCacheGet(cid, retain = true) {
     const mem = stHotCacheMem.get(cid);
     if (mem) {
         mem.lastAccessAt = Date.now();
@@ -426,7 +426,7 @@ async function stHotCacheGet(cid) {
         });
         if (row) {
             row.lastAccessAt = Date.now();
-            stHotCacheMem.set(cid, row);
+            if (retain) stHotCacheMem.set(cid, row);
         }
         return row;
     } catch (_) {
@@ -626,7 +626,7 @@ export async function probeStFilesStorage() {
     }
 }
 
-async function stFilesListCorpora() {
+async function stFilesListCorpora(metadataOnly) {
     const manifest = await stReadManifest();
     const entries = Object.entries(manifest.corpora);
     if (!entries.length) return [];
@@ -636,7 +636,7 @@ async function stFilesListCorpora() {
             try {
                 const metaPath = sanitizeStFilePath(info.metaPath, `${ST_FILES_PREFIX}meta__${cid}.json`);
                 const remoteUpdatedAt = String(info.updatedAt || '');
-                const cached = await stHotCacheGet(cid);
+                const cached = await stHotCacheGet(cid, !metadataOnly);
                 if (cached?.meta && remoteUpdatedAt && cached.updatedAt === remoteUpdatedAt && cached.metaPath === metaPath) {
                     return cached.meta;
                 }
@@ -1180,9 +1180,9 @@ export async function idbListRuns(corpusId = '') {
     return corpusId ? runs.filter((r) => r.corpus_id === corpusId) : runs;
 }
 
-export async function idbListCorpora() {
+export async function idbListCorpora({ metadataOnly = false } = {}) {
     if (browserStorageMode === 'st-files') {
-        return stFilesListCorpora();
+        return stFilesListCorpora(metadataOnly);
     }
     const db = await openIdb();
     return new Promise((resolve, reject) => {

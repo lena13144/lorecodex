@@ -56,7 +56,7 @@ async function getBrowserEngine() {
 
 async function ensureLocalDemoSeeded(be) {
   if (localRowsCache) return localRowsCache;
-  const rows = await be.idbListCorpora();
+  const rows = await be.idbListCorpora({ metadataOnly: true });
   const seedKey = getDemoSeededKey();
   if (rows.length > 0) {
     if (typeof be.idbSetMeta === 'function') {
@@ -86,14 +86,14 @@ async function ensureLocalDemoSeeded(be) {
       if (typeof be.idbSetMeta === 'function') {
         await be.idbSetMeta(seedKey, true);
       }
-      localRowsCache = await be.idbListCorpora();
+      localRowsCache = await be.idbListCorpora({ metadataOnly: true });
       return localRowsCache;
     }
   } catch (_) {}
   return rows;
 }
 
-async function getLocalAgentAndPack(corpusId) {
+async function getLocalAgentAndPack(corpusId, { indexOnly = false } = {}) {
   const be = await getBrowserEngine();
   const rows = await ensureLocalDemoSeeded(be);
   const cid = String(corpusId || '').trim();
@@ -106,6 +106,10 @@ async function getLocalAgentAndPack(corpusId) {
   const cached = localAgentsCache.get(cacheKey);
   if (cached) {
     return { be, pack: cached.pack, agent: cached.agent, rows };
+  }
+  // Older packs need the text to compute total_chars. Never cache a partial agent as a full reader.
+  if (indexOnly && meta.indexData?.stats?.total_chars) {
+    return { be, pack: meta, agent: be.createBrowserTreeAgent(meta), rows };
   }
   const fullPack = typeof be.idbGetCorpus === 'function' ? await be.idbGetCorpus(meta.id) : null;
   const pack = fullPack || meta;
@@ -254,7 +258,7 @@ export async function fetchCorpusDetail(id) {
   if (!forceLocalMode) {
     return reqJson(`/corpora/${encodeURIComponent(id)}`);
   }
-  const { pack, agent } = await getLocalAgentAndPack(id);
+  const { pack, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   return {
     id: pack.id,
     name: pack.config?.name || pack.id,
@@ -301,7 +305,7 @@ export async function fetchLibrarianMemory(id, maxOrder = null) {
     const mo = maxOrder !== null && maxOrder !== undefined && maxOrder !== '' ? `?maxOrder=${encodeURIComponent(maxOrder)}` : '';
     return reqJson(`/corpora/${encodeURIComponent(id)}/memory${mo}`);
   }
-  const { be, agent } = await getLocalAgentAndPack(id);
+  const { be, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   const rawNotes = typeof be.idbGetLibrarianMemory === 'function' ? await be.idbGetLibrarianMemory(id) : [];
   const effectiveMaxOrder = agent.resolveMaxOrder ? agent.resolveMaxOrder(maxOrder) : null;
   const notes = typeof be.filterLibrarianNotesInBrowser === 'function'
@@ -319,7 +323,7 @@ export async function updateLibrarianMemory(id, payload, maxOrder = null) {
       body: JSON.stringify(payload || {}),
     });
   }
-  const { be, agent } = await getLocalAgentAndPack(id);
+  const { be, agent } = await getLocalAgentAndPack(id, { indexOnly: true });
   if (typeof be.idbUpdateLibrarianMemory !== 'function') {
     throw new Error('当前浏览器引擎不支持管理员笔记');
   }
@@ -335,7 +339,7 @@ export async function fetchTreeIndex(corpusId, maxOrder = 0) {
   if (!forceLocalMode) {
     return reqJson(`/tree-index?corpus=${encodeURIComponent(corpusId)}&maxOrder=${maxOrder}`);
   }
-  const { agent } = await getLocalAgentAndPack(corpusId);
+  const { agent } = await getLocalAgentAndPack(corpusId, { indexOnly: true });
   return agent.getTreeIndex({ maxOrder });
 }
 
