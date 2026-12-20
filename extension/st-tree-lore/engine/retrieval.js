@@ -1125,6 +1125,7 @@ export async function runDecisionPoolSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        extraSceneIds = [],
         retrievalLimits = null,
         skipArcPrefilter = false,
         limit = 10,
@@ -1351,6 +1352,24 @@ export async function runDecisionPoolSearch(
         }
     }
 
+    // 3. Additive-only character-inferred rescue: fill only remaining Shot 2 slots after Shot 1 picks.
+    for (const rawId of Array.isArray(extraSceneIds) ? extraSceneIds : []) {
+        if (Number.isFinite(totalShot2Budget) && candMap.size >= totalShot2Budget) break;
+        const nid = String(rawId || '').trim();
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepNote: '',
+            grepMeta: null,
+            sources: ['decision'],
+            prio: 30,
+        });
+    }
+
     const candidates = Number.isFinite(totalShot2Budget) ? [...candMap.values()].slice(0, totalShot2Budget) : [...candMap.values()];
     if (!candidates.length) {
         return { took_ms: Date.now() - t0, candidates: [], vectorStatus: decisionModel || DEFAULT_DECISION_MODEL, rerankStatus: 'off', bm25Hits: 0, grepHits: grepHits.length, inputTokens: totalTokens };
@@ -1461,6 +1480,7 @@ export async function runChunkedRerankSearch(
         aliases = [],
         grepHits = [],
         bm25Hits = [],
+        extraSceneIds = [],
         retrievalLimits = null,
         chunkSize = 30,
         limit = 10,
@@ -1593,6 +1613,22 @@ export async function runChunkedRerankSearch(
                 }
             }
         }
+    }
+
+    // Additive-only character-inferred rescue: fill only remaining Shot 2 slots after Shot 1 picks.
+    for (const rawId of Array.isArray(extraSceneIds) ? extraSceneIds : []) {
+        if (Number.isFinite(totalBudget) && candMap.size >= totalBudget) break;
+        const nid = String(rawId || '').trim();
+        const found = sceneLookup.get(nid);
+        if (!found || candMap.has(nid)) continue;
+        candMap.set(nid, {
+            node_id: nid,
+            arc: found.arc,
+            sc: found.sc,
+            text: buildSceneObiText(found.arc, found.sc),
+            grepMeta: null,
+            sources: ['rerank'],
+        });
     }
 
     const candidates = Number.isFinite(totalBudget) ? [...candMap.values()].slice(0, totalBudget) : [...candMap.values()];
@@ -1878,7 +1914,9 @@ export function buildCharacterTimeline(
         return lines.join('\n');
     };
 
-    let text = renderScenes(Number.isFinite(effectiveMaxChars) ? 60 : Infinity);
+    let text = renderScenes(Infinity);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(160);
+    if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(60);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(28);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderScenes(0);
     if (Number.isFinite(effectiveMaxChars) && text.length > effectiveMaxChars) text = renderArcSummary();

@@ -125,10 +125,11 @@ export function buildAgentTools({
             type: 'function',
             function: {
                 name: 'grep_scenes',
-                description: '全库正文毫秒级精确扫描（自动展开别名、发现客串/原句/冷门词条；多词空格分隔优先同幕共现）。',
+                description: '查证原句用 literal，查正文全词同幕用 strict。默认 discover 展开别名、检索标题与正文，无全词同幕时返回部分命中，仅供发现线索。',
                 parameters: {
                     type: 'object',
                     properties: {
+                        match_mode: { type: 'string', enum: ['discover', 'strict', 'literal'], description: 'strict 按空白或逗号、顿号分词，literal 保留整句标点和内部空格；两者不扩别名、不放宽。' },
                         query: { type: 'string', description: '人名/别名、原句或空格分隔的共现词' },
                         category: { type: 'string', description: `可选分类：${catDesc}` },
                         tone: { type: 'string', description: `可选氛围：${toneDesc}` },

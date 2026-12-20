@@ -295,6 +295,7 @@ const MCP_TOOLS = [
       type: 'object',
       properties: {
         corpus: { type: 'string', description: 'Corpus ID (omit to use default corpus)' },
+        match_mode: { type: 'string', enum: ['discover', 'strict', 'literal'], description: 'discover (default): aliases, titles and partial fallback. strict: all terms in one body. literal: entire phrase in body. Neither strict nor literal expands aliases or falls back.' },
         query: {
           type: 'string',
           description: 'Search query: character name/alias, exact quote, or space-separated co-occurring keywords',
@@ -714,6 +715,7 @@ async function handleToolCall(name, args = {}) {
     const limit = Math.min(Math.max(Number(args.limit) || 24, 1), 100);
     const offset = Math.max(0, Math.floor(Number(args.offset) || 0));
     const res = agent.grepScenes(String(args.query || ''), {
+      match_mode: args.match_mode,
       limit,
       offset,
       sort_by: args.sort_by || 'relevance',
@@ -721,18 +723,18 @@ async function handleToolCall(name, args = {}) {
       tone: args.tone || '',
       maxOrder: args.max_order,
     });
+    const mode = res.fallback ? 'discover: no full co-occurrence, partial matches only' : res.match_mode;
     if (!res.hits.length) {
-      return `[${cid}] Full-text grep (${res.took_ms}ms): 0 hits for "${args.query}"`;
+      if (res.total) return `[${cid}] ${mode}: offset ${offset} exceeds ${res.total} hits`;
+      return `[${cid}] Full-text grep (${mode}, ${res.took_ms}ms): 0 hits for "${args.query}"`;
     }
     const pageNote = res.has_more ? ` | showing ${offset + 1}-${offset + res.hits.length}, next_offset=${res.next_offset}` : '';
     const sortNote = res.sort_by && res.sort_by !== 'relevance' ? ` | sort=${res.sort_by}` : '';
-    const head = `[${cid}] Full-text grep (${res.took_ms}ms${sortNote}): ${res.total} scenes matched (${res.cameo_count} cameo scenes)${pageNote}${
-      !res.all_matched ? ' [partial token match]' : ''
-    }`;
+    const head = `[${cid}] Full-text grep (${mode}, ${res.took_ms}ms${sortNote}): ${res.total} scenes matched${pageNote}`;
     const rows = res.hits.map(
       (h) =>
         `- [node_id=${h.node_id} | arc_id=${h.arc_id}${h.order != null ? ` | order=${h.order}` : ''}] ${h.arc_title} · 《${h.title}》${
-          h.cameo ? ' [CAMEO]' : ''
+          res.fallback ? ` [matched: ${h.matched_groups.join(', ')} | missing: ${h.missing_groups.join(', ')}]` : ''
         } (${h.match_count} matches, ${h.chars} chars)\n  snippet: ${h.snippet}`
     );
     return [head, ...rows].join('\n');

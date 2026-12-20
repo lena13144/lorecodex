@@ -376,7 +376,7 @@ export async function fetchSceneText(corpusId, nodeId, maxOrder = 0) {
   return sc;
 }
 
-export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone = '', maxOrder = 0 }) {
+export async function fetchGrep(corpusId, { q, match_mode = 'discover', limit = 40, category = '', tone = '', maxOrder = 0 }) {
   if (!forceLocalMode) {
     const params = new URLSearchParams({
       corpus: corpusId,
@@ -386,10 +386,12 @@ export async function fetchGrep(corpusId, { q, limit = 40, category = '', tone =
     if (category && category !== '全部') params.set('category', category);
     if (tone && tone !== '全部') params.set('tone', tone);
     params.set('maxOrder', String(maxOrder));
+    params.set('match_mode', match_mode);
     return reqJson(`/tree-grep?${params.toString()}`);
   }
   const { agent } = await getLocalAgentAndPack(corpusId);
   return agent.grepScenes(q || '', {
+    match_mode,
     limit,
     category: category && category !== '全部' ? category : '',
     tone: tone && tone !== '全部' ? tone : '',

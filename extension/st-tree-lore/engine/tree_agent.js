@@ -43,6 +43,99 @@ function cleanRecentMessageText(raw) {
         .trim();
 }
 
+// Extract complete evidence sentence(s) from overly long unwrapped lines without mid-sentence slicing.
+function pickEvidenceLine(line, terms, regexes = []) {
+    if (!line || line.length <= 320) return line;
+    const sents = line.match(/[^。！？!?；;\n]+[。！？!?；;…]*[”’"」』）\)]*/g) || [line];
+    const isHit = (s) => {
+        const low = s.toLowerCase();
+        if (terms.some((t) => low.includes(t))) return true;
+        return regexes.some((re) => { re.lastIndex = 0; return re.test(s); });
+    };
+    let hitIdx = sents.findIndex(isHit);
+    if (hitIdx < 0) return sents[0].length <= 320 ? sents[0] : sents[0].slice(0, 320) + '…';
+    let out = sents[hitIdx].trim();
+    if (out.length > 480) {
+        const low = out.toLowerCase();
+        let pos = -1;
+        for (const t of terms) {
+            const p = low.indexOf(t);
+            if (p >= 0 && (pos < 0 || p < pos)) pos = p;
+        }
+        const start = Math.max(0, (pos >= 0 ? pos : 0) - 180);
+        const end = Math.min(out.length, start + 420);
+        return (start > 0 ? '…' : '') + out.slice(start, end) + (end < out.length ? '…' : '');
+    }
+    if (hitIdx > 0 && (sents[hitIdx - 1].trim().length + out.length) <= 420) out = sents[hitIdx - 1].trim() + out;
+    if (hitIdx + 1 < sents.length && (out.length + sents[hitIdx + 1].trim().length) <= 420) out = out + sents[hitIdx + 1].trim();
+    return out;
+}
+
+function fitPageSnippets(hits, flatAliases, activeRegexes = [], pageBudget = 10000) {
+    const total = hits.reduce((s, h) => s + (h.snippet ? h.snippet.length : 0), 0);
+    if (total <= pageBudget) return hits;
+    const perHit = Math.max(180, Math.floor(pageBudget / Math.max(1, hits.length)));
+    return hits.map((h) => {
+        const snip = String(h.snippet || '');
+        if (snip.length <= perHit) return h;
+        const parts = snip.split(/\s*…\s*|\s+\/\s+/).filter(Boolean);
+        const hitPart = parts.find((p) => {
+            const low = p.toLowerCase();
+            return flatAliases.some((t) => low.includes(t)) || activeRegexes.some((re) => { re.lastIndex = 0; return re.test(p); });
+        }) || parts[0] || snip;
+        const trimmed = pickEvidenceLine(hitPart, flatAliases, activeRegexes);
+        return { ...h, snippet: trimmed.length <= perHit ? trimmed : trimmed.slice(0, perHit) + '…' };
+    });
+}
+
+// Prefer complete lines covering more distinct query groups; fall back to two distinct-group windows if separated.
+function focusedSnippet(lines, groups, original) {
+    const unique = [...new Map(groups.map(g => [JSON.stringify(g.terms), g])).values()].slice(0, 30);
+    if (unique.length < 2) return original;
+    const allTerms = [...new Set(unique.flatMap((g) => g.terms))];
+    const hitMask = text => {
+        const low = text.toLowerCase();
+        let mask = 0;
+        for (let k = 0; k < unique.length; k++) {
+            if (unique[k].terms.some(t => low.includes(t))) mask |= (1 << k);
+        }
+        return mask;
+    };
+    const popcount = m => { let c = 0; while (m) { m &= m - 1; c++; } return c; };
+    let best = original, count = 1, center = 0;
+    const firstByGroup = new Map();
+    for (let i = 0; i < lines.length; i++) {
+        const lineMask = hitMask(lines[i]);
+        if (!lineMask) continue;
+        for (let k = 0; k < unique.length; k++) {
+            if ((lineMask & (1 << k)) && !firstByGroup.has(k)) firstByGroup.set(k, i);
+        }
+        const direct = popcount(lineMask);
+        const window = lines.slice(Math.max(0, i - 1), i + 2).map((l) => pickEvidenceLine(l, allTerms)).join(' / ');
+        const n = popcount(hitMask(window));
+        if (n > count || (n === count && n > 1 && direct > center)) {
+            best = window;
+            count = n;
+            center = direct;
+        }
+    }
+    if (count > 1) return best;
+    const chosen = [...new Set([...firstByGroup.values()].sort((a, b) => a - b))].slice(0, 2);
+    if (chosen.length >= 2) {
+        const used = new Set();
+        const parts = [];
+        for (const idx of chosen) {
+            const win = [];
+            for (let j = Math.max(0, idx - 1); j <= Math.min(lines.length - 1, idx + 1); j++) {
+                if (!used.has(j)) { win.push(pickEvidenceLine(lines[j], allTerms)); used.add(j); }
+            }
+            if (win.length) parts.push(win.join(' / '));
+        }
+        if (parts.length) return parts.join(' … ');
+    }
+    return best;
+}
+
 export function createBrowserTreeAgent(pack) {
     return createTreeAgentCore(pack);
 }
@@ -510,13 +603,13 @@ export function createTreeAgentCore(pack, adapters = {}) {
         return { terms, counts };
     }
 
-    function groupOccurrences(sc, { terms, counts }) {
+    function groupOccurrences(sc, { terms, counts, bodyOnly }) {
         const saved = counts?.[sc.slot];
         if (saved) return saved - 1;
         let count = 0;
         for (const term of terms) {
             let idx = sc.lowerText.indexOf(term);
-            if (idx < 0 && sc.lowerTitle.includes(term)) count++;
+            if (!bodyOnly && idx < 0 && sc.lowerTitle.includes(term)) count++;
             while (idx >= 0) {
                 count++;
                 idx = sc.lowerText.indexOf(term, idx + term.length);
@@ -527,7 +620,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
     }
 
     function timedGrep(timing, query, options) {
-        const result = grepScenes(query, options);
+        const result = grepScenes(query, { focusSnippet: false, ...options });
         if (timing) {
             timing.grep_count++;
             timing.grep_ms += result.took_ms || 0;
@@ -550,12 +643,14 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const toneFilter = String(normalizedOpts.tone || '').trim().toLowerCase();
         const t0 = performance.now();
         const q = String(rawQuery || '').trim();
-        if (!q) {
-            return { took_ms: 0, total: 0, cameo_count: 0, all_matched: false, sort_by: sortBy, offset, has_more: false, next_offset: null, buckets: [], hits: [] };
+        const mode = ['strict', 'literal'].includes(normalizedOpts.match_mode) ? normalizedOpts.match_mode : 'discover';
+        const tokens = mode === 'literal' && q ? [q] : q.split(/[\s,，、]+/).filter(Boolean);
+        if (!tokens.length) {
+            return { took_ms: 0, total: 0, cameo_count: 0, all_matched: false, match_mode: mode, fallback: false, sort_by: sortBy, offset, has_more: false, next_offset: null, buckets: [], hits: [] };
         }
 
-        const tokens = q.split(/[\s,，、]+/).map((x) => x.trim()).filter(Boolean);
-        const groups = tokens.map(prepareGroup);
+        const groups = mode === 'discover' ? tokens.map(prepareGroup)
+            : tokens.map(t => ({ terms: [t.toLowerCase()], bodyOnly: true }));
         const flatAliases = [...new Set(groups.flatMap(g => g.terms))];
 
         const eligible = searchableScenes.filter((sc) => {
@@ -578,7 +673,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     totalOccurrences += grpCount;
                 }
             }
-            if (groupsHit < groups.length && (!groupsHit || exact.length)) continue;
+            if (groupsHit < groups.length && (!groupsHit || exact.length || mode !== 'discover')) continue;
             const cameo = !flatAliases.some((a) => sc.metaHay.includes(a));
             (groupsHit === groups.length ? exact : partial).push({
                 sc,
@@ -596,7 +691,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 cameo,
             });
         }
-        const allMatched = exact.length > 0 || groups.length <= 1;
+        const allMatched = exact.length > 0;
         const pool = allMatched ? exact : partial;
         pool.sort((a, b) => Number(b.cameo) - Number(a.cameo) || b.groups_hit - a.groups_hit || b.match_count - a.match_count);
         const numeric = pool.filter((h) => h.order !== null && h.order !== undefined && Number.isFinite(Number(h.order)));
@@ -644,19 +739,27 @@ export function createTreeAgentCore(pack, adapters = {}) {
             ordered = [...pool].sort((a, b) => (arcFreq.get(a.arc_id) || 0) - (arcFreq.get(b.arc_id) || 0) || a.match_count - b.match_count || b.groups_hit - a.groups_hit);
         }
         // Context windows are display data. Only materialize the requested page.
-        const hits = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
+        const rawHits = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
             const snippets = [];
             sc.lines ??= sc.cleanText.split(/\r?\n+/).map(line => line.trim()).filter(Boolean);
             for (let i = 0; i < sc.lines.length; i++) {
                 const low = sc.lines[i].toLowerCase();
                 if (flatAliases.some((a) => low.includes(a))) {
-                    const win = sc.lines.slice(Math.max(0, i - 1), Math.min(sc.lines.length, i + 2));
+                    const win = sc.lines.slice(Math.max(0, i - 1), Math.min(sc.lines.length, i + 2))
+                        .map((l) => pickEvidenceLine(l, flatAliases));
                     snippets.push(win.join(' / '));
                     if (snippets.length >= 2) break;
                 }
             }
-            return { ...hit, snippet: snippets.join(' … ').slice(0, 260) };
+            const present = allMatched ? null : groups.map(g => groupOccurrences(sc, g) > 0);
+            const matched_groups = tokens.filter((_, i) => !present || present[i]);
+            const missing_groups = tokens.filter((_, i) => present && !present[i]);
+            const original = snippets.join(' … ');
+            const snippet = normalizedOpts.focusSnippet !== false && hit.groups_hit > 1
+                ? focusedSnippet(sc.lines, groups, original) : original;
+            return { ...hit, matched_groups, missing_groups, snippet };
         });
+        const hits = fitPageSnippets(rawHits, flatAliases);
         const hasMore = offset + hits.length < ordered.length;
         const nextOffset = hasMore ? offset + hits.length : null;
         const buckets = rawBuckets.filter((b) => b.items.length > 0).map((b) => ({ min_order: b.min_order, max_order: b.max_order, count: b.items.length }));
@@ -666,6 +769,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             total: pool.length,
             cameo_count: cameos.length,
             all_matched: allMatched,
+            match_mode: mode, fallback: !allMatched && pool.length > 0,
             sort_by: sortBy,
             offset,
             has_more: hasMore,
@@ -1369,6 +1473,50 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 charPruneInfo = { names: pruned.names, mode: pruned.mode, matchedArcs: pruned.matchedCount, totalArcs: pruned.totalArcs };
             }
         }
+        // Additive-only rescue: when caller omitted characters/arc_ids, infer high-confidence named characters
+        // (alias-defined or appearing across >=2 arcs, <=300 scenes) and merge their scenes into Shot 2 without pruning Shot 1.
+        const extraSceneIds = [];
+        if (!reqChars.length && !requestedArcSet && scopedArcs.length) {
+            const aliasNames = new Set();
+            for (const grp of corpusConfig.aliases || []) {
+                for (const a of Array.isArray(grp) ? grp : []) { const s = String(a || '').trim(); if (s.length >= 2) aliasNames.add(s); }
+            }
+            const arcCharFreq = new Map();
+            for (const { arc } of scopedArcs) {
+                for (const c of new Set((arc?.characters || []).map((x) => String(x || '').trim()).filter((s) => s.length >= 2))) {
+                    arcCharFreq.set(c, (arcCharFreq.get(c) || 0) + 1);
+                }
+            }
+            const knownNames = new Set(aliasNames);
+            for (const [name, freq] of arcCharFreq.entries()) {
+                if (freq >= 2) knownNames.add(name);
+            }
+            const qLow = q.toLowerCase();
+            const hits = [];
+            for (const name of knownNames) {
+                if (/^[a-z0-9_-]+$/i.test(name)) {
+                    const esc = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+                    if (new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'i').test(q)) hits.push(name);
+                } else if (qLow.includes(name.toLowerCase())) {
+                    hits.push(name);
+                }
+            }
+            const dedup = hits.sort((a, b) => b.length - a.length).filter((n, _, arr) => !arr.some((o) => o !== n && o.includes(n)));
+            const seenExtra = new Set();
+            for (const name of dedup) {
+                const p = filterArcsByCharacters(scopedArcs, [name], corpusConfig.aliases || []);
+                const scCount = p.matchedArcs.reduce((acc, a) => acc + (a.scenes || []).length, 0);
+                if (scCount > 0 && scCount <= 300) {
+                    for (const { scenes } of p.matchedArcs) {
+                        for (const sc of scenes || []) {
+                            const nid = String(sc.node_id || '').trim();
+                            if (nid && !seenExtra.has(nid)) { seenExtra.add(nid); extraSceneIds.push(nid); }
+                        }
+                    }
+                    if (extraSceneIds.length >= 300) break;
+                }
+            }
+        }
         const effectiveArcs = scopedArcs.length ? scopedArcs : visibleArcs;
         const isArcScoped = Boolean((requestedArcSet || charPruneInfo) && scopedArcs.length);
 
@@ -1426,6 +1574,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
                         skipArcPrefilter: isArcScoped || obiPool.length <= 500,
                         limit: cap,
@@ -1457,6 +1606,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         aliases: corpusConfig.aliases || [],
                         grepHits: fastGrepHits,
                         bm25Hits: fastBm25Hits,
+                        extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
                         limit: cap,
                         signal,
@@ -1937,6 +2087,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const trace = [];
         const steps = [];
         const listedArcsSet = new Set();
+        const seenTimelineKeys = new Set();
         const expandedArcsSet = new Set();
         const readNodesSet = new Set(excerpts.keys());
         let promptTokens = 0;
@@ -2167,15 +2318,16 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const sortBy = String(args?.sort_by || 'relevance').trim().toLowerCase();
                 const offset = Math.max(0, Math.floor(Number(args?.offset) || 0));
                 const limit = args?.limit ? Math.min(Math.max(Number(args.limit) || 20, 1), 100) : 20;
-                const res = timedGrep(timing, args?.query || '', { limit, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
+                const res = timedGrep(timing, args?.query || '', { match_mode: args?.match_mode, focusSnippet: true, limit, offset, sort_by: sortBy, maxOrder, category: args?.category, tone: args?.tone });
+                const mode = res.fallback ? 'discover · 无全词同幕，以下仅部分匹配' : res.match_mode;
                 const nodeIds = res.hits.map((h) => h.node_id);
                 const arcIds = [...new Set(res.hits.map((h) => h.arc_id))];
                 arcIds.forEach((id) => listedArcsSet.add(id));
                 let text;
                 if (!res.total) {
-                    text = `[全文扫描 ${res.took_ms}ms] 零命中`;
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms] 零命中`;
                 } else if (!res.hits.length) {
-                    text = `[全文扫描 ${res.took_ms}ms] 共命中 ${res.total} 幕，但 offset=${offset} 已超出范围。`;
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms] 共命中 ${res.total} 幕，但 offset=${offset} 已超出范围。`;
                 } else {
                     const sortTag = res.sort_by !== 'relevance' ? ` | sort=${res.sort_by}` : '';
                     const pageTag = offset > 0 || res.has_more ? ` | 展示 ${offset + 1}~${offset + res.hits.length}/${res.total}` : '';
@@ -2188,14 +2340,14 @@ export function createTreeAgentCore(pack, adapters = {}) {
                             radar.push(`翻页提示: 可传 offset=${res.next_offset} 查看后续命中`);
                         }
                     }
-                    text = `[全文扫描 ${res.took_ms}ms | 命中 ${res.total} 幕${sortTag}${pageTag}]\n` +
+                    text = `[全文扫描 ${mode} ${res.took_ms}ms | 命中 ${res.total} 幕${sortTag}${pageTag}]\n` +
                         (radar.length ? radar.join(' | ') + '\n' : '') +
-                        res.hits.map((h) => `- [node_id=${h.node_id} | arc_id=${h.arc_id} | order=${h.order ?? '?'}] ${h.arc_title} · ${h.title}${h.cameo ? '[客串]' : ''} (${h.match_count}处): ${h.snippet}`).join('\n');
+                        res.hits.map((h) => `- [node_id=${h.node_id} | arc_id=${h.arc_id} | order=${h.order ?? '?'}] ${h.arc_title} · ${h.title}${res.fallback ? ' [中:' + h.matched_groups.join('、') + ' 缺:' + h.missing_groups.join('、') + ']' : ''} (${h.match_count}处): ${h.snippet}`).join('\n');
                 }
                 return {
                     text,
-                    summary: `Grep "${args?.query || ''}" -> ${res.total} 幕 (${res.took_ms}ms)`,
-                    meta: { arc_ids: arcIds, node_ids: nodeIds },
+                    summary: `Grep ${mode} "${args?.query || ''}" -> ${res.total} 幕 (${res.took_ms}ms)`,
+                    meta: { arc_ids: arcIds, node_ids: nodeIds, match_mode: res.match_mode, fallback: res.fallback },
                 };
             }
             if (fnName === 'get_character_timeline') {
@@ -2206,6 +2358,15 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     maxChars: apiCfg.retrievalLimits?.timelineMaxChars,
                 });
                 tl.arcIds.forEach((id) => listedArcsSet.add(id));
+                const tlKey = `${[...(tl.aliasesUsed || [ch])].sort().join('|')}::${String(args?.category || '').trim()}`;
+                if (tl.totalArcs > 0 && seenTimelineKeys.has(tlKey)) {
+                    return {
+                        text: `[人物全量时间线: ${ch} | 同别名组(${tl.aliasesUsed.join('/')})完整时间线已在本轮前文返回，共 ${tl.totalArcs} 卷 / ${tl.totalScenes} 幕，请直接复用前文目录无需重复拉取]`,
+                        summary: `人物时间线 "${ch}" -> 已复用同别名组目录`,
+                        meta: { arc_ids: tl.arcIds, node_ids: tl.nodeIds, deduped: true },
+                    };
+                }
+                if (tl.totalArcs > 0) seenTimelineKeys.add(tlKey);
                 return {
                     text: tl.text,
                     summary: `人物时间线 "${ch}" -> ${tl.totalArcs} 卷 / ${tl.totalScenes} 幕 (${tl.took_ms}ms)`,

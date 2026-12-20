@@ -339,10 +339,10 @@ export function renderGrepToc() {
   const terms = state.grepTerms.length ? state.grepTerms : expandGrepQueryTerms(q);
   if (terms.length > 1) {
     $('#aliasNote').style.display = 'block';
-    $('#aliasNote').textContent = `展开扫描词：${terms.slice(0, 8).join(' / ')}`;
+    $('#aliasNote').textContent = `扫描词：${terms.slice(0, 8).join(' / ')}`;
   }
 
-  $('#tocCount').textContent = `命中 ${Number(d.total) || 0} 幕（客串 ${Number(d.cameo_count) || 0} 幕 · ${Number(d.took_ms) || 0}ms）`;
+  $('#tocCount').textContent = `${d.fallback ? '无全词同幕，仅部分匹配 ' : '命中 '}${Number(d.total) || 0} 幕（${Number(d.took_ms) || 0}ms）`;
   const hits = d.hits || [];
   if (!hits.length) {
     $('#tocList').innerHTML = `<div style="padding:26px 12px;text-align:center;color:var(--ink-muted);font-size:12px;">当前筛选范围内未找到「${esc(q)}」</div>`;
@@ -360,8 +360,9 @@ export function renderGrepToc() {
         </div>
         <div class="arc-line2">
           <span>${esc(h.arc_title)}</span>
-          <span>${h.cameo ? '<span class="stamp exp">客串</span>' : ''} ${Number(h.match_count) || 0}处</span>
+          <span>${Number(h.match_count) || 0}处</span>
         </div>
+        ${d.fallback ? `<div>命中 ${esc(h.matched_groups.join('、'))} · 缺 ${esc(h.missing_groups.join('、'))}</div>` : ''}
         <div style="font-size:11.5px;color:var(--ink-soft);line-height:1.55;margin-top:3px;">${highlightEscapedText(h.snippet, terms)}</div>
       </div>
     </div>
@@ -381,9 +382,11 @@ export async function triggerGrep() {
   }
   const seq = ++grepSeq;
   const reqCorpusId = state.corpusId;
-  state.grepTerms = expandGrepQueryTerms(q);
+  const match_mode = $('#grepMode').value;
+  state.grepTerms = match_mode === 'literal' ? [q] : match_mode === 'strict' ? q.split(/[\s,，、]+/).filter(Boolean) : expandGrepQueryTerms(q);
   try {
     const data = await fetchGrep(reqCorpusId, {
+      match_mode,
       q,
       limit: 40,
       category: state.category,
@@ -391,6 +394,7 @@ export async function triggerGrep() {
       maxOrder: state.maxOrder,
     });
     if (seq !== grepSeq || state.corpusId !== reqCorpusId) return;
+    if (match_mode !== 'discover' && data.match_mode !== match_mode) throw new Error('当前服务端不支持所选查证方式');
     state.grepData = data;
     if (state.searchMode === 'grep') renderToc();
   } catch (e) {

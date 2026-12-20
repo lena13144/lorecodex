@@ -1221,7 +1221,10 @@ const server = http.createServer(async (req, res) => {
     const category = parsedUrl.searchParams.get('category') || '';
     const tone = parsedUrl.searchParams.get('tone') || '';
     const maxOrder = parsedUrl.searchParams.get('maxOrder');
-    return send(agent.grepScenes(q, { limit, category, tone, maxOrder }));
+    return send(agent.grepScenes(q, { limit, category, tone, maxOrder,
+      match_mode: parsedUrl.searchParams.get('match_mode'),
+      offset: parsedUrl.searchParams.get('offset'), sort_by: parsedUrl.searchParams.get('sort_by'),
+    }));
   }
 
   if (req.method === 'GET' && pathname === '/tree-runs') {

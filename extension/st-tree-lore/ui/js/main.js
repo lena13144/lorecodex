@@ -394,6 +394,7 @@ function wireEvents() {
       $$('[data-search-mode]').forEach((x) => x.classList.remove('active'));
       b.classList.add('active');
       state.searchMode = b.dataset.searchMode;
+      $('#grepMode').style.display = state.searchMode === 'grep' ? 'block' : 'none';
       clearTimeout(tocSearchTimer);
       $('#tocSearch').placeholder =
         state.searchMode === 'grep'
@@ -405,6 +406,7 @@ function wireEvents() {
     });
   });
 
+  $('#grepMode').addEventListener('change', triggerGrep);
   $('#tocSearch').addEventListener('input', (e) => {
     state.searchTerm = e.target.value;
     clearTimeout(tocSearchTimer);

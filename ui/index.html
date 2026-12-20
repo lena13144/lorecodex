@@ -101,6 +101,11 @@
             <button data-search-mode="chars">人物</button>
           </div>
         </div>
+        <select id="grepMode" aria-label="全文匹配方式" style="display:none;width:100%">
+          <option value="discover">发现 · 别名与部分匹配</option>
+          <option value="strict">查证 · 正文全词同幕（不扩别名）</option>
+          <option value="literal">原句 · 正文连续匹配（含标点）</option>
+        </select>
         <input type="text" id="tocSearch" placeholder="搜章节、人物、别名或关键词..." />
         <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-top:5px;">
           <div id="tocCount" class="pane-sub"></div>

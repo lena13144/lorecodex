@@ -158,6 +158,104 @@ function orderMatchedHits(pool, sortBy) {
   return ordered;
 }
 
+// Extract complete evidence sentence(s) from overly long unwrapped lines without mid-sentence slicing.
+function pickEvidenceLine(line, terms, regexes = []) {
+  if (!line || line.length <= 320) return line;
+  const sents = line.match(/[^。！？!?；;\n]+[。！？!?；;…]*[”’"」』）\)]*/g) || [line];
+  const isHit = (s) => {
+    const low = s.toLowerCase();
+    if (terms.some((t) => low.includes(t))) return true;
+    return regexes.some((re) => { re.lastIndex = 0; return re.test(s); });
+  };
+  const hitIdx = sents.findIndex(isHit);
+  if (hitIdx < 0) return sents[0].length <= 320 ? sents[0] : sents[0].slice(0, 320) + '…';
+  let out = sents[hitIdx].trim();
+  if (out.length > 480) {
+    const low = out.toLowerCase();
+    let pos = -1;
+    for (const t of terms) {
+      const p = low.indexOf(t);
+      if (p >= 0 && (pos < 0 || p < pos)) pos = p;
+    }
+    const start = Math.max(0, (pos >= 0 ? pos : 0) - 180);
+    const end = Math.min(out.length, start + 420);
+    return (start > 0 ? '…' : '') + out.slice(start, end) + (end < out.length ? '…' : '');
+  }
+  if (hitIdx > 0 && (sents[hitIdx - 1].trim().length + out.length) <= 420) out = sents[hitIdx - 1].trim() + out;
+  if (hitIdx + 1 < sents.length && (out.length + sents[hitIdx + 1].trim().length) <= 420) out = out + sents[hitIdx + 1].trim();
+  return out;
+}
+
+function fitPageSnippets(hits, flatAliases, activeRegexes = [], pageBudget = 10000) {
+  const total = hits.reduce((s, h) => s + (h.snippet ? h.snippet.length : 0), 0);
+  if (total <= pageBudget) return hits;
+  const perHit = Math.max(180, Math.floor(pageBudget / Math.max(1, hits.length)));
+  return hits.map((h) => {
+    const snip = String(h.snippet || '');
+    if (snip.length <= perHit) return h;
+    const parts = snip.split(/\s*…\s*|\s+\/\s+/).filter(Boolean);
+    const hitPart = parts.find((p) => {
+      const low = p.toLowerCase();
+      return flatAliases.some((t) => low.includes(t)) || activeRegexes.some((re) => { re.lastIndex = 0; return re.test(p); });
+    }) || parts[0] || snip;
+    const trimmed = pickEvidenceLine(hitPart, flatAliases, activeRegexes);
+    return { ...h, snippet: trimmed.length <= perHit ? trimmed : trimmed.slice(0, perHit) + '…' };
+  });
+}
+
+// Prefer complete lines covering more distinct query groups; fall back to two distinct-group windows if separated.
+function focusedSnippet(lines, groups, original) {
+  const unique = [...new Map(groups.map(g => [JSON.stringify(g.terms), g])).values()].slice(0, 30);
+  if (unique.length < 2) return original;
+  const allTerms = [...new Set(unique.flatMap((g) => g.terms))];
+  const hitMask = text => {
+    const low = text.toLowerCase();
+    let mask = 0;
+    for (let k = 0; k < unique.length; k++) {
+      if (unique[k].terms.some(t => low.includes(t))) mask |= (1 << k);
+    }
+    return mask;
+  };
+  const popcount = m => { let c = 0; while (m) { m &= m - 1; c++; } return c; };
+  let best = original, count = 1, center = 0;
+  const firstByGroup = new Map();
+  for (let i = 0; i < lines.length; i++) {
+    const lineMask = hitMask(lines[i]);
+    if (!lineMask) continue;
+    for (let k = 0; k < unique.length; k++) {
+      if ((lineMask & (1 << k)) && !firstByGroup.has(k)) firstByGroup.set(k, i);
+    }
+    const direct = popcount(lineMask);
+    const window = lines.slice(Math.max(0, i - 1), i + 2).map((l) => pickEvidenceLine(l, allTerms)).join(' / ');
+    const n = popcount(hitMask(window));
+    if (n > count || (n === count && n > 1 && direct > center)) {
+      best = window;
+      count = n;
+      center = direct;
+    }
+  }
+  if (count > 1) return best;
+  const chosen = [...new Set([...firstByGroup.values()].sort((a, b) => a - b))].slice(0, 2);
+  if (chosen.length >= 2) {
+    const used = new Set();
+    const parts = [];
+    for (const idx of chosen) {
+      const win = [];
+      for (let j = Math.max(0, idx - 1); j <= Math.min(lines.length - 1, idx + 1); j++) {
+        if (!used.has(j)) { win.push(pickEvidenceLine(lines[j], allTerms)); used.add(j); }
+      }
+      if (win.length) parts.push(win.join(' / '));
+    }
+    if (parts.length) return parts.join('  …  ');
+  }
+  return best;
+}
+
+function matchedRegex(text, re) {
+  re.lastIndex = 0;
+  return re.test(text);
+}
+
 function createGrepEngine(searchableScenes, corpusConfig) {
   const aliasGroups = Array.isArray(corpusConfig?.aliases) ? corpusConfig.aliases : [];
   const aliasMap = buildAliasMap(aliasGroups);
@@ -182,27 +280,10 @@ function createGrepEngine(searchableScenes, corpusConfig) {
 
     const tG0 = typeof performance !== 'undefined' && performance.now ? performance.now() : Date.now();
     const q = String(rawQuery || '').trim();
-    if (!q) {
-      return {
-        took_ms: 0,
-        total: 0,
-        cameo_count: 0,
-        all_matched: false,
-        sort_by: sortBy,
-        offset,
-        limit,
-        has_more: false,
-        next_offset: null,
-        buckets: [],
-        hits: [],
-      };
-    }
-
-    const rawTokens = q
-      .split(/[\s,，、]+/)
-      .map((x) => x.trim())
-      .filter(Boolean);
+    const mode = ['strict', 'literal'].includes(opts.match_mode) ? opts.match_mode : 'discover';
+    const rawTokens = mode === 'literal' && q ? [q] : q.split(/[\s,，、]+/).filter(Boolean);
     const groups = rawTokens.map((tk) => {
+      if (mode !== 'discover') return { kind: 'terms', terms: [tk.toLowerCase()] };
       const ld = langDetectors.find((d) => d.kw.test(tk));
       if (ld) return { kind: 'regex', label: ld.label, re: ld.re, terms: [] };
       return { kind: 'terms', terms: expandAliases(tk).map((a) => a.toLowerCase()) };
@@ -213,7 +294,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
         took_ms: 0,
         total: 0,
         cameo_count: 0,
-        all_matched: false,
+        all_matched: false, match_mode: mode, fallback: false,
         sort_by: sortBy,
         offset,
         limit,
@@ -262,7 +343,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
                 grpCount += 1;
                 idx = sc.lowerText.indexOf(term, idx + term.length);
               }
-            } else if (sc.lowerTitle.includes(term)) {
+            } else if (mode === 'discover' && sc.lowerTitle.includes(term)) {
               grpCount += 1;
               if (!matchedTerms.includes(term)) matchedTerms.push(term);
             }
@@ -274,7 +355,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
         }
       }
 
-      if (groupsHit < groups.length && (!groupsHit || exact.length)) continue;
+      if (groupsHit < groups.length && (!groupsHit || exact.length || mode !== 'discover')) continue;
 
       const inMeta = !activeRegexes.length && flatAliases.some((a) => sc.metaHay.includes(a));
       const cameo = !inMeta;
@@ -296,12 +377,12 @@ function createGrepEngine(searchableScenes, corpusConfig) {
         matched_terms: matchedTerms.slice(0, 4),
       });
     }
-    const allMatched = exact.length > 0 || groups.length <= 1;
+    const allMatched = exact.length > 0;
     const pool = allMatched ? exact : partial;
     const cameosCount = pool.reduce((acc, x) => acc + (x.cameo ? 1 : 0), 0);
     const ordered = orderMatchedHits(pool, sortBy);
     // Context windows are display data. Only materialize the requested page.
-    const picked = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
+    const rawPicked = ordered.slice(offset, offset + limit).map(({ sc, ...hit }) => {
       const snippets = [];
       const usedLine = new Set();
       for (let i = 0; i < sc.lines.length; i++) {
@@ -319,7 +400,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
           const win = [];
           for (let j = lo; j <= hi; j++) {
             if (!usedLine.has(j)) {
-              win.push(sc.lines[j]);
+              win.push(pickEvidenceLine(sc.lines[j], flatAliases, activeRegexes));
               usedLine.add(j);
             }
           }
@@ -327,8 +408,16 @@ function createGrepEngine(searchableScenes, corpusConfig) {
           if (snippets.length >= 2) break;
         }
       }
-      return { ...hit, snippet: snippets.join('  …  ').slice(0, 260) };
+      const present = allMatched ? null : groups.map(g => g.kind === 'regex' ? matchedRegex(sc.cleanText, g.re)
+        : g.terms.some(t => sc.lowerText.includes(t) || (mode === 'discover' && sc.lowerTitle.includes(t))));
+      const matched_groups = rawTokens.filter((_, i) => !present || present[i]);
+      const missing_groups = rawTokens.filter((_, i) => present && !present[i]);
+      const original = snippets.join('  …  ');
+      const snippet = opts.focusSnippet !== false && hit.groups_hit > 1 && !activeRegexes.length
+        ? focusedSnippet(sc.lines, groups, original) : original;
+      return { ...hit, matched_groups, missing_groups, snippet };
     });
+    const picked = fitPageSnippets(rawPicked, flatAliases, activeRegexes);
     const hasMore = offset + picked.length < ordered.length;
     const nextOffset = hasMore ? offset + picked.length : null;
     const { buckets: rawBuckets } = buildOrderBuckets(pool);
@@ -346,6 +435,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
       total: pool.length,
       cameo_count: cameosCount,
       all_matched: allMatched,
+      match_mode: mode, fallback: !allMatched && pool.length > 0,
       sort_by: sortBy,
       offset,
       limit,

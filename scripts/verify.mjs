@@ -1766,6 +1766,7 @@ async function testMcpAndBrowserEngine() {
     src.preventRecursion = true;
     assert.deepStrictEqual(lookup(), []);
   }
+  await import('./verify_grep.mjs');
   const localGrep = localAgent.grepScenes('Zero-7');
   assert(localGrep.total >= 2, 'In-Browser engine must expand Zero-7 alias and hit Ch.1 & Ch.4');
   const localCameo = localAgent.grepScenes('卡伦');
@@ -2280,7 +2281,7 @@ async function testMcpAndBrowserEngine() {
         const all = find('Zero-7');
         const partial = find('Zero-7 nonexistent_98765');
         assert.equal(partial.all_matched, false);
-        assert.deepEqual(partial.hits, all.hits, 'partial match fallback preserves snippets and counts');
+        assert.deepEqual(partial.hits, all.hits.map(h => ({ ...h, missing_groups: ['nonexistent_98765'] })), 'partial match fallback preserves snippets and counts');
         const exact = find('Zero-7 卡伦');
         assert.ok(exact.hits.every(h => h.groups_hit === (exact.all_matched ? 2 : 1)));
         const gated = find('Zero-7', { maxOrder: 1 });
@@ -2466,6 +2467,14 @@ async function testMcpAndBrowserEngine() {
       arguments: { corpus: 'demo-chronicles', query: 'Zero-7', sort_by: 'diversity', limit: 10 },
     });
     assert(grepCall.result?.content?.[0]?.text.includes('scenes matched'));
+    for (const match_mode of ['discover', 'strict']) {
+      const call = await callRpc(match_mode, 'tools/call', {
+        name: 'lorecodex_grep_scenes',
+        arguments: { corpus: 'demo-chronicles', query: 'Zero-7 nonexistent_98765', match_mode },
+      });
+      const text = call.result.content[0].text;
+      assert.match(text, match_mode === 'strict' ? /strict.*0 hits/ : /no full co-occurrence[\s\S]*matched: Zero-7 \| missing: nonexistent_98765/);
+    }
 
     const readCall = await callRpc(5, 'tools/call', {
       name: 'lorecodex_read_scenes',
@@ -4421,6 +4430,9 @@ async function main() {
     const gAliasDemo = await getJson('/tree-grep?corpus=demo-chronicles&q=Zero-7');
     assert(gAliasDemo.data.total >= 2, 'Zero-7 hits Ch.1 & Ch.4');
     assert(gAliasDemo.data.took_ms < 50);
+    const strictGrep = await getJson('/tree-grep?corpus=demo-chronicles&q=Zero-7+nonexistent_98765&match_mode=strict');
+    assert.equal(strictGrep.data.match_mode, 'strict');
+    assert.equal(strictGrep.data.total, 0);
 
     const gCameoDemo = await getJson('/tree-grep?corpus=demo-chronicles&q=' + encodeURIComponent('卡伦'));
     assert(gCameoDemo.data.total >= 1);
