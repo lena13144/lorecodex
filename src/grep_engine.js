@@ -158,6 +158,38 @@ function orderMatchedHits(pool, sortBy) {
   return ordered;
 }
 
+function clipAroundHit(text, terms, regexes = [], maxLen = 240) {
+  if (!text || text.length <= maxLen) return text;
+  const low = text.toLowerCase();
+  let hitStart = -1;
+  let hitLen = 0;
+  for (const t of terms) {
+    if (!t) continue;
+    const p = low.indexOf(t);
+    if (p >= 0 && (hitStart < 0 || p < hitStart)) {
+      hitStart = p;
+      hitLen = t.length;
+    }
+  }
+  if (hitStart < 0) {
+    for (const re of regexes) {
+      re.lastIndex = 0;
+      const m = re.exec(text);
+      if (m && (hitStart < 0 || m.index < hitStart)) {
+        hitStart = m.index;
+        hitLen = m[0].length;
+      }
+    }
+  }
+  if (hitStart < 0) return text.slice(0, maxLen) + '…';
+  const effMax = Math.max(maxLen, hitLen + 16);
+  const pad = Math.max(0, Math.floor((effMax - hitLen) / 2));
+  let start = Math.max(0, hitStart - pad);
+  let end = Math.min(text.length, start + effMax);
+  if (end - start < effMax) start = Math.max(0, end - effMax);
+  return (start > 0 ? '…' : '') + text.slice(start, end) + (end < text.length ? '…' : '');
+}
+
 // Extract complete evidence sentence(s) from overly long unwrapped lines without mid-sentence slicing.
 function pickEvidenceLine(line, terms, regexes = []) {
   if (!line || line.length <= 320) return line;
@@ -170,17 +202,7 @@ function pickEvidenceLine(line, terms, regexes = []) {
   const hitIdx = sents.findIndex(isHit);
   if (hitIdx < 0) return sents[0].length <= 320 ? sents[0] : sents[0].slice(0, 320) + '…';
   let out = sents[hitIdx].trim();
-  if (out.length > 480) {
-    const low = out.toLowerCase();
-    let pos = -1;
-    for (const t of terms) {
-      const p = low.indexOf(t);
-      if (p >= 0 && (pos < 0 || p < pos)) pos = p;
-    }
-    const start = Math.max(0, (pos >= 0 ? pos : 0) - 180);
-    const end = Math.min(out.length, start + 420);
-    return (start > 0 ? '…' : '') + out.slice(start, end) + (end < out.length ? '…' : '');
-  }
+  if (out.length > 480) return clipAroundHit(out, terms, regexes, 420);
   if (hitIdx > 0 && (sents[hitIdx - 1].trim().length + out.length) <= 420) out = sents[hitIdx - 1].trim() + out;
   if (hitIdx + 1 < sents.length && (out.length + sents[hitIdx + 1].trim().length) <= 420) out = out + sents[hitIdx + 1].trim();
   return out;
@@ -199,7 +221,7 @@ function fitPageSnippets(hits, flatAliases, activeRegexes = [], pageBudget = 100
       return flatAliases.some((t) => low.includes(t)) || activeRegexes.some((re) => { re.lastIndex = 0; return re.test(p); });
     }) || parts[0] || snip;
     const trimmed = pickEvidenceLine(hitPart, flatAliases, activeRegexes);
-    return { ...h, snippet: trimmed.length <= perHit ? trimmed : trimmed.slice(0, perHit) + '…' };
+    return { ...h, snippet: clipAroundHit(trimmed, flatAliases, activeRegexes, perHit) };
   });
 }
 

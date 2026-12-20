@@ -161,7 +161,71 @@ try {
   assert.match(tlReceipts[0], /人物全量时间线: 禾风/);
   assert.match(tlReceipts[1], /同别名组.*无需重复拉取/);
 
-  console.log('PASS grep: browser + Node, scoped matches, pagination, snippets, huge-line, Shot2-priority, timeline-dedup and language regex');
+  // Regression 4: 40-hit workbench page where hit term sits past char 260 must retain the hit term in 40/40 snippets.
+  const pageDir = mkdtempSync(join(tmpdir(), 'lorecodex-page40-'));
+  try {
+    const pScenes = [];
+    const pTexts = {};
+    for (let i = 0; i < 40; i++) {
+      const nid = `p_${i}`;
+      pScenes.push({ node_id: nid, order: i + 1, title: `幕${i}` });
+      pTexts[nid] = { arc_id: 'pa', text: '前文长句铺垫内容。'.repeat(30) + `关键证词ALPHA_${i}在此出现。` + '尾句。' };
+    }
+    const pIdx = { arcs: [{ arc_id: 'pa', title: '长页测试', scenes: pScenes }] };
+    writeFileSync(join(pageDir, 'tree_index.json'), JSON.stringify(pIdx));
+    writeFileSync(join(pageDir, 'tree_texts.json'), JSON.stringify(pTexts));
+    const pNode = createTreeAgent({ corpusId: 'p40', corpusDir: pageDir, corpusConfig: {} });
+    const pBrowser = createBrowserTreeAgent({ id: 'p40', config: {}, indexData: pIdx, textsData: pTexts });
+    for (const ag of [pBrowser, pNode]) {
+      const r40 = ag.grepScenes('关键证词ALPHA', { limit: 40 });
+      assert.equal(r40.hits.length, 40);
+      const kept = r40.hits.filter((h) => h.snippet.includes('关键证词ALPHA')).length;
+      assert.equal(kept, 40, `expected 40/40 snippets to retain hit term, got ${kept}/40`);
+    }
+  } finally {
+    rmSync(pageDir, { recursive: true, force: true });
+  }
+
+  // Regression 5: dual-character additive rescue (250 + 250 scenes) must strictly cap extraSceneIds at 300.
+  const capArcs = [];
+  const capTexts = {};
+  for (let a = 0; a < 2; a++) {
+    const scenesA = [];
+    const scenesB = [];
+    for (let s = 0; s < 125; s++) {
+      const idA = `a${a}_${s}`, idB = `b${a}_${s}`;
+      scenesA.push({ node_id: idA, title: `甲幕${idA}`, summary: '阿甲出场' });
+      scenesB.push({ node_id: idB, title: `乙幕${idB}`, summary: '阿乙出场' });
+      capTexts[idA] = { arc_id: `arcA_${a}`, text: '阿甲' };
+      capTexts[idB] = { arc_id: `arcB_${a}`, text: '阿乙' };
+    }
+    capArcs.push({ arc_id: `arcA_${a}`, title: `甲卷${a}`, characters: ['阿甲'], scenes: scenesA });
+    capArcs.push({ arc_id: `arcB_${a}`, title: `乙卷${a}`, characters: ['阿乙'], scenes: scenesB });
+  }
+  const scenesC = [];
+  for (let s = 0; s < 10; s++) {
+    const idC = `c_${s}`;
+    scenesC.push({ node_id: idC, title: `丙幕${idC}`, summary: '无关背景' });
+    capTexts[idC] = { arc_id: 'arcC', text: '丙' };
+  }
+  capArcs.push({ arc_id: 'arcC', title: '丙卷', characters: ['阿丙'], scenes: scenesC });
+  const capAgent = createBrowserTreeAgent({ id: 'cap300', config: {}, indexData: { arcs: capArcs }, textsData: capTexts });
+  let shot2Count = 0;
+  globalThis.fetch = async (_, init) => {
+    const body = JSON.parse(init.body);
+    const qs = body.questions || {};
+    const shot = Object.values(qs)[0]?.type;
+    if (shot === 'score') shot2Count += Object.keys(qs).length;
+    const answers = {};
+    for (const k of Object.keys(qs)) answers[k] = shot === 'noul' ? { noul: k === 'a_arcC' ? 0.9 : 0.01 } : { score: 1.0 };
+    return new Response(JSON.stringify({ answers, usage: { input_tokens: 10 } }));
+  };
+  await capAgent.crossfireSearch('阿甲和阿乙的秘密', {
+    fastEngine: 'decision', decisionBase: 'https://console.nace.ai/v1/systemone', decisionModel: 'drex-max-v2', decisionKeys: 'mock',
+  });
+  assert.equal(shot2Count, 310, `expected 10 (Shot 1 arcC) + 300 (strict rescue cap) = 310, got ${shot2Count}`);
+
+  console.log('PASS grep: browser + Node, scoped matches, pagination, snippets, huge-line, page40-hit-retention, Shot2-priority, cap300, timeline-dedup and language regex');
 } finally {
   globalThis.fetch = savedFetch;
   rmSync(dir, { recursive: true, force: true });

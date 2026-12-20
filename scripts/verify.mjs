@@ -4449,7 +4449,7 @@ async function testCustomHeaders() {
   console.log('\n[8.5/9] Testing customHeaders normalization, merging, postChatCompletion, /config, and /models...');
   const nodeLlm = require(path.join(ROOT, 'src', 'llm_stream.js'));
   const browserLlm = await import(`file:///${path.join(ROOT, 'extension', 'st-tree-lore', 'engine', 'llm_stream.js').replace(/\\/g, '/')}`);
-  const normFnSrc = (fn) => fn.toString().replace(/^\s+/gm, '').replace(/\r\n/g, '\n');
+  const normFnSrc = (fn) => fn.toString().replace(/\r\n/g, '\n').replace(/^\s+/gm, '');
   assert.strictEqual(
     normFnSrc(nodeLlm.normalizeCustomHeaders),
     normFnSrc(browserLlm.normalizeCustomHeaders),
