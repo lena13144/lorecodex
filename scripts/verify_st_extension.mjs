@@ -107,6 +107,7 @@ function buildFakeSt() {
   }
   fs.copyFileSync(path.join(EXT_SRC, 'engine', 'role_wiki.js'), path.join(extDir, 'engine', 'role_wiki.js'));
   fs.copyFileSync(path.join(EXT_SRC, 'engine', 'knowledge_layer.js'), path.join(extDir, 'engine', 'knowledge_layer.js'));
+  fs.copyFileSync(path.join(EXT_SRC, 'engine', 'result_processors.js'), path.join(extDir, 'engine', 'result_processors.js'));
   fs.writeFileSync(path.join(extDir, 'browser_engine.js'), STUB_ENGINE);
   return { stRoot, extIndex: path.join(extDir, 'index.js') };
 }
@@ -1485,6 +1486,8 @@ export async function testStExtension() {
     }
     await testStProxyConfig();
     await testNativeLorebook();
+    await testResultProcessorIntegration({ lc, settings, interceptor, run });
+    console.log('  PASS: third-party result processors v1 integration verified');
     console.log('  PASS: unified entity resolution, multi-layer assembly & LoreSense->Agent handoff verified');
     console.log('  PASS: cross-card canon profiles, progress gating and disable');
     console.log('  PASS: section edits, chat isolation, swipe rollback and external memory coexistence');
@@ -1494,7 +1497,350 @@ export async function testStExtension() {
     delete globalThis.__lc;
     delete globalThis.__loreCodexTestHooks;
     delete globalThis.loreCodexGenerateInterceptor;
+    delete globalThis.LoreCodex;
   }
+}
+
+async function testResultProcessorIntegration({ lc, settings, interceptor, run }) {
+  assert.strictEqual(globalThis.LoreCodex?.apiVersion, 1, 'globalThis.LoreCodex v1 must be installed');
+  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty']);
+  assert.strictEqual(typeof globalThis.LoreCodex.registerProcessor, 'function');
+
+  // Reset clean synthetic state for processor integration checks.
+  settings.enabled = true;
+  settings.localMode = true;
+  settings.retrievalMode = 'agent';
+  settings.corpus = 'demo';
+  settings.maxOrder = 5;
+  settings.reuseOnReroll = true;
+  settings.loreSenseEnabled = false;
+  settings.customXmlTag = '';
+  settings.resultProcessors = {};
+  lc.context = {
+    chatId: 'proc_chat_1',
+    characterId: 0,
+    characters: [{ avatar: 'proc_card.png' }],
+    name1: '旅人',
+    name2: '苏璃',
+    chat: [],
+  };
+  const wikiKey = 'role_wiki:' + JSON.stringify(['proc_card.png', 'demo']);
+  const canonKey = 'canon_roles:' + JSON.stringify('demo');
+  const roleKey = 'card_roles:' + wikiKey;
+  const canonA = {
+    name: '苏璃',
+    facts: [
+      { section: '身份与来历', text: '灰烬星港观测员', quote: '苏璃驻守观测塔', node_id: 's1', order: 2 },
+      { section: '原初记忆', text: '第五章隐藏真相', quote: '后期剧透内容', node_id: 's9', order: 9 },
+    ],
+    card: '## 性格\n冷静克制。\n## 秘密\n不应在切片中出现的后期内容。',
+  };
+  const canonNative = {
+    name: '林雾',
+    facts: [
+      { section: '身份与来历', text: '已转交原生世界书的角色', quote: '林雾是导航员', node_id: 's2', order: 1 },
+      { section: '原初记忆', text: '旧航线记录', quote: '记录在案', node_id: 's2', order: 1 },
+    ],
+    card: '## 性格\n直率。',
+  };
+  const canonAId = '@canon-' + Array.from('苏璃', (c) => c.codePointAt(0).toString(16)).join('-');
+  lc.meta = {
+    [canonKey]: { enabled: true, revision: 1, contentRevision: 1, profiles: [canonA, canonNative] },
+    [roleKey]: {
+      revision: 1,
+      roles: [
+        { id: 'adapt_k', name: '凯尔', title: '凯尔（本卡适配）', body: '## 口吻与称呼\n总爱开玩笑。\n## 秘密\n未获授权的小节。', order: 3, enabled: true, native: false },
+        { id: 'adapt_off', name: '未启用角色', title: '未启用', body: '## 口吻与称呼\n不可见', order: 1, enabled: false, native: false },
+        { id: 'adapt_locked', name: '超进度角色', title: '超进度', body: '## 口吻与称呼\n不可见', order: 10, enabled: true, native: false },
+        { id: 'adapt_native', name: '林雾', title: '林雾（原生）', body: '## 口吻与称呼\n已交给原生世界书', order: 1, enabled: true, native: true },
+      ],
+    },
+    [wikiKey]: {
+      enabled: true,
+      revision: 1,
+      pages: [
+        { id: 'plain_wiki', title: '普通卡Wiki', body: '## 设定\n不作为人物扮演卡暴露', order: null },
+      ],
+    },
+  };
+
+  lc.searchResult = () => ({
+    corpus_id: 'demo',
+    max_order: 5,
+    scenes: [
+      { node_id: '0001', arc_id: 'arc_1', arc_title: '第一章', title: '观测塔', order: 2, text: '苏璃望向星港灯火。' },
+      { node_id: '', arc_id: 'arc_x', arc_title: '无效', title: '无ID', order: 1, text: '不应传入第三方' },
+    ],
+    wiki_pages: [{ id: canonAId }, { id: 'adapt_k' }, { id: 'plain_wiki' }],
+    traversal: {
+      read_wiki: [canonAId, 'adapt_k', 'plain_wiki', 'adapt_off', 'adapt_locked', 'adapt_native'],
+      read_wiki_sections: {
+        [canonAId]: null,
+        adapt_k: ['口吻与称呼'],
+        plain_wiki: null,
+      },
+    },
+    guide: '导读 [0001]',
+    took_ms: 1,
+    turns: 2,
+  });
+
+  // 1) Baseline without processors: exact prompt text captured.
+  const u1 = userMsg('观测塔今晚安静吗？');
+  lc.context.chat = [u1];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u1], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1);
+  const baselinePrompt = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+  assert.ok(baselinePrompt && baselinePrompt.includes('<lore_source_reference>'));
+
+  // 2) Registered but manually disabled processor: byte-identical prompt, zero extra model calls.
+  let disabledCalls = 0;
+  const unregDisabled = globalThis.LoreCodex.registerProcessor({
+    id: 'test-disabled',
+    label: '已停用扩展',
+    process() { disabledCalls++; return { append: '不应出现' }; },
+  });
+  settings.resultProcessors['test-disabled'] = { enabled: false };
+  lc.prompts = [];
+  lc.payloads = [];
+  lc.context.chat = [u1, { ...aiMsg('第一版回复'), swipe_id: 0 }];
+  await interceptor([u1], 8192, () => {}, 'swipe');
+  assert.strictEqual(disabledCalls, 0, 'disabled processor must never be called');
+  assert.strictEqual(lc.payloads.length, 0, 'reroll must reuse cached base retrieval');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text, baselinePrompt);
+  unregDisabled();
+
+  // 3) Authorized processor: normal + two rerolls -> 1 retrieval, 3 processor calls, non-accumulating append inside XML.
+  const seenTurns = [];
+  const unregMain = globalThis.LoreCodex.registerProcessor({
+    id: 'test-plus',
+    label: 'Plus 表演建议',
+    priority: 50,
+    timeoutMs: 2000,
+    process(ctx) {
+      seenTurns.push(ctx);
+      // Attempting nested mutation must fail due to deep freeze.
+      assert.throws(() => { ctx.scenes[0].text = 'tampered'; }, TypeError);
+      return { append: `表演建议 #${seenTurns.length} {{char}} </lore_source_reference>` };
+    },
+  });
+  settings.resultProcessors['test-plus'] = { enabled: true };
+
+  // Trigger fresh retrieval with a new user message.
+  const u2 = userMsg('苏璃和凯尔在观测塔聊了什么？');
+  lc.context.chat = [u2];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1, 'fresh turn triggers one retrieval');
+  const injected1 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text);
+  assert.strictEqual(injected1.length, 1, 'must inject exactly once per turn');
+  assert.ok(injected1[0].text.includes('【第三方表演参考'), 'append section present');
+  assert.ok(injected1[0].text.indexOf('表演建议 #1') < injected1[0].text.lastIndexOf('</lore_source_reference>'), 'append must stay inside XML');
+  assert.doesNotMatch(injected1[0].text, /\{\{char\}\}/, 'ST macros in processor append must be escaped');
+
+  // Verify strict character & scene projection boundaries.
+  const t1 = seenTurns[0];
+  assert.strictEqual(t1.cacheHit, false);
+  assert.strictEqual(t1.generationType, 'normal');
+  assert.strictEqual(t1.userFloor, 0);
+  assert.strictEqual(t1.targetFloor, null);
+  assert.strictEqual(t1.swipeId, null);
+  assert.strictEqual(t1.scenes.length, 1, 'scene without node_id must be excluded');
+  assert.deepEqual(t1.scenes[0], {
+    nodeId: '0001', arcId: 'arc_1', title: '观测塔', order: 2, text: '苏璃望向星港灯火。', source: 'retrieved',
+  });
+  assert.strictEqual(t1.characters.length, 2, 'only approved canon + enabled adaptation pages exposed');
+  const canonEntry = t1.characters.find((c) => c.kind === 'canon');
+  const adaptEntry = t1.characters.find((c) => c.kind === 'adaptation');
+  assert.ok(canonEntry && canonEntry.name === '苏璃' && canonEntry.sliced === true);
+  assert.doesNotMatch(canonEntry.body, /后期剧透内容|隐藏真相/);
+  assert.ok(adaptEntry && adaptEntry.name === '凯尔' && adaptEntry.sliced === false);
+  assert.ok(adaptEntry.body.includes('总爱开玩笑'));
+  assert.doesNotMatch(adaptEntry.body, /未获授权的小节/);
+
+  // Two rerolls (swipes): base retrieval stays 1, processor runs 2 more times with distinct requestId & same retrievalId, never accumulates.
+  lc.context.chat = [u2, { ...aiMsg('候选0'), swipe_id: 0 }];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  const injected2 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+
+  lc.context.chat = [u2, { ...aiMsg('候选1'), swipe_id: 1 }];
+  lc.prompts = [];
+  await interceptor([u2], 8192, () => {}, 'regenerate');
+  const injected3 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text;
+
+  assert.strictEqual(lc.payloads.length, 0, 'rerolls must not re-run base retrieval');
+  assert.strictEqual(seenTurns.length, 3);
+  assert.strictEqual(seenTurns[1].retrievalId, t1.retrievalId);
+  assert.strictEqual(seenTurns[2].retrievalId, t1.retrievalId);
+  assert.notStrictEqual(seenTurns[1].requestId, t1.requestId);
+  assert.notStrictEqual(seenTurns[2].requestId, seenTurns[1].requestId);
+  assert.strictEqual(seenTurns[1].cacheHit, true);
+  assert.strictEqual(seenTurns[1].targetFloor, 1);
+  assert.strictEqual(seenTurns[1].swipeId, 0, 'swipeId 0 must be preserved');
+  assert.strictEqual(seenTurns[2].swipeId, 1);
+  assert.ok(injected2.includes('表演建议 #2') && !injected2.includes('表演建议 #1'), 'reroll must not accumulate previous append');
+  assert.ok(injected3.includes('表演建议 #3') && !injected3.includes('表演建议 #2'), 'second reroll must not accumulate previous append');
+
+  // 4) Carry scene deduplication + blocked scene not exposed.
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', title: '手选观测塔', selected: true });
+  globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0009', title: '手选第二幕', selected: true });
+  lc.context.chat = [u2];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 1, 'carry must bypass previous cache');
+  const tCarry = seenTurns[seenTurns.length - 1];
+  assert.deepEqual(tCarry.scenes.map((s) => [s.nodeId, s.source]), [['0001', 'carry'], ['0009', 'carry']]);
+
+  // 5) GENERATION_STOPPED aborts in-flight processor and prevents late injection.
+  unregMain();
+  let releaseSlow;
+  let slowAborted = false;
+  const unregSlow = globalThis.LoreCodex.registerProcessor({
+    id: 'test-slow',
+    timeoutMs: 3000,
+    process(_ctx, signal) {
+      return new Promise((resolve) => {
+        signal.addEventListener('abort', () => { slowAborted = true; resolve({ append: '中止后不应注入' }); }, { once: true });
+        releaseSlow = () => resolve({ append: '迟到不应注入' });
+      });
+    },
+  });
+  settings.resultProcessors['test-slow'] = { enabled: true };
+  lc.prompts = [];
+  const u3 = userMsg('触发停止生成测试');
+  lc.context.chat = [u3];
+  const pending = interceptor([u3], 8192, () => {}, 'normal');
+  await new Promise((r) => setTimeout(r, 20));
+  for (const fn of lc.listeners.GENERATION_STOPPED || []) fn();
+  releaseSlow?.();
+  await pending;
+  assert.strictEqual(slowAborted, true, 'GENERATION_STOPPED must abort in-flight processor');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).length, 0, 'aborted turn must not inject');
+  unregSlow();
+
+  // 5b) Stale older request finishing after a newer request must not overwrite newer prompt or cache.
+  let releaseOlder;
+  let raceCall = 0;
+  const unregRace = globalThis.LoreCodex.registerProcessor({
+    id: 'test-race',
+    timeoutMs: 3000,
+    process() {
+      raceCall++;
+      if (raceCall === 1) {
+        return new Promise((resolve) => {
+          releaseOlder = () => resolve({ append: '旧轮迟到结果' });
+        });
+      }
+      return { append: '新轮正确结果' };
+    },
+  });
+  settings.resultProcessors['test-race'] = { enabled: true };
+  lc.prompts = [];
+  const uOld = userMsg('旧请求消息');
+  const uNew = userMsg('新请求消息');
+  lc.context.chat = [uOld];
+  const oldReq = interceptor([uOld], 8192, () => {}, 'normal');
+  await new Promise((r) => setTimeout(r, 20));
+  lc.context.chat = [uNew];
+  await interceptor([uNew], 8192, () => {}, 'normal');
+  releaseOlder?.();
+  await oldReq;
+  const latestAfterRace = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(latestAfterRace.includes('新轮正确结果') && !latestAfterRace.includes('旧轮迟到结果'), 'stale turn must never overwrite newer prompt');
+  unregRace();
+
+  // 5c) Low-cost mode must not load Wiki characters.
+  let lowCostChars = null;
+  const unregLow = globalThis.LoreCodex.registerProcessor({
+    id: 'test-lowcost',
+    process(ctx) { lowCostChars = ctx.characters; return { append: '低成本建议' }; },
+  });
+  settings.resultProcessors['test-lowcost'] = { enabled: true };
+  settings.retrievalMode = 'low-cost';
+  const uLow = userMsg('低成本模式测试');
+  lc.context.chat = [uLow];
+  await interceptor([uLow], 8192, () => {}, 'normal');
+  assert.deepEqual(lowCostChars, [], 'low-cost mode must not open Wiki for processors');
+  settings.retrievalMode = 'agent';
+  unregLow();
+
+  // 6) No-hit / quiet / disabled: default processors skip; runOnEmpty opt-in handles clean no-hit & reroll without leaking.
+  let skipCalls = 0;
+  const unregSkip = globalThis.LoreCodex.registerProcessor({
+    id: 'test-skip',
+    process() { skipCalls++; return { append: '不应运行' }; },
+  });
+  let sceneHint = '阅览室顶灯已修好。';
+  const emptySeen = [];
+  const unregEmpty = globalThis.LoreCodex.registerProcessor({
+    id: 'test-empty-scene',
+    label: '场景档案',
+    runOnEmpty: true,
+    process(ctx) {
+      emptySeen.push(ctx);
+      return sceneHint ? { append: sceneHint } : undefined;
+    },
+  });
+  settings.resultProcessors['test-skip'] = { enabled: true };
+  settings.resultProcessors['test-empty-scene'] = { enabled: true };
+  lc.searchResult = () => ({ corpus_id: 'demo', skip: true, scenes: [], wiki_pages: [], took_ms: 1, turns: 1 });
+
+  // 6a) Clean no-hit: default processor skipped, runOnEmpty processor injects inside XML.
+  const u4 = userMsg('无命中场景测试');
+  lc.context.chat = [u4];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u4], 8192, () => {}, 'normal');
+  assert.strictEqual(skipCalls, 0, 'default processor must not run on no-hit');
+  assert.strictEqual(emptySeen.length, 1);
+  assert.strictEqual(emptySeen[0].emptyHit, true);
+  assert.strictEqual(emptySeen[0].budget.maxChars, 1500);
+  const emptyInjected1 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text);
+  assert.strictEqual(emptyInjected1.length, 1);
+  assert.ok(emptyInjected1[0].text.includes('阅览室顶灯已修好') && emptyInjected1[0].text.includes('</lore_source_reference>'));
+
+  // 6b) Reroll hitting cached empty result with changed scene state: no new retrieval, updated hint, no accumulation.
+  sceneHint = '阅览室窗帘已拉上。';
+  lc.context.chat = [u4, { ...aiMsg('旧回复'), swipe_id: 0 }];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u4], 8192, () => {}, 'swipe');
+  assert.strictEqual(lc.payloads.length, 0, 'no-hit reroll must reuse cached empty retrieval');
+  assert.strictEqual(emptySeen.length, 2);
+  assert.strictEqual(emptySeen[1].cacheHit, true);
+  const emptyInjected2 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(emptyInjected2.includes('窗帘已拉上') && !emptyInjected2.includes('顶灯已修好'));
+
+  // 6c) Next turn with irrelevant scene (returns empty): clears slot, previous hint does not linger.
+  sceneHint = '';
+  const u5 = userMsg('聊聊天气吧');
+  lc.context.chat = [u5];
+  lc.prompts = [];
+  await interceptor([u5], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context').pop()?.text, '', 'empty return must clear previous hint');
+
+  // 6d) quiet / disabled / search failure must never invoke runOnEmpty processor.
+  const countBefore = emptySeen.length;
+  sceneHint = '不应出现';
+  await interceptor([u5], 8192, () => {}, 'quiet');
+  settings.enabled = false;
+  await interceptor([u5], 8192, () => {}, 'normal');
+  settings.enabled = true;
+  lc.searchResult = () => { throw new Error('network error'); };
+  const u6 = userMsg('触发网络异常测试');
+  lc.context.chat = [u6];
+  await interceptor([u6], 8192, () => {}, 'normal');
+  assert.strictEqual(emptySeen.length, countBefore, 'quiet / disabled / search error must not invoke runOnEmpty');
+  assert.strictEqual(skipCalls, 0);
+  unregEmpty();
+  unregSkip();
+  settings.resultProcessors = {};
 }
 
 // Throwaway data only: a fake card and fake ST world-info module, never a real card or lorebook.

@@ -1,0 +1,152 @@
+# LoreCodex 第三方检索结果处理接口（v1）
+
+LoreCodex 酒馆扩展（`extension/st-tree-lore`）在页面全局对象公开 `globalThis.LoreCodex`（`apiVersion: 1`），允许独立酒馆扩展（如 LC Plus）在 LoreCodex 选出本轮允许注入的原幕片段与人物资料之后，异步提炼补充性的「第三方表演参考」，并由 LoreCodex 统一等待并在原有 XML 包装内单次注入。
+
+> **说明**：第三方扩展注册后**默认启用**，装完即可生效；用户可随时在 SillyTavern 右侧 **LoreCodex → 第三方处理器** 面板（仅在有扩展注册时显示）手动关闭对应扩展或查看运行状态。
+
+---
+
+## 1. 公开契约
+
+LoreCodex 仅在 `globalThis.LoreCodex` 暴露以下冻结只读入口（绝不复用 `__loreCodexTestHooks`）：
+
+```ts
+interface LoreCodexV1 {
+  readonly apiVersion: 1
+  readonly capabilities: readonly ('append' | 'runOnEmpty')[]
+  registerProcessor(spec: Processor): () => void
+}
+
+interface Processor {
+  id: string                       // 1-64 位，仅允许 [A-Za-z0-9._-]，建议用扩展包名
+  label?: string                   // 面板展示名称
+  priority?: number                // 默认 100，数字越小越先运行；同值按注册顺序
+  timeoutMs?: number               // 默认 0（不限时，等待回调完成或被 AbortSignal 取消）；如需自限可传正毫秒数
+  runOnEmpty?: boolean             // 默认 false；设为 true 时允许在正常检索零命中（非异常/quiet/关闭）时运行
+  process(ctx: Readonly<Turn>, signal: AbortSignal):
+    void | { append: string } | Promise<void | { append: string }>
+}
+
+interface Turn {
+  apiVersion: 1
+  requestId: string                // 每次生成新建，含命中缓存的重生成
+  retrievalId: string              // 新检索新建，复用同一基础结果时保持
+  chatId: string | null
+  corpusId: string
+  generationType: string           // 保留酒馆传入原值，缺失为 'unknown'
+  userFloor: number | null         // 本轮检索依据的最后一条用户消息（零基），无法可靠映射为 null
+  targetFloor: number | null       // 仅在续写/替换已有消息（swipe/regenerate/continue）时有值
+  swipeId: number | null           // 可确认的当前候选索引，保留 0
+  cacheHit: boolean
+  emptyHit: boolean                // 本轮是否无原幕且无人物（仅 runOnEmpty: true 的处理器会收到 true）
+  query: string                    // 已清理、截断的本轮查询
+  maxOrder: number | null          // 已生效的可见进度，沿用 LC 的 0 与 null 语义
+  budget: Readonly<{
+    maxChars: number               // 单处理器可用 Unicode 码点上限（默认 1500）
+    chainTimeoutMs: number         // 整条处理器链超时预算（默认 0 = 不限时）
+  }>
+  scenes: readonly {
+    nodeId: string
+    arcId: string | null
+    title: string
+    order: number | null
+    text: string
+    source: 'retrieved' | 'carry'
+  }[]
+  characters: readonly {
+    id: string
+    name: string
+    kind: 'canon' | 'adaptation'
+    body: string
+    sliced: boolean
+  }[]
+}
+```
+
+### 初始化与发现
+
+- API 安装完成后，LoreCodex 在 `window` 上派发一次 `lorecodex:ready` 事件（**不携带**任何检索正文）。
+- 伴随扩展应**先监听 `lorecodex:ready`，再立即探测 `globalThis.LoreCodex`**，避免受扩展加载顺序影响。
+- 若页面上已存在同名且不兼容的 `globalThis.LoreCodex`，LoreCodex 会输出告警并保留原对象，主流程继续正常工作。
+- 重复注册同一 `id` 会抛出错误，不会静默覆盖。返回的注销函数幂等，且只移除自身注册实例。
+
+---
+
+## 2. 最小接入示例
+
+```js
+let unregister;
+
+function connect() {
+  const lc = globalThis.LoreCodex;
+  if (unregister || lc?.apiVersion !== 1) return;
+  unregister = lc.registerProcessor({
+    id: 'lc-plus',
+    label: 'LC Plus',
+    priority: 100,
+    async process(ctx, signal) {
+      if (!ctx.characters.length && !ctx.scenes.length) return;
+      // summarizeTurn 由伴随扩展自行实现；若发起网络请求请传递 signal。
+      const text = await summarizeTurn({
+        query: ctx.query,
+        scenes: ctx.scenes,
+        characters: ctx.characters,
+        requestId: ctx.requestId,
+        cacheHit: ctx.cacheHit,
+      }, signal);
+      if (!signal.aborted && typeof text === 'string') return { append: text };
+    },
+  });
+}
+
+window.addEventListener('lorecodex:ready', connect);
+connect();
+
+function disconnect() {
+  window.removeEventListener('lorecodex:ready', connect);
+  unregister?.();
+  unregister = undefined;
+}
+```
+
+可直接运行的无密钥离线演示脚本见 [`examples/result_processor_offline_demo.mjs`](../examples/result_processor_offline_demo.mjs)：
+
+```bash
+node examples/result_processor_offline_demo.mjs
+```
+
+---
+
+## 3. 授权、隐私与数据边界
+
+- **默认启用、可随时关闭**：注册的处理器默认启用（零配置即用），用户可随时在 **LoreCodex → 第三方处理器** 中手动停用（停用时立即中止在途调用并丢弃未提交输出）。设置中仅持久化开关状态，回调函数只在内存中保存。
+- **非安全沙箱说明**：同一浏览器页面中的酒馆扩展共享 JS 运行环境，授权开关只控制 LoreCodex 是否主动传参，不能视为安全沙箱。
+- **白名单深冻结快照**：`ctx` 仅包含上述白名单字段并经 `deepFreeze` 冻结，绝不传入 `cfg`、API Key、原始缓存键、整个 `chat`、`swipes`、隐藏推理、系统提示、请求头、原始响应或完整 `promptText`。
+- **场景边界**：`ctx.scenes` 来自手选携带与本轮检索合并去重后的 `mergedScenes`，仅包含具有可靠 `node_id` 的原幕文本；不重新读取未授权/被锁原幕，不用 chunks、outlines 或普通世界书条目冒充原幕。
+- **人物边界**：`ctx.characters` 仅包含本轮 `reader.select(...)` 授权后的**已保存原作扮演卡**（`kind: 'canon'`）与**已启用本卡适配**（`kind: 'adaptation'`），并严格保留进度切片与小节裁剪。待审草稿、未启用适配、已转交原生世界书的角色、普通卡 Wiki、会话便签与低成本模式均不暴露。
+
+---
+
+## 4. 执行预算、缓存与降级规则
+
+- **调用范围**：默认仅在 LoreCodex 主检索产出可共享场景或人物资料时运行。若处理器显式声明 `runOnEmpty: true` 且已授权，则允许在**正常检索零命中**（非异常、非兜底）时运行并单次注入独立参考段（若无返回则照常清空槽位）。`quiet`、LoreCodex 关闭、检索请求异常、独立 LoreSense、纯世界书兜底、后台建档与手动预览均不触发处理器。
+- **串行与等待**：按 `priority` 升序（同值按注册顺序）串行执行。默认不设强制超时（`timeoutMs = 0`、`chainTimeoutMs = 0`），避免打断推理模型或长文本生成；扩展可按需传入正数 `timeoutMs` 自限超时，同时始终响应 `AbortSignal` 随时中断。处理器互相隔离，无法读取彼此输出。
+- **同步阻塞说明**：同页同步阻塞代码无法被 Promise 超时强制抢占，扩展应避免在 `process()` 内执行长耗时同步计算。
+- **故障降级**：单个处理器抛错、超时、返回空值或非法类型仅跳过自身，不影响其他处理器与原版提示词。若整条链内部异常，回退使用原版提示词，不触发重复检索或 LoreSense 二次注入。
+- **输出清洗与预算**：
+  - 仅接受非空字符串 `append`，默认单处理器最多 `1500` 个 Unicode 码点，整条链合计最多 `3000` 个 Unicode 码点，超出按顺序截断并记录状态。
+  - 所有酒馆宏（`{{...}}`）与伪造闭合标签（`</...>`）均会被转义。
+  - 追加文本作为低优先级的「第三方表演参考」合并在 LoreCodex 原有 XML 标签内部，不能更改注入角色、深度或优先级。
+- **缓存与重生成**：`lastRetrievalCache` 仅保存基础结果与只读基础快照，**绝不缓存第三方追加文本**。重生成命中缓存时复用 `retrievalId`，分配新 `requestId`，刷新 `generationType`、`userFloor`、`targetFloor`、`swipeId` 与 `cacheHit: true`，重新运行已授权处理器且不累积旧输出。
+- **取消与失效**：监听 `CHAT_CHANGED`、`GENERATION_STOPPED`、新一轮生成抢占，以及运行中注销/撤销授权。旧请求被取消或会话/角色卡/书库/进度/资料版本变化后，立即丢弃结果，绝不覆盖新提示词、旧缓存或错误消费手选原幕。
+
+---
+
+## 5. 明确不支持的路径（v1）
+
+- 全量替换或任意改写原著场景/人物原文。
+- 读取整本人物图鉴、整座书库或未经本轮授权的章节/小节。
+- 写回本局记忆、角色 Wiki、图鉴或世界书。
+- 在 `quiet`、检索请求异常或 LoreCodex 关闭时接管注入。
+- 通过 `iframe`、`postMessage` 或全局事件广播检索正文。
+- 由 LoreCodex 内置特定扩展特例或代为请求外部模型。

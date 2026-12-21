@@ -355,7 +355,8 @@ lorecodex/
 ├── manifest.json          # 仓库根清单（供 SillyTavern / TauriTavern 通过 GitHub URL 安装）
 ├── cordis.patch.yml       # DeepSeek Harness (dsh / @deepseek-ai/cordis) 插件声明
 ├── docs/
-│   └── NATIVE-LOREBOOK-SYNC.md  # 本卡适配同步至酒馆原生世界书说明
+│   ├── NATIVE-LOREBOOK-SYNC.md  # 本卡适配同步至酒馆原生世界书说明
+│   └── RESULT-PROCESSORS.md     # 第三方检索结果处理接口 v1 接入文档（globalThis.LoreCodex）
 ├── extension/
 │   └── st-tree-lore/      # 酒馆纯前端扩展（默认免后台）
 │       ├── index.js       # 侧边栏面板、generate_interceptor 注入、角色绑定与斜杠命令

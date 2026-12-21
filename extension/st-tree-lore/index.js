@@ -1,4 +1,5 @@
-import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles } from './engine/role_wiki.js';
+import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles, canonPage } from './engine/role_wiki.js';
+import { createResultProcessorRegistry, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -111,6 +112,7 @@ const defaultSettings = {
     loreSenseMode: 'auto',
     loreSenseMaxChars: 16000,
     loreSenseMaxEntries: 0,
+    resultProcessors: {},
 };
 
 let corporaCache = [];
@@ -126,6 +128,40 @@ let lastLocalStorageError = '';
 let lastInjectionSnapshot = null;
 // 重生成时只忽略最后一条用户消息之后的回复，前文编辑必须使缓存失效。
 let lastRetrievalCache = null;
+let dataVersion = 0;
+let requestSeq = 0;
+let retrievalSeq = 0;
+let renderProcessorsPanel = null;
+
+function nextRequestId() {
+    return `lc_req_${Date.now()}_${++requestSeq}`;
+}
+
+function nextRetrievalId() {
+    return `lc_ret_${Date.now()}_${++retrievalSeq}`;
+}
+
+const resultProcessorRegistry = createResultProcessorRegistry({
+    getConfig: () => getSettings().resultProcessors,
+    setConfig: (next) => {
+        const cfg = getSettings();
+        cfg.resultProcessors = normalizeProcessorSettings(next);
+        saveSettingsDebounced();
+    },
+    onChange: () => {
+        try { renderProcessorsPanel?.(); } catch (_) {}
+    },
+});
+installGlobalApi(globalThis, resultProcessorRegistry, {
+    targetWindow: typeof window !== 'undefined' ? window : null,
+});
+if (event_types?.GENERATION_STOPPED) {
+    eventSource?.on?.(event_types.GENERATION_STOPPED, () => {
+        if (activeRetrievalAbort) {
+            try { activeRetrievalAbort.abort(); } catch (_) {}
+        }
+    });
+}
 
 const batchEditors = new WeakMap();
 
@@ -340,16 +376,18 @@ function getSettings() {
         extension_settings[MODULE_NAME] = {
             ...defaultSettings,
             charBindings: {},
+            resultProcessors: {},
         };
     } else {
         for (const [k, v] of Object.entries(defaultSettings)) {
             if (extension_settings[MODULE_NAME][k] === undefined) {
-                extension_settings[MODULE_NAME][k] = k === 'charBindings' ? {} : v;
+                extension_settings[MODULE_NAME][k] = (k === 'charBindings' || k === 'resultProcessors') ? {} : v;
             }
         }
         if (!extension_settings[MODULE_NAME].charBindings || typeof extension_settings[MODULE_NAME].charBindings !== 'object') {
             extension_settings[MODULE_NAME].charBindings = {};
         }
+        extension_settings[MODULE_NAME].resultProcessors = normalizeProcessorSettings(extension_settings[MODULE_NAME].resultProcessors);
     }
     extension_settings[MODULE_NAME].storageMode = normalizeStorageMode(extension_settings[MODULE_NAME].storageMode);
     applyStorageMode(extension_settings[MODULE_NAME]);
@@ -769,8 +807,11 @@ async function refreshLocalPacks() {
         for (const id of localAgentsCache.keys()) {
             if (!unchanged(id)) localAgentsCache.delete(id);
         }
-        const cachedId = lastRetrievalCache?.snapshot.corpus_id;
-        if (cachedId && (localPacksMap.has(cachedId) || next.has(cachedId)) && !unchanged(cachedId)) lastRetrievalCache = null;
+        const cachedId = lastRetrievalCache?.snapshot?.corpus_id;
+        if (cachedId && (localPacksMap.has(cachedId) || next.has(cachedId)) && !unchanged(cachedId)) {
+            lastRetrievalCache = null;
+            dataVersion++;
+        }
         localPackStorage = storageMode;
         localPacksCache = rows;
         localPacksMap.clear();
@@ -1107,6 +1148,16 @@ function renderLastPreview(cfg) {
         const actLabel = lmSaved.action === 'created' ? '新录' : lmSaved.action === 'merged' ? '合并' : '复用';
         memDetails.push(`手账${actLabel}：《${escHtml(lmSaved.topic)}》`);
     }
+    const procReports = Array.isArray(snap.processorReports) ? snap.processorReports : [];
+    if (procReports.length) {
+        const statusLabels = { ok: '成功', skipped: '跳过', timeout: '超时', error: '错误', aborted: '取消' };
+        const parts = procReports.map((r) => {
+            const st = statusLabels[r.status] || r.status;
+            const extra = r.chars ? ` · +${r.chars}字${r.truncated ? '(截断)' : ''}` : '';
+            return `${escHtml(r.id)}:${st}(${Number(r.ms) || 0}ms${extra})`;
+        });
+        memDetails.push('第三方处理器 · ' + parts.join('、'));
+    }
     const memBlock = memDetails.length
         ? `<div class="lorecodex-muted" style="font-size:0.86em;line-height:1.45;">${memDetails.join(' · ')}</div>`
         : '';
@@ -1206,8 +1257,128 @@ function escapeClosingXmlTag(text, xmlTag) {
     return String(text || '').replace(new RegExp(`</\\s*${safeTag}\\s*>`, 'gi'), `&lt;/${xmlTag}&gt;`);
 }
 
-async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, fastRecallBundle = null, carry, timer }) {
+async function commitTurnResult({
+    base,
+    cfg,
+    turnCtx,
+    cacheHit = false,
+    cacheKey = '',
+    dataFallbackNote = false,
+    carry = [],
+    clear,
+}) {
+    const {
+        ctrl = null,
+        signal = null,
+        requestId = nextRequestId(),
+        generationType = 'unknown',
+        userFloor = null,
+        targetFloor = null,
+        swipeId = null,
+        chatIdAtStart = '',
+        wikiKey = '',
+        corpusAtStart = '',
+        maxOrderAtStart = null,
+        dataVersionAtStart = dataVersion,
+    } = turnCtx || {};
+
+    const isStillValid = () => {
+        if (signal?.aborted) return false;
+        if (ctrl && activeRetrievalAbort !== ctrl) return false;
+        const liveCfg = getSettings();
+        if (!liveCfg.enabled) return false;
+        const liveCtx = getContext();
+        if ((liveCtx?.chatId ?? '') !== chatIdAtStart) return false;
+        if (currentWikiKey(liveCtx, liveCfg) !== wikiKey) return false;
+        if (wikiCorpus(liveCfg) !== corpusAtStart) return false;
+        if (normalizeMaxOrder(liveCfg.maxOrder) !== maxOrderAtStart) return false;
+        if (dataVersion !== dataVersionAtStart) return false;
+        return true;
+    };
+
+    if (!isStillValid()) return true;
+
+    let procResult = { blocks: [], reports: [], totalChars: 0, aborted: false };
+    const hasShareable = (base.baseScenes?.length || 0) > 0 || (base.baseCharacters?.length || 0) > 0;
+    const allowEmptyRun = !hasShareable && base.allowRunOnEmpty === true;
+    if ((hasShareable && resultProcessorRegistry.hasAuthorized())
+        || (allowEmptyRun && resultProcessorRegistry.hasAuthorized({ emptyHit: true }))) {
+        try {
+            const turn = projectTurnSnapshot({
+                requestId,
+                retrievalId: base.retrievalId,
+                chatId: chatIdAtStart || null,
+                corpusId: base.corpusId,
+                generationType,
+                userFloor,
+                targetFloor,
+                swipeId,
+                cacheHit,
+                query: base.query,
+                maxOrder: base.maxOrder,
+                scenes: base.baseScenes,
+                characters: base.baseCharacters,
+            });
+            procResult = await runResultProcessors({
+                registry: resultProcessorRegistry,
+                turn,
+                signal,
+            });
+        } catch (_) {
+            procResult = { blocks: [], reports: [], totalChars: 0, aborted: Boolean(signal?.aborted) };
+        }
+    }
+
+    if (procResult.aborted || !isStillValid()) return true;
+
+    let finalPromptText = base.basePromptText;
+    if (procResult.blocks.length) {
+        try {
+            const finalAssembled = assembleUnifiedPrompt({
+                framing: base.framing,
+                data: base.dataForAssemble,
+                cfg,
+                wikiPages: base.wikiPages,
+                worldbookEntries: base.worldbookEntries,
+                processorSections: procResult.blocks,
+                escapeClosingXmlTag,
+            });
+            finalPromptText = finalAssembled.text;
+        } catch (_) {
+            finalPromptText = base.basePromptText;
+        }
+    }
+
+    lastInjectionSnapshot = {
+        ...base.snapshot,
+        skip: !finalPromptText,
+        reused: cacheHit,
+        timing: cacheHit ? null : base.snapshot.timing,
+        prompt_chars: finalPromptText.length,
+        processorReports: procResult.reports,
+    };
+
+    if (!cacheHit && cacheKey && !dataFallbackNote) {
+        lastRetrievalCache = {
+            key: cacheKey,
+            skip: !base.baseHasContent,
+            snapshot: base.snapshot,
+            base,
+        };
+    }
+
     const depth = normalizeDepth(cfg.depth);
+    clearLoreSenseInjection();
+    if (finalPromptText) {
+        setExtensionPrompt(PROMPT_TAG, finalPromptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+    } else {
+        clear();
+    }
+    if (carry.length) consumeCarry(cfg, carry);
+    return true;
+}
+
+async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, characterMetaMap = null, fastRecallBundle = null, carry, timer, turnCtx = null }) {
     const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
     const corpusMeta = corporaMap.get(corpusId) || null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
@@ -1215,6 +1386,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
 
     let data;
+    let searchFailed = false;
     try {
         data = await executeTreeSearchRequest(cfg, {
             corpus: corpusId || undefined,
@@ -1239,6 +1411,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         if (timer.phases.book == null) timer.mark('remote');
     } catch (err) {
         if (signal.aborted) return false;
+        searchFailed = true;
         timer.mark('failed');
         const errMsg = err?.message || String(err);
         console.warn('[LoreCodex] tree-search failed:', errMsg);
@@ -1343,8 +1516,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         }
     }
     if (!extra.length && !wikiPages.length && !finalWorldbookEntries.length && (data.skip || (!scenes.length && !chunks.length && !outlines.length && !data.guide))) {
-        consumeCarry(cfg, carry);
-        lastInjectionSnapshot = {
+        const emptySnap = {
             ...wikiInfo,
             corpus_id: data.corpus_id || corpusId,
             corpus_name: data.corpus_name || corpusMeta?.name || corpusId,
@@ -1357,19 +1529,48 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             scenes: [],
             outlines: [],
         };
-        lastRetrievalCache = cacheKey && !data.fallback_note ? { key: cacheKey, promptText: '', skip: true, snapshot: lastInjectionSnapshot } : null;
+        const activeMeta = corporaMap.get(data.corpus_id || corpusId) || corpusMeta;
+        const effectiveMaxOrder = limit !== undefined ? limit : maxOrder;
+        const emptyBase = {
+            retrievalId: nextRetrievalId(),
+            corpusId: data.corpus_id || corpusId,
+            query,
+            maxOrder: effectiveMaxOrder,
+            framing: getEffectiveFraming(activeMeta, cfg),
+            dataForAssemble: { max_order: data.max_order, scenes: [] },
+            wikiPages: [],
+            worldbookEntries: [],
+            basePromptText: '',
+            baseHasContent: false,
+            baseWorldbookCount: 0,
+            baseScenes: [],
+            baseCharacters: [],
+            allowRunOnEmpty: !searchFailed && !data.fallback_note,
+            snapshot: emptySnap,
+        };
         console.debug(`[LoreCodex] skipped (${data.took_ms}ms): ${data.reason || 'no hit'}`);
-        clear();
-        clearLoreSenseInjection();
-        return true;
+        return await commitTurnResult({
+            base: emptyBase,
+            cfg,
+            turnCtx,
+            cacheHit: false,
+            cacheKey,
+            dataFallbackNote: Boolean(data.fallback_note) || searchFailed,
+            carry,
+            clear,
+        });
     }
 
     const activeMeta = corporaMap.get(data.corpus_id || corpusId) || corpusMeta;
     const framing = getEffectiveFraming(activeMeta, cfg);
-    const mergedScenes = [...extra, ...(data.skip ? [] : scenes.filter(s => !extra.some(e => e.node_id === s.node_id)))];
+    const taggedCarry = extra.map((s) => ({ ...s, _lcSource: 'carry' }));
+    const taggedRetrieved = (data.skip ? [] : scenes.filter(s => !extra.some(e => e.node_id === s.node_id)))
+        .map((s) => ({ ...s, _lcSource: 'retrieved' }));
+    const mergedScenes = [...taggedCarry, ...taggedRetrieved];
+    const dataForAssemble = { ...(data.skip ? { max_order: data.max_order } : data), scenes: mergedScenes };
     const assembled = assembleUnifiedPrompt({
         framing,
-        data: { ...(data.skip ? { max_order: data.max_order } : data), scenes: mergedScenes },
+        data: dataForAssemble,
         cfg,
         wikiPages,
         worldbookEntries: finalWorldbookEntries,
@@ -1377,7 +1578,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
     });
     const promptText = assembled.text;
 
-    lastInjectionSnapshot = {
+    const baseSnapshot = {
         ...wikiInfo,
         corpus_id: data.corpus_id || corpusId,
         corpus_name: data.corpus_name || activeMeta?.name || corpusId,
@@ -1393,17 +1594,47 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         run_id: data.run_id || '',
         prompt_chars: promptText.length,
     };
-    lastRetrievalCache = cacheKey && !data.fallback_note ? { key: cacheKey, promptText, skip: !assembled.hasContent, snapshot: lastInjectionSnapshot } : null;
+
+    const effectiveMaxOrder = limit !== undefined ? limit : maxOrder;
+    const projectedBase = projectTurnSnapshot({
+        requestId: '',
+        retrievalId: '',
+        chatId: chatIdAtStart || null,
+        corpusId: data.corpus_id || corpusId,
+        query,
+        maxOrder: effectiveMaxOrder,
+        scenes: mergedScenes,
+        wikiPages,
+        characterMetaMap: characterMetaMap instanceof Map ? characterMetaMap : new Map(),
+    });
+    const baseRecord = {
+        retrievalId: nextRetrievalId(),
+        corpusId: data.corpus_id || corpusId,
+        query,
+        maxOrder: effectiveMaxOrder,
+        framing,
+        dataForAssemble,
+        wikiPages,
+        worldbookEntries: finalWorldbookEntries,
+        basePromptText: promptText,
+        baseHasContent: assembled.hasContent,
+        baseWorldbookCount: assembled.worldbookCount,
+        baseScenes: projectedBase.scenes,
+        baseCharacters: projectedBase.characters,
+        snapshot: baseSnapshot,
+    };
 
     console.log(`[LoreCodex] Unified inject [${data.corpus_id}] ${mergedScenes.length} scenes, ${wikiPages.length} wiki, ${assembled.worldbookCount} worldbook (${data.took_ms}ms, turns=${data.turns})`, data.trace);
-    clearLoreSenseInjection();
-    if (promptText) {
-        setExtensionPrompt(PROMPT_TAG, promptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
-    } else {
-        clear();
-    }
-    consumeCarry(cfg, carry);
-    return true;
+    return await commitTurnResult({
+        base: baseRecord,
+        cfg,
+        turnCtx,
+        cacheHit: false,
+        cacheKey,
+        dataFallbackNote: Boolean(data.fallback_note),
+        carry,
+        clear,
+    });
 }
 
 /** 用户原话里明确要求引用原文时，按精确查原文处理。 */
@@ -1447,15 +1678,25 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     ]);
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
-    const roles = activeCardRoles(adapted, normalizeMaxOrder(cfg.maxOrder));
+    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const roles = activeCardRoles(adapted, maxOrder);
     // People handed to the native lorebook must not be injected a second time from the shared original.
     const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
+    const canonProfiles = archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : [];
+    const characterMetaMap = new Map();
+    for (const r of roles) {
+        characterMetaMap.set(r.id, { name: r.entityId || r.title, kind: 'adaptation' });
+    }
+    for (const profile of canonProfiles) {
+        const page = canonPage(profile, { maxOrder });
+        if (page) characterMetaMap.set(page.id, { name: profile.name, kind: 'canon' });
+    }
     const wiki = memory || archive?.enabled || roles.length ? {
         ...cardWiki, pages: [...(cardWiki?.pages || []), ...roles], session: memory?.state.priorItems,
         adaptationRevision: roles.length || handed.size ? adapted.revision : undefined,
-        canon: archive?.enabled ? archive.profiles.filter(p => !handed.has(p.name)) : undefined, canonRevision: archive?.revision,
+        canon: archive?.enabled ? canonProfiles : undefined, canonRevision: archive?.revision,
     } : cardWiki;
-    return { wikiKey, wiki, memory, archive };
+    return { wikiKey, wiki, memory, archive, characterMetaMap };
 }
 
 function getActiveCorpusAliases(cfg) {
@@ -1465,6 +1706,34 @@ function getActiveCorpusAliases(cfg) {
     const cachedAgent = localAgentsCache.get(corpusId);
     if (cachedAgent?.aliases && typeof cachedAgent.aliases === 'object') return cachedAgent.aliases;
     return {};
+}
+
+function resolveTurnFloorMeta(ctx, msgs, generationType) {
+    const hasRealChat = Array.isArray(ctx?.chat) && ctx.chat.length > 0 && msgs === ctx.chat;
+    if (!hasRealChat) {
+        return { userFloor: null, targetFloor: null, swipeId: null };
+    }
+    let userFloor = null;
+    for (let i = msgs.length - 1; i >= 0; i--) {
+        const m = msgs[i];
+        if (m && m.is_user && !m.is_system && m.mes) {
+            userFloor = i;
+            break;
+        }
+    }
+    let targetFloor = null;
+    let swipeId = null;
+    if (generationType === 'swipe' || generationType === 'regenerate' || generationType === 'continue') {
+        const lastIdx = msgs.length - 1;
+        const lastMsg = lastIdx >= 0 ? msgs[lastIdx] : null;
+        if (lastMsg && !lastMsg.is_user && !lastMsg.is_system) {
+            targetFloor = lastIdx;
+            if (Number.isSafeInteger(lastMsg.swipe_id) && lastMsg.swipe_id >= 0) {
+                swipeId = lastMsg.swipe_id;
+            }
+        }
+    }
+    return { userFloor, targetFloor, swipeId };
 }
 
 let activeRetrievalAbort = null;
@@ -1482,28 +1751,51 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
         const { query, onDemand, sessionRecall, externalRecall } = preloaded?.input || buildRetrievalInput(msgs, cfg.stripTags);
         if (!query) { clear(); return false; }
         const recentChat = collectRecentChat(msgs, cfg.recentTurns, cfg.stripTags);
-        const { wikiKey, wiki, memory, archive } = preloaded?.wikiState || await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall);
+        const { wikiKey, wiki, memory, archive, characterMetaMap } = preloaded?.wikiState || await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall);
         if (signal.aborted || currentWikiKey(getContext(), cfg) !== wikiKey || (getContext()?.chatId ?? '') !== chatIdAtStart) return true;
         const fastWbSig = Array.isArray(fastRecallBundle?.worldbookEntries)
             ? fastRecallBundle.worldbookEntries.map((e) => e.id).join(',')
             : '';
         const carry = preloaded?.carry || [];
+        const turnCtx = preloaded?.turnCtx || {
+            ctrl: null,
+            signal,
+            requestId: nextRequestId(),
+            generationType: 'unknown',
+            ...resolveTurnFloorMeta(ctx, msgs, 'unknown'),
+            chatIdAtStart,
+            wikiKey,
+            corpusAtStart: wikiCorpus(cfg),
+            maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder),
+            dataVersionAtStart: dataVersion,
+        };
         const cacheKey = carry.length ? '' : retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig]);
         if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
-            lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true, timing: null };
-            clearLoreSenseInjection();
-            if (lastRetrievalCache.skip || !lastRetrievalCache.promptText) {
-                clear();
-            } else {
-                setExtensionPrompt(PROMPT_TAG, lastRetrievalCache.promptText, extension_prompt_types.IN_CHAT, normalizeDepth(cfg.depth), false, extension_prompt_roles.SYSTEM);
+            if (lastRetrievalCache.base) {
+                console.log('[LoreCodex] Reused the previous retrieval (same user message)');
+                return await commitTurnResult({
+                    base: lastRetrievalCache.base,
+                    cfg,
+                    turnCtx,
+                    cacheHit: true,
+                    cacheKey,
+                    dataFallbackNote: false,
+                    carry: [],
+                    clear,
+                });
             }
-            console.log('[LoreCodex] Reused the previous retrieval (same user message)');
-            return true;
+            if (lastRetrievalCache.skip) {
+                lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true, timing: null, processorReports: [] };
+                clearLoreSenseInjection();
+                clear();
+                console.log('[LoreCodex] Reused the previous retrieval (same user message)');
+                return true;
+            }
         }
         lastRetrievalCache = null;
         if (!retrievalProgress.el) startRetrievalProgress(cfg);
         const turns = memory ? collectRecentChat(msgs.slice(0, memory.state.through + 1), cfg.recentTurns, cfg.stripTags) : recentChat;
-        return await runTreeRetrieval(cfg, ctx, turns, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey, signal, chatIdAtStart, wikiKey, wiki, memory, fastRecallBundle, carry, timer });
+        return await runTreeRetrieval(cfg, ctx, turns, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey, signal, chatIdAtStart, wikiKey, wiki, memory, characterMetaMap, fastRecallBundle, carry, timer, turnCtx });
     } catch (err) {
         if (signal.aborted) return false;
         console.warn('[LoreCodex] retrieval failed:', err);
@@ -2039,12 +2331,16 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
         }
         const ctx = getContext();
         const chatIdAtStart = ctx?.chatId ?? '';
+        const generationType = typeof type === 'string' && type.trim() ? type.trim() : 'unknown';
         const msgs = Array.isArray(ctx?.chat) && ctx.chat.length ? ctx.chat : (Array.isArray(chat) ? chat : []);
+        const floorMeta = resolveTurnFloorMeta(ctx, msgs, generationType);
+        const requestId = nextRequestId();
+        const dataVersionAtStart = dataVersion;
         const input = buildRetrievalInput(msgs, cfg.stripTags);
         const carry = carryScope === carryKey(cfg) ? [...carriedNodes.keys()] : [];
         const wikiState = input.query
             ? await loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, input.externalRecall)
-            : { wikiKey: '', wiki: null, memory: null, archive: null };
+            : { wikiKey: '', wiki: null, memory: null, archive: null, characterMetaMap: new Map() };
         if (ctrl.signal.aborted) return;
 
         // Stage 1: Unified LoreSense fast recall across ST worldbooks, card Wiki, and canon profiles.
@@ -2059,9 +2355,21 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
 
         // Stage 2: Tree Agent unified decision + single prompt assembly.
         timer.mark('world');
+        const turnCtx = {
+            ctrl,
+            signal: ctrl.signal,
+            requestId,
+            generationType,
+            ...floorMeta,
+            chatIdAtStart,
+            wikiKey: wikiState.wikiKey,
+            corpusAtStart: wikiCorpus(cfg),
+            maxOrderAtStart: normalizeMaxOrder(cfg.maxOrder),
+            dataVersionAtStart,
+        };
         const agentOk = await runLoreRetrieval(chat, ctrl.signal, {
             fastRecallBundle,
-            preloaded: { msgs, input, wikiState, carry, timer },
+            preloaded: { msgs, input, wikiState, carry, timer, turnCtx },
         }).catch((e) => {
             console.warn('[LoreCodex]', e);
             return false;
@@ -2340,6 +2648,7 @@ jQuery(async () => {
 
     let unboundBaseline = null;
     eventSource.on(event_types.CHAT_CHANGED, () => {
+        dataVersion++;
         carriedNodes.clear();
         renderCarry(cfg);
         document.getElementById('lorecodex_wiki_dialog')?.close();
@@ -2641,6 +2950,11 @@ jQuery(async () => {
                             </details>
                         </div>
                     </details>
+                    <details id="lorecodex_processors_box" class="lorecodex-adv" style="display:none;">
+                        <summary id="lorecodex_processors_summary">第三方处理器</summary>
+                        <div class="lorecodex-muted">已注册的伴随扩展默认启用，可将本轮允许注入的原幕片段与人物资料传入该扩展及其辅助模型，可随时在此手动关闭（注意：同页扩展共享浏览器运行环境，此开关仅控制 LoreCodex 是否主动传参，并非安全沙箱）。</div>
+                        <div id="lorecodex_processors_list"></div>
+                    </details>
                 </div>
 
                 <div id="lorecodex_last_preview" class="lorecodex-sec"></div>
@@ -2676,6 +2990,7 @@ jQuery(async () => {
             const isCurrent = () => corpus === wikiCorpus(cfg) && key === currentWikiKey(getContext(), cfg) && chatId === getContext()?.chatId;
             if (!isCurrent()) return;
             const invalidate = () => {
+                dataVersion++;
                 activeRetrievalAbort?.abort();
                 lastRetrievalCache = lastInjectionSnapshot = null;
                 clearInjection(cfg);
@@ -2896,6 +3211,57 @@ jQuery(async () => {
         renderCarry(cfg);
         saveSettingsDebounced();
     });
+
+    const renderProcessorsList = () => {
+        const outer = $('#lorecodex_processors_box');
+        const box = $('#lorecodex_processors_list');
+        const summary = $('#lorecodex_processors_summary');
+        const items = resultProcessorRegistry.list();
+        if (outer.length) outer.toggle(items.length > 0);
+        if (summary.length) {
+            if (!items.length) {
+                summary.text('第三方处理器');
+            } else {
+                const enabledCount = items.filter((i) => i.enabled).length;
+                const disabledCount = items.length - enabledCount;
+                const parts = [];
+                if (enabledCount) parts.push(`${enabledCount} 已启用`);
+                if (disabledCount) parts.push(`${disabledCount} 已停用`);
+                summary.text(`第三方处理器（${parts.join(' · ')}）`);
+            }
+        }
+        if (!box.length) return;
+        if (!items.length) {
+            box.html('<div class="lorecodex-muted">暂无已注册的第三方处理器。</div>');
+            return;
+        }
+        const statusLabels = { ok: '成功', skipped: '跳过', timeout: '超时', error: '错误', aborted: '取消' };
+        box.html(items.map((item) => {
+            const st = item.lastStatus
+                ? `${statusLabels[item.lastStatus.status] || item.lastStatus.status} · ${Number(item.lastStatus.ms) || 0}ms${item.lastStatus.chars ? ` · +${item.lastStatus.chars}字${item.lastStatus.truncated ? '(截断)' : ''}` : ''}`
+                : '尚未运行';
+            const modeTag = item.runOnEmpty ? ' · 含零命中' : '';
+            const timeoutLabel = item.timeoutMs > 0 ? `超时 ${item.timeoutMs}ms` : '不限时';
+            return `<div class="lorecodex-conn-bar" style="align-items:flex-start;gap:8px;margin-top:6px;">
+                <div style="min-width:0;flex:1;">
+                    <div><strong>${escHtml(item.label)}</strong> <code>${escHtml(item.id)}</code></div>
+                    <div class="lorecodex-muted">${timeoutLabel} · 优先级 ${item.priority}${modeTag} · 最近：${escHtml(st)}</div>
+                </div>
+                <label class="lorecodex-switch" title="开启后向该处理器传入本轮允许注入的资料">
+                    <input type="checkbox" class="lorecodex-proc-toggle" data-proc-id="${escHtml(item.id)}" ${item.enabled ? 'checked' : ''} />
+                    <span class="lorecodex-switch-track"></span>
+                    <span class="lorecodex-switch-label">${item.enabled ? '已启用' : '已停用'}</span>
+                </label>
+            </div>`;
+        }).join(''));
+        box.find('.lorecodex-proc-toggle').on('change', function () {
+            const id = String(this.dataset.procId || '');
+            const enabled = $(this).prop('checked');
+            resultProcessorRegistry.setEnabled(id, enabled);
+        });
+    };
+    renderProcessorsPanel = renderProcessorsList;
+    renderProcessorsList();
 
     $('#lorecodex_loresense_enabled').on('change', function () {
         cfg.loreSenseEnabled = $(this).prop('checked');

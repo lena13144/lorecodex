@@ -6,6 +6,7 @@ import { spawn, execFile, execFileSync, spawnSync } from 'child_process';
 import { fileURLToPath } from 'url';
 import { createRequire } from 'module';
 import { testStExtension } from './verify_st_extension.mjs';
+import { testResultProcessors } from './verify_result_processors.mjs';
 import { testWiki } from './verify_wiki.mjs';
 import { testCanonResearch } from './verify_canon_research.mjs';
 import { promisify } from 'util';
@@ -4443,6 +4444,7 @@ async function main() {
 
     await testLibrarianMemory();
 
+    await testResultProcessors();
     await testStExtension();
 
 async function testCustomHeaders() {
