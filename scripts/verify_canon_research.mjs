@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { createRequire } from 'node:module';
-import { openBatchResearchQueue, openResearchJob } from '../extension/st-tree-lore/canon_jobs.js';
+import { draftWriter, openBatchResearchQueue, openResearchJob } from '../extension/st-tree-lore/canon_jobs.js';
 import { newResearch, researchBudget, researchCost } from '../extension/st-tree-lore/engine/canon_research.js';
 import { auditCanonCardLocally, createWikiReader, canonPage, visibleWikiPages, verifyCanonProfile } from '../extension/st-tree-lore/engine/role_wiki.js';
 import { createBrowserTreeAgent } from '../extension/st-tree-lore/engine/tree_agent.js';
@@ -108,6 +108,8 @@ export async function testCanonResearch() {
   assert.equal(canonPage({ ...mixed, facts: [{ ...mixed.facts[0], order: null }] }, { maxOrder: 1 }).order, null);
 
   const modes = ['update', 'create', 'deep'];
+  assert.equal(researchBudget({ mode: 'create' }).auditLimit, 2);
+  assert.throws(() => researchBudget({ mode: 'create', auditLimit: 0 }));
   assert.deepEqual(modes.map(mode => researchBudget({ mode }).turns), [12, 32, 64]);
   assert.throws(() => researchBudget({ mode: 'create', turns: 65 }));
   assert.throws(() => researchBudget({ mode: 'update', turns: 25 }));
@@ -300,7 +302,26 @@ export async function testCanonResearch() {
       await restored.start('小岚', options);
       assert.equal(stored().auditRounds, 2);
       assert.equal(stored().audit.status, 'issues');
-      assert.match(stored().reason, /人工复核/);
+      assert.match(stored().reason, /人工核准/);
+      const archive = { revision: 0, profiles: [], drafts: [] };
+      const write = draftWriter(archive, 'canon', async (key, value, opts) => {
+        assert.equal(opts.expectedRevision, archive.revision);
+        records.set(key, structuredClone(value));
+        return true;
+      });
+      await write(stored(), 1, true);
+      const draft = archive.drafts[0];
+      assert.equal(draft.checkpoint.turn, stored().turn);
+      assert.throws(() => restored.continueAudit({ auditLimit: 2 }, draft), /提高/);
+      await restored.continueAudit({ auditLimit: 3, turns: 32 }, draft);
+      assert.equal(stored().auditRounds, 3);
+      await write(stored(), 2);
+      assert.equal(archive.drafts.length, 1);
+      assert.equal(archive.profiles.length, 0);
+      assert.ok(archive.drafts[0].previousIssues.length);
+      archive.drafts = [];
+      await write(stored(), 2, true);
+      assert.equal(archive.drafts.length, 0, 'do not restore a resolved draft');
       for (const turns of [4, 5]) {
         await restored.start('小岚', { mode: 'create', turns });
         assert.equal(stored().audit.status, turns === 4 ? 'unchecked' : 'issues');

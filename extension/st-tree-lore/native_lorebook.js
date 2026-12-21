@@ -60,10 +60,18 @@ export async function syncRoleToBook({ st, card, role, ask = confirm }) {
     const file = stem(avatar);
     if (!wi.world_info.charLore?.find(e => e.name === file)?.extraBooks?.includes(book)) await wi.charUpdateAddAuxWorld(avatar, book);
     await st.saveSettings();
-    const settings = JSON.parse((await (await fetch('/api/settings/get', { method: 'POST', headers: st.headers(), body: '{}' })).json()).settings);
-    const lore = settings.world_info_settings?.world_info?.charLore || settings.world_info?.charLore;
-    if (!lore?.find(e => e.name === file)?.extraBooks?.includes(book)) throw new Error('世界书已写入，但附加绑定未能保存。请在酒馆角色的附加世界书里手动添加「' + book + '」。');
-    return { book, uid: entry.uid, hash: hash(role.body) };
+    // During initialization ST can defer the settings write. Only acknowledge a persisted binding.
+    for (const wait of [0, 400, 1200, 2200]) {
+        if (wait) await new Promise(resolve => setTimeout(resolve, wait));
+        const response = await fetch('/api/settings/get', { method: 'POST', headers: st.headers(), body: '{}', cache: 'no-store' });
+        if (!response.ok) continue;
+        const settings = JSON.parse((await response.json()).settings);
+        const lore = settings.world_info_settings?.world_info?.charLore || settings.world_info?.charLore;
+        if (lore?.find(e => e.name === file)?.extraBooks?.includes(book)) {
+            return { book, uid: entry.uid, hash: hash(role.body) };
+        }
+    }
+    throw new Error('世界书已写入，但附加绑定未能保存。请在酒馆角色的附加世界书里手动添加「' + book + '」。');
 }
 
 // Soft retire: disable the entry (reversible) and leave the book and binding alone.

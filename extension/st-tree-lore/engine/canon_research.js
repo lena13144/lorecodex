@@ -79,7 +79,9 @@ export function researchBudget(options) {
         ![cost, input, output].every(v => Number.isFinite(v) && v >= 0) || (cost && (!input || !output))) {
         throw new Error('请检查 Token、分钟与费用预算。启用费用上限时须填写每百万输入和输出 Token 的价格。');
     }
-    return { mode, turns, tokens, minutes, cost, input, output };
+    const auditLimit = Number(options.auditLimit ?? 2);
+    if (!Number.isSafeInteger(auditLimit) || auditLimit < 1) throw new Error('自动审校上限须为正整数。');
+    return { mode, turns, tokens, minutes, cost, input, output, auditLimit };
 }
 
 export function budgetStop(state) {
@@ -221,8 +223,8 @@ export async function researchStep({ state, maxOrder, sceneFor, complete, maxTok
     if (local && (!local.ok || !audit)) {
         audit = { status: local.ok ? 'unchecked' : 'issues', issues: local.issues, checkedQuotes: local.checkedQuotes };
     }
-    const exhausted = '事实审校已达两轮，请人工复核';
-    if (auditRounds >= 2) return { reason: exhausted, audit, auditRounds, inbox: [] };
+    const exhausted = '事实审校已达 ' + budget.auditLimit + ' 次，可人工核准或继续自动审校';
+    if (auditRounds >= budget.auditLimit) return { reason: exhausted, audit, auditRounds, inbox: [] };
     const revise = card && audit?.status === 'issues';
     // A manually edited card may need audit before the researcher has even seen the focus.
     let focusPending = state.focusPending;
@@ -425,7 +427,7 @@ export async function researchStep({ state, maxOrder, sceneFor, complete, maxTok
     const madeProgress = verdict || draftChanged || readSet.size > prevReadSize || turn === 0;
     const nextStale = madeProgress ? 0 : state.stale + 1;
     const reason = verdict && audit.status === 'passed' ? '模型完成核查与事实审校'
-        : auditRounds >= 2 ? exhausted : nextStale >= 3 ? '连续三轮无新增进展' : '';
+        : auditRounds >= budget.auditLimit ? exhausted : nextStale >= 3 ? '连续三轮无新增进展' : '';
     const last = summaries.join('；').slice(0, 120);
 
     return {

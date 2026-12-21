@@ -143,7 +143,19 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                         <div class="actions"><button data-timeline>查看出场时间线</button><button data-study></button></div>
                         <div data-scenes hidden></div>
                     </div>
+                    <details data-audit-options hidden>
+                        <summary>自动审校与剩余预算</summary>
+                        <small data-audit-info></small>
+                        <label>自动审校上限<input type="number" class="text_pole" min="1" data-more-audit></label>
+                        <label>总 Token<input type="number" class="text_pole" min="1" data-more-tokens></label>
+                        <label>总轮数<input type="number" class="text_pole" min="1" data-more-turns></label>
+                        <label>总分钟<input type="number" class="text_pole" min="0.01" step="any" data-more-minutes></label>
+                        <label data-more-cost-label>总费用上限<input type="number" class="text_pole" min="0" step="any" data-more-cost></label>
+                    </details>
                     <div class="actions" data-approval>
+                        <button data-save-draft hidden>保存草稿</button>
+                        <button data-continue-audit hidden>继续自动审校</button>
+                        <button data-human-approve hidden>人工核准</button>
                         <button data-canon-accept hidden>核对通过，保存并开启</button>
                         <button data-dismiss hidden>放弃草稿</button>
                         <button data-revert hidden>撤销编辑</button>
@@ -163,6 +175,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                                     <option value="update">增量维护</option>
                                     <option value="deep">深度研究</option>
                                 </select>
+                                <label>自动审校上限<input class="text_pole" data-auditLimit type="number" min="1" value="2"></label>
                                 <label>总轮数<input class="text_pole" data-turns type="number" min="1" max="64" value="32"></label>
                             </div>
                             <details>
@@ -478,7 +491,13 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
         el('generate').disabled = studying || batching;
         selection();
     }
+    function refreshApproval(row) {
+        const saved = archive?.profiles.find(p => p.name === row.dataset.reviewName);
+        row.querySelector('small').textContent = saved?.humanApprovedAt >= Number(row.dataset.finished) &&
+            !queued().some(p => p.name === row.dataset.reviewName) ? '人工核准' : row.dataset.auditText;
+    }
     function render() {
+        dialog.querySelectorAll('[data-review-name]').forEach(refreshApproval);
         jobVisibility();
         el('reader').hidden = waitingForGate || tasks || !selected;
         el('tasks').hidden = waitingForGate || !archive || !tasks;
@@ -511,7 +530,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 checkCapacity(roles);
                 await saveAdaptations(roles);
                 render();
-                message('本卡适配已更新，原作档案与世界书保持不变。');
+                message('本卡适配状态已保存。可重新打开「本卡适配」查看同步状态。');
             },
         });
         const titles = status ? cardMatches(selected) : [];
@@ -526,13 +545,17 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
             : (order ? '最晚引文出自剧情序号 ' + order : '证据未标注序号') +
               (selected.card || edited ? '' : '，尚无扮演卡');
         const audit = !restricted && !missing && selected.audit;
-        const issues = audit?.issues || [];
+        const issues = [...(!restricted && !missing ? selected.previousIssues || [] : []), ...(audit?.issues || [])];
+        const approved = !edited && !review && Boolean(selected.humanApprovedAt);
+        el('human-approve').hidden = restricted || missing || editing || edited || review || approved;
         if (!restricted && !missing) {
             if (!selected.facts.length) el('gate').textContent = '手写扮演卡 · 不随剧情进度隐藏';
-            el('badges').append(badge(!edited && audit?.status === 'passed' ? '审校通过' : '待复核'));
+            el('badges').append(badge(approved ? '人工核准' : edited ? '待审校' : audit?.status === 'passed' ? '审校通过' :
+                audit?.status === 'issues' ? '存在问题' : '待审校'));
         }
         el('audit-issues').hidden = !issues.length;
-        el('audit-issues').replaceChildren(...issues.map(issue => node('li', issue.detail)));
+        el('audit-issues').replaceChildren(...[...new Set(issues.map(issue => issue.detail))]
+            .map(detail => node('li', (approved ? '审校意见（保留）· ' : '') + detail)));
         el('unfiled').hidden = !missing || editing;
         el('generate').hidden = !research;
         el('gate').hidden = missing && !editing;
@@ -551,8 +574,22 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
         renderCanonLocks();
         el('canon-preview').hidden = missing || blocked || evidence || editing;
         el('evidence').hidden = blocked || !evidence;
+        const checkpoint = review && selected.checkpoint;
+        const reviewing = review && (studying || batching);
+        const incomplete = review && !canonReady(selected.facts);
+        el('save-draft').hidden = !review || restricted || reviewing || !edited;
+        el('continue-audit').hidden = el('audit-options').hidden = !checkpoint || !research || restricted || reviewing;
+        el('continue-audit').textContent = incomplete || !selected.card ? '继续研究' : '继续自动审校';
+        if (checkpoint && !restricted) {
+            const used = checkpoint.usage.prompt + checkpoint.usage.completion;
+            el('audit-info').textContent = '已用 ' + checkpoint.turn + ' 轮、' + used + ' Token。审校未通过 ' +
+                (checkpoint.auditRounds || 0) + ' 次。预算按累计用量计算，继续前可提高上限。' +
+                (incomplete ? '请继续研究，补齐身份与来历、原初记忆后再核准。' : '');
+        }
+        el('dismiss').disabled = Boolean(reviewing);
         el('canon-accept').hidden = restricted || !(review || edited);
-        el('canon-accept').textContent = review ? '核对通过，保存并开启' : '保存扮演卡';
+        el('canon-accept').disabled = Boolean(reviewing || incomplete);
+        el('canon-accept').textContent = review ? '人工核准，保存并开启' : '保存扮演卡';
         el('revert').hidden = !edited && !(missing && editing);
         el('canon-delete').hidden = missing || review || (!blocked && (!editing || evidence));
         el('dismiss').hidden = !review;
@@ -561,6 +598,13 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
     }
     function selectProfile(item) {
         selected = item;
+        if (item?.checkpoint) {
+            const budget = item.checkpoint.budget;
+            el('more-audit').value = budget.auditLimit ?? 2;
+            for (const k of ['turns', 'tokens', 'minutes', 'cost']) el('more-' + k).value = budget[k];
+            el('more-cost-label').hidden = !budget.cost;
+            el('audit-options').open = true;
+        }
         locks = item?.lockedSections || [];
         tasks = !item;
         edited = editing = false;
@@ -686,7 +730,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
         };
         el('research').hidden = !research;
         if (research) {
-            const fields = ['mode', 'turns', 'tokens', 'minutes', 'cost', 'input', 'output'];
+            const fields = ['mode', 'auditLimit', 'turns', 'tokens', 'minutes', 'cost', 'input', 'output'];
             const options = () => Object.fromEntries([...fields, 'focus'].map(k => [k, el(k).value]));
             const setMode = () => {
                 const mode = researchModes[el('mode').value];
@@ -705,6 +749,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 el('batch-pause').disabled = !batching;
             };
             const unsubscribe = research.subscribe((currentJob, running, error, pausing) => {
+                const stopped = studying && !running;
                 state = currentJob;
                 const changed = studying !== running || jobName !== (state?.name || '');
                 studying = running;
@@ -713,6 +758,12 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                     if (batching) el('canon-name').value = jobName;
                     if (selected && !tasks && !waitingForGate) render();
                     else directory();
+                }
+                const fresh = queued().find(p => p.name === jobName);
+                if (stopped && fresh && !pending && !edited && !editing && !waitingForGate && !batching &&
+                    (tasks || !selected || selected.name === jobName)) {
+                    setFilter('all');
+                    selectProfile(fresh);
                 }
                 el('canon-generate').hidden = running;
                 el('canon-generate').classList.toggle('replace-job', Boolean(state));
@@ -732,7 +783,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                     el('focus').value = state.focus || '';
                     el('mode').value = state.budget.mode;
                     setMode();
-                    for (const k of fields) el(k).value = state.budget[k];
+                    for (const k of fields) el(k).value = state.budget[k] ?? (k === 'auditLimit' ? 2 : '');
                 }
                 const { budget, turn, usage, facts, elapsed } = state;
                 el('bar').max = budget.turns;
@@ -749,13 +800,14 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 el('pause').disabled = pausing;
                 el('clear-job').hidden = running;
                 el('resume').hidden = running || ['已读完可见候选', '未找到含该姓名的可见原文'].includes(state.reason);
-                el('result').hidden = running || !canonReady(facts) || queued().some(p => p.name === state.name);
+                el('result').hidden = running || (!fresh && !canonReady(facts));
+                el('result').textContent = fresh ? '打开待审草稿' : '审阅建档结果';
             });
             dialog.addEventListener('close', unsubscribe, { once: true });
             if (batchQueue) {
                 el('batch').hidden = false;
                 const labels = { pending: '待研究', running: '研究中', done: '已完成', failed: '失败', skipped: '已跳过' };
-                const audits = { passed: '审校通过', issues: '待复核', unchecked: '待审校' };
+                const audits = { passed: '审校通过', issues: '存在问题', unchecked: '待审校' };
                 const note = text => { el('batch-note').textContent = text; };
                 const report = err => note(err.message);
                 const snapshot = batchQueue.getState();
@@ -772,7 +824,11 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                     controls();
                     note(error || '');
                     if (error && !tasks) message(error);
-                    if (queued().some(p => p.name === jobName)) el('result').hidden = true;
+                    if (!running && !studying && queued().some(p => p.name === jobName)) {
+                        el('result').hidden = false;
+                        el('result').textContent = '打开待审草稿';
+                    }
+                    if (!running && !waitingForGate && !tasks && selected) render();
                     el('queue-list').replaceChildren(...items.map(item => {
                         const row = node('div', '');
                         row.className = 'byline';
@@ -782,6 +838,12 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                         remove.onclick = () => batchQueue.remove(item.name, item).catch(report);
                         row.append(node('span', item.name), node('strong', labels[item.status]),
                             node('small', item.error || audits[item.auditStatus] || item.reason || ''), remove);
+                        if (item.status === 'done') {
+                            row.dataset.reviewName = item.name;
+                            row.dataset.finished = String(item.finishedAt || 0);
+                            row.dataset.auditText = audits[item.auditStatus] || item.reason || '';
+                            refreshApproval(row);
+                        }
                         return row;
                     }));
                     const draft = queued().find(p => p.name === selected?.name);
@@ -805,7 +867,7 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                     if ((state || hasPending) && !confirm('将一并运行待研究队列并替换当前研究进度，已保存档案保持不变。继续吗？')) return;
                     el('batch-generate').disabled = true;
                     try {
-                        const settings = hasPending ? options() : { mode: 'create' };
+                        const settings = hasPending ? options() : { mode: 'create', auditLimit: el('auditLimit').value };
                         await batchQueue.enqueue([...chosen], { mode: 'create', focus: '' });
                         chosen.clear();
                         selection();
@@ -823,10 +885,11 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 el('batch-clear').onclick = () => batchQueue.clearDone().catch(report);
             }
             el('mode').onchange = setMode;
-            el('generate').onclick = () => start(selected.name, { mode: 'create' });
+            el('generate').onclick = () => start(selected.name, { mode: 'create', auditLimit: el('auditLimit').value });
             el('canon-generate').onclick = () => start(el('canon-name').value.trim(), options());
             async function start(name, settings) {
                 if (!name) return message('请填写原作人物姓名。');
+                if (queued().some(p => p.name === name.trim())) return message('该人物已有待审草稿，可在「待审」中打开并继续。');
                 if (state && !confirm('新任务会替换「' + state.name + '」的研究进度，已保存档案保持不变。继续吗？')) return;
                 message('');
                 try {
@@ -834,6 +897,29 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                     await research.start(name, settings, archive.profiles.find(p => p.name === name));
                 } catch (e) { message(e.message); }
             }
+            el('continue-audit').onclick = async () => {
+                if (edited) return message('请先保存草稿，再继续审校。');
+                const draft = selected;
+                if (!queued().includes(draft) || !draft.checkpoint || studying || batching) return;
+                const budget = { auditLimit: Number(el('more-audit').value) };
+                for (const k of ['tokens', 'turns', 'minutes', 'cost']) budget[k] = Number(el('more-' + k).value);
+                const cp = draft.checkpoint;
+                if (budget.auditLimit <= (cp.auditRounds || 0)) {
+                    el('audit-options').open = true;
+                    return message('已达审校次数上限，请提高后再继续。');
+                }
+                if (cp.reason?.includes('Token') && budget.tokens <= cp.budget.tokens) {
+                    el('audit-options').open = true;
+                    return message('上次剩余 Token 不足，请先提高总 Token 预算。');
+                }
+                if (cp.budget.cost > 0 && budget.cost <= 0) return message('请填写有效的总费用上限。');
+                if (state && state.name !== draft.name && !confirm('将切换当前研究断点到「' + draft.name + '」，其他已保存草稿保留。继续吗？')) return;
+                try {
+                    message('');
+                    initialized = false;
+                    await research.continueAudit(budget, draft);
+                } catch (err) { message(err.message); }
+            };
             el('pause').onclick = () => (batching ? batchQueue : research).pause();
             el('stop').onclick = () => (batching ? batchQueue : research).stop();
             el('resume').onclick = async () => {
@@ -846,10 +932,14 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 if (!confirm('清除本次研究的断点和未保存结果？')) return;
                 try { await research.clear(); message('研究进度已清除。'); } catch (e) { message(e.message); }
             };
-            el('result').onclick = () => busy(() => review(() =>
+            el('result').onclick = () => {
+                const ready = queued().find(p => p.name === state.name);
+                if (ready) { if (discardEdit()) selectProfile(ready); return; }
+                return busy(() => review(() =>
                 importCanon({ format: 'lorecodex-canon-v1', name: state.name, facts: state.facts,
                     ...(state.lockedSections?.length ? { lockedSections: state.lockedSections } : {}),
                     ...(state.card ? { card: state.card } : {}), ...(state.audit ? { audit: state.audit } : {}) }, abort.signal)));
+            };
         }
         el('canon-file').onchange = () => busy(async () => {
             const file = el('canon-file').files[0];
@@ -863,6 +953,31 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
             render();
             message('设置已保存。');
         });
+        el('save-draft').onclick = () => busy(async () => {
+            if (!isReview(selected) || !edited || studying || batching) return;
+            const card = cleanCanonCard(el('card').value);
+            if (!card) return message('草稿须有至少两个不同的 Markdown 小节，且不超过 8000 字。');
+            const local = auditCanonCardLocally(card, selected.facts);
+            const audit = normalizeCanonAudit({ ...local, status: local.ok ? 'unchecked' : 'issues' });
+            const previousIssues = [...new Map([...(selected.previousIssues || []), ...(selected.audit?.issues || [])]
+                .map(i => [JSON.stringify([i.category, i.severity, i.detail]), i])).values()];
+            const lockedSections = normalizeLockedSections(locks, card);
+            const next = { ...selected, card, audit, previousIssues, lockedSections };
+            if (selected.checkpoint) next.checkpoint = { ...selected.checkpoint, card, audit, previousIssues, lockedSections, priorCard: card };
+            await saveArchive(archive.enabled, archive.profiles, selected, next);
+            if (pending === selected) pending = null;
+            selectProfile(next);
+            message('草稿已保存，未更改正式图鉴。');
+        });
+        el('human-approve').onclick = () => busy(async () => {
+            const item = selected;
+            if (isReview(item) || edited || editing || !archive.profiles.includes(item) || !page || page.sliced) return;
+            if (!confirm('确认已核对「' + item.name + '」的现有档案？审校意见将保留。')) return;
+            const next = { ...item, humanApprovedAt: Date.now() };
+            await saveArchive(archive.enabled, archive.profiles.map(p => p === item ? next : p));
+            selectProfile(next);
+            message('已人工核准「' + item.name + '」，原审校意见已保留。');
+        });
         el('canon-accept').onclick = () => busy(async () => {
             const item = selected;
             const review = isReview(item);
@@ -873,8 +988,9 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
             if (edited && card !== item.card) {
                 const local = auditCanonCardLocally(card, item.facts);
                 const audit = normalizeCanonAudit({ ...local, status: local.ok ? 'unchecked' : 'issues' });
-                if (!local.ok && !confirm(audit.issues.map(i => i.detail).join('\n') + '\n仍要保存并标记为待复核吗？')) return;
+                if (!local.ok && !confirm(audit.issues.map(i => i.detail).join('\n') + '\n仍要保存并保留上述审校意见吗？')) return;
                 next = { ...next, card, audit };
+                delete next.humanApprovedAt;
             }
             if (review) {
                 message('正在重新核对原文…');
@@ -882,10 +998,17 @@ export function openWikiEditor({ initialTab, initialName, loadCharacters, recent
                 if (!next || abort.signal.aborted) return;
                 message('');
             }
+            // Approval is local to the exact saved version, never taken from an imported draft.
+            if (review) next = { ...next, humanApprovedAt: Date.now() };
             const person = lookup(item.name);
             const existing = archive.profiles.find(p => p.name === item.name) ||
                 (person && archive.profiles.find(p => lookup(p.name) === person));
             if (review && existing && !confirm('确认替换「' + existing.name + '」的原作档案？其他角色卡也会使用新版本。')) return;
+            const previous = [existing, item].flatMap(p => [...(p?.previousIssues || []), ...(p?.audit?.issues || [])]);
+            const issueKey = i => JSON.stringify([i.category, i.severity, i.detail]);
+            const details = new Set((next.audit?.issues || []).map(issueKey));
+            const previousIssues = previous.filter(i => !details.has(issueKey(i)) && details.add(issueKey(i)));
+            if (previousIssues.length || next.previousIssues) next = { ...next, previousIssues };
             const resolved = review && queued().find(p => p.name === item.name || (person && lookup(p.name) === person));
             await saveArchive(review || archive.enabled, existing ? archive.profiles.map(p => p === existing ? next : p) : [...archive.profiles, next], resolved);
             chosen.delete(item.name);

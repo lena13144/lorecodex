@@ -83,7 +83,7 @@ export function openAdaptation({ parent, profile, aliases, card, wiki, worldInfo
     let dirty = false;
     find('h2').textContent = '本卡适配 · ' + profile.name;
     find('[data-scope-note]').textContent = '仅用于「' + (card.name || card.data?.name || '当前卡') +
-        '」与当前书库的单人多轮检索。与图鉴、Wiki 读取开关独立，不改原作档案和世界书。' +
+        '」与当前书库的单人多轮检索。与图鉴、Wiki 读取开关独立，保存适配不改原作档案。点击同步后会写入附加世界书。' +
         (current ? (current.enabled ? '当前已启用。' : '当前已停用。') : '') +
         (current?.native ? '已同步到世界书「' + current.native.book + '」，由酒馆触发；修改后需再次同步。' : '');
     editor.value = current?.body || '';

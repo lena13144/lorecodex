@@ -1964,9 +1964,11 @@ async function openCorpusResearch(corpus, cfg, stored) {
 }
 
 async function createCorpusResearch(corpus, canonKey, archive, maxOrder, local, server) {
-    const { openResearchJob, openBatchResearchQueue } = await import('./canon_jobs.js');
+    const { openResearchJob, openBatchResearchQueue, draftWriter } = await import('./canon_jobs.js');
     let research = await openResearchJob({
         key: 'research:' + canonKey, maxOrder, load: idbGetMeta, save: idbSetMeta,
+        onStopped: draftWriter(archive, canonKey, idbSetMeta),
+        draftFor: name => archive.drafts?.find(p => p.name === name),
         request: async (state, signal) => {
             const current = getSettings();
             if (wikiCorpus(current) !== corpus || isUsingLocalEngine(current) !== local ||
@@ -1983,16 +1985,6 @@ async function createCorpusResearch(corpus, canonKey, archive, maxOrder, local, 
     const batchQueue = await openBatchResearchQueue({
         key: 'canon_queue:' + JSON.stringify(corpus), job: research, load: idbGetMeta, save: idbSetMeta,
         getPrior: name => archive.profiles.find(p => p.name === name),
-        onComplete: async ({ name, facts, card, audit, lockedSections }) => {
-            const drafts = archive.drafts || [];
-            if (drafts.some(p => p.name === name)) throw new Error('已有同名待审阅档案，请先处理。');
-            const next = { ...archive, revision: archive.revision + 1,
-                drafts: [...drafts, { name, facts, card, audit, lockedSections }] };
-            if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) {
-                throw new Error('待审阅档案保存失败，请重新打开。');
-            }
-            Object.assign(archive, next);
-        },
     });
     // Reopened dialogs share the active queue's draft identities and job between requests.
     if (batchQueue) {
@@ -2726,10 +2718,10 @@ jQuery(async () => {
                 },
                 archive, corpus, research, batchQueue, maxOrder, readScene,
                 canonDraft: snap?.wikiKey === key && snap.canonRevision === archive?.revision ? snap.canonDraft : null,
-                saveArchive: async (enabled, profiles, resolvedDraft) => {
+                saveArchive: async (enabled, profiles, resolvedDraft, replacement) => {
                     if (!isCurrent()) throw new Error('聊天已切换，请重新打开。');
-                    const next = { enabled, profiles, revision: archive.revision + 1, contentRevision: archive.revision + 1,
-                        drafts: (archive.drafts || []).filter(p => p !== resolvedDraft) };
+                    const next = { lastDraftCheckpoint: archive.lastDraftCheckpoint, enabled, profiles, revision: archive.revision + 1, contentRevision: archive.revision + 1,
+                        drafts: (archive.drafts || []).filter(p => p !== resolvedDraft).concat(replacement ? [replacement] : []) };
                     if (profiles.length > 150 || new TextEncoder().encode(JSON.stringify(profiles)).length > 350000) throw new Error('原作档案容量已满。');
                     if (!await idbSetMeta(canonKey, next, { expectedRevision: archive.revision })) throw new Error('原作档案已变化或保存失败，请重新打开。');
                     Object.assign(archive, next);

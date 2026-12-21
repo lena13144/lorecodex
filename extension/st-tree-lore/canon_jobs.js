@@ -1,17 +1,51 @@
 import { budgetStop, newResearch, researchBudget } from './engine/canon_research.js';
 import { canonReady } from './engine/role_wiki.js';
 
+// Keep earlier observations even when a later revision passes.
+export function collectIssues(...sources) {
+    const items = sources.flatMap(s => [...(s?.previousIssues || []), ...(s?.audit?.issues || [])]);
+    return [...new Map(items.map(i => [JSON.stringify([i.category, i.severity, i.detail]), i])).values()];
+}
+
+export function draftWriter(archive, canonKey, save) {
+    return async (state, revision, recover = false) => {
+        if (!state?.facts?.length && !state?.card) return;
+        const drafts = archive.drafts || [];
+        const old = drafts.find(p => p.name === state.name);
+        const marker = state.name + ':' + revision;
+        if (archive.lastDraftCheckpoint === marker) return;
+        if (recover && !state.draftId && (old || archive.profiles.some(p => p.name === state.name))) return;
+        const draftId = state.draftId || 'legacy:' + state.name;
+        if (old && old.draftId !== draftId) {
+            if (recover) return;
+            throw new Error('同名待审稿已保留，请先处理该稿，再审阅当前断点。');
+        }
+        const { name, facts, card, audit, lockedSections } = state;
+        const draft = { name, facts, card, audit, lockedSections, draftId,
+            previousIssues: collectIssues(old, state), checkpoint: state };
+        const next = { ...archive, revision: archive.revision + 1, lastDraftCheckpoint: marker,
+            drafts: [...drafts.filter(p => p !== old), draft] };
+        if (!await save(canonKey, next, { expectedRevision: archive.revision })) {
+            throw new Error('待审草稿写入失败，研究断点仍保留。请重新打开图鉴。');
+        }
+        Object.assign(archive, next);
+    };
+}
+
 const running = new Map();
 const batchRunning = new Map();
 
 // The dialog only subscribes. Closing it cannot cancel an in-flight task.
-export async function openResearchJob({ key, load, save, request, maxOrder }) {
+export async function openResearchJob({ key, load, save, request, maxOrder, onStopped, draftFor }) {
     const active = running.get(key);
     if (active) return active;
     const record = await load(key, { revision: 0 });
     if (running.has(key)) return running.get(key);
     let revision = record.revision;
     let state = record.job || null;
+    if (onStopped && state && state.maxOrder === maxOrder) {
+        await onStopped(state, revision, true);
+    }
     let controller = null;
     let pause = false;
     let error = '';
@@ -31,10 +65,12 @@ export async function openResearchJob({ key, load, save, request, maxOrder }) {
         running.set(key, job);
         pause = false;
         error = '';
+        let started = false;
         try {
             const stop = budgetStop(initial);
             if (stop) throw new Error(stop + '，请先调整总预算。');
             await checkpoint(initial);
+            started = true;
             while (!pause && !state.reason && !controller.signal.aborted) {
                 const start = Date.now();
                 const ms = Math.min(2147483647, Math.max(1, state.budget.minutes * 60000 - state.elapsed));
@@ -52,6 +88,7 @@ export async function openResearchJob({ key, load, save, request, maxOrder }) {
                     clearTimeout(timer);
                 }
                 const next = { ...state, ...result, elapsed: state.elapsed + Math.max(0, Date.now() - start) };
+                next.previousIssues = collectIssues(state, next);
                 next.reason = result.reason || budgetStop(next);
                 if (result.error) {
                     error = result.error;
@@ -63,6 +100,10 @@ export async function openResearchJob({ key, load, save, request, maxOrder }) {
         } catch (err) {
             error = controller.signal.aborted ? String(controller.signal.reason) : err?.message || String(err) || '研究失败';
         } finally {
+            if (started && onStopped) {
+                try { await onStopped(state, revision); }
+                catch (e) { error = [error, e.message].filter(Boolean).join(' · '); }
+            }
             controller = null;
             pause = false;
             running.delete(key);
@@ -77,11 +118,32 @@ export async function openResearchJob({ key, load, save, request, maxOrder }) {
             return () => listeners.delete(fn);
         },
         start(name, options, prior) {
-            return run(newResearch(name, options, prior, maxOrder));
+            if (draftFor?.(name.trim())) throw new Error('已有同名待审草稿，请打开该稿继续研究或先处理草稿。');
+            return run({ ...newResearch(name, options, prior, maxOrder),
+                draftId: Date.now() + ':' + revision, previousIssues: collectIssues(prior) });
+        },
+        continueAudit(options, draft) {
+            const source = draft?.checkpoint || state;
+            if (!source || source.maxOrder !== maxOrder) throw new Error('请先恢复研究时的剧情进度。');
+            const ready = source.card && canonReady(source.facts);
+            const budget = researchBudget({ ...source.budget, ...options, mode: source.budget.mode });
+            if (budget.auditLimit <= (source.auditRounds || 0)) throw new Error('请提高自动审校上限。');
+            const stop = budgetStop({ ...source, budget });
+            if (stop) throw new Error(stop + '，请先提高对应的总预算。');
+            return run({ ...source, budget, draftId: draft?.draftId || source.draftId,
+                reason: '', stale: 0, focusPending: ready ? false : source.focusPending,
+                previousIssues: collectIssues(source, draft),
+                // A stopped audit clears its tool results. Restore the findings for the revision turn.
+                inbox: source.audit?.status === 'issues' && !source.inbox?.length
+                    ? [{ tool: 'submit_canon_audit', summary: '上次审校意见', text: JSON.stringify(source.audit.issues) }]
+                    : source.inbox,
+                audit: !ready || source.audit?.status === 'issues' ? source.audit : { status: 'unchecked', issues: [] } });
         },
         resume(options) {
             if (!state || state.maxOrder !== maxOrder) throw new Error('防剧透进度已变化，请恢复原进度或重新建档。');
-            return run({ ...state, reason: '', budget: researchBudget({ ...options, mode: state.budget.mode }) });
+            const draft = draftFor?.(state.name);
+            if (draft?.checkpoint) return job.continueAudit(options, draft);
+            return run({ ...state, reason: '', budget: researchBudget({ ...state.budget, ...options, mode: state.budget.mode }) });
         },
         pause() { pause = true; notify(); },
         stop() { controller?.abort('已停止，保留上次完成的进度'); },
