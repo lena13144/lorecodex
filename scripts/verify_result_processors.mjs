@@ -117,7 +117,7 @@ export async function testResultProcessors() {
         });
         assert.strictEqual(turn.apiVersion, 1);
         assert.strictEqual(turn.emptyHit, false);
-        assert.deepEqual(turn.budget, { maxChars: 1500, chainTimeoutMs: 0 });
+        assert.deepEqual(turn.budget, { maxChars: 0, chainTimeoutMs: 0 });
         assert.throws(() => { turn.budget.maxChars = 99999; }, TypeError);
         assert.strictEqual(turn.generationType, 'unknown');
         assert.strictEqual(turn.userFloor, 0);
@@ -146,6 +146,9 @@ export async function testResultProcessors() {
         assert.doesNotMatch(s1.text, /\{\{|\}\}|<\/lorecodex_memory|<\/system/i);
         assert.strictEqual(s1.truncated, false);
         const emojiStr = '😀'.repeat(10);
+        const sNoCap = sanitizeAppendText(emojiStr);
+        assert.strictEqual(sNoCap.text, emojiStr, 'default sanitizeAppendText must not truncate');
+        assert.strictEqual(sNoCap.truncated, false);
         const s2 = sanitizeAppendText(emojiStr, 4);
         assert.strictEqual(s2.text, '😀'.repeat(4));
         assert.strictEqual(s2.codePoints, 4);

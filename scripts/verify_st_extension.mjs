@@ -1800,7 +1800,7 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   assert.strictEqual(skipCalls, 0, 'default processor must not run on no-hit');
   assert.strictEqual(emptySeen.length, 1);
   assert.strictEqual(emptySeen[0].emptyHit, true);
-  assert.strictEqual(emptySeen[0].budget.maxChars, 1500);
+  assert.strictEqual(emptySeen[0].budget.maxChars, 0);
   const emptyInjected1 = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text);
   assert.strictEqual(emptyInjected1.length, 1);
   assert.ok(emptyInjected1[0].text.includes('阅览室顶灯已修好') && emptyInjected1[0].text.includes('</lore_source_reference>'));

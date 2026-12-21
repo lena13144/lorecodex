@@ -5,8 +5,8 @@ export const API_CAPABILITIES = Object.freeze(['append', 'runOnEmpty']);
 export const DEFAULT_PRIORITY = 100;
 export const DEFAULT_TIMEOUT_MS = 0; // 0 = no timeout (wait until completion or AbortSignal)
 export const DEFAULT_CHAIN_TIMEOUT_MS = 0; // 0 = no chain timeout
-export const DEFAULT_PER_PROCESSOR_MAX_CODEPOINTS = 1500;
-export const DEFAULT_TOTAL_MAX_CODEPOINTS = 3000;
+export const DEFAULT_PER_PROCESSOR_MAX_CODEPOINTS = 0; // 0 = no truncation
+export const DEFAULT_TOTAL_MAX_CODEPOINTS = 0; // 0 = no total truncation
 export const PROCESSOR_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 export const READY_EVENT_NAME = 'lorecodex:ready';
 
@@ -146,7 +146,7 @@ export function projectTurnSnapshot({
     }
 
     const genType = typeof generationType === 'string' && generationType.trim() ? generationType.trim() : 'unknown';
-    const budgetMaxChars = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : DEFAULT_PER_PROCESSOR_MAX_CODEPOINTS;
+    const budgetMaxChars = Number.isFinite(maxChars) && maxChars > 0 ? Math.floor(maxChars) : 0;
     const budgetChainMs = Number.isFinite(chainTimeoutMs) && chainTimeoutMs > 0 ? Math.floor(chainTimeoutMs) : 0;
 
     return deepFreeze({
@@ -356,14 +356,15 @@ export async function runResultProcessors({
         ? Math.floor(chainTimeoutMs)
         : 0;
     const deadline = totalBudgetMs > 0 ? now() + totalBudgetMs : 0;
-    const totalLimit = Number.isFinite(maxTotal) && maxTotal > 0 ? Math.floor(maxTotal) : DEFAULT_TOTAL_MAX_CODEPOINTS;
+    const totalLimit = Number.isFinite(maxTotal) && maxTotal > 0 ? Math.floor(maxTotal) : 0;
     const perLimit = Number.isFinite(maxPerProcessor) && maxPerProcessor > 0
         ? Math.floor(maxPerProcessor)
-        : DEFAULT_PER_PROCESSOR_MAX_CODEPOINTS;
+        : 0;
 
     const blocks = [];
     const reports = [];
-    let remainingChars = totalLimit;
+    let remainingChars = totalLimit > 0 ? totalLimit : Infinity;
+    let totalChars = 0;
 
     for (const entry of candidates) {
         if (signal?.aborted) {
@@ -476,14 +477,16 @@ export async function runResultProcessors({
             continue;
         }
 
-        if (remainingChars <= 0) {
+        if (totalLimit > 0 && remainingChars <= 0) {
             const rep = { id: entry.id, label: entry.label, status: 'skipped', ms: elapsed, chars: 0, truncated: true };
             reports.push(rep);
             registry.recordStatus(entry, rep);
             continue;
         }
 
-        const cap = Math.min(perLimit, remainingChars);
+        const cap = perLimit > 0 && totalLimit > 0
+            ? Math.min(perLimit, remainingChars)
+            : (perLimit > 0 ? perLimit : (totalLimit > 0 ? remainingChars : 0));
         const cleaned = sanitizeAppendText(raw.append, cap);
         if (!cleaned.text) {
             const rep = { id: entry.id, label: entry.label, status: 'skipped', ms: elapsed, chars: 0, truncated: false };
@@ -492,7 +495,8 @@ export async function runResultProcessors({
             continue;
         }
 
-        remainingChars -= cleaned.codePoints;
+        if (totalLimit > 0) remainingChars -= cleaned.codePoints;
+        totalChars += cleaned.codePoints;
         blocks.push({ id: entry.id, label: entry.label, text: cleaned.text });
         const rep = {
             id: entry.id,
@@ -506,7 +510,6 @@ export async function runResultProcessors({
         registry.recordStatus(entry, rep);
     }
 
-    const totalChars = totalLimit - remainingChars;
     return { blocks, reports, totalChars, aborted: false };
 }
 

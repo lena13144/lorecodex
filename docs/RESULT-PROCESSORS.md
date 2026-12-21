@@ -42,7 +42,7 @@ interface Turn {
   query: string                    // 已清理、截断的本轮查询
   maxOrder: number | null          // 已生效的可见进度，沿用 LC 的 0 与 null 语义
   budget: Readonly<{
-    maxChars: number               // 单处理器可用 Unicode 码点上限（默认 1500）
+    maxChars: number               // 单处理器字数上限（默认 0 = 不限制，不静默截断）
     chainTimeoutMs: number         // 整条处理器链超时预算（默认 0 = 不限时）
   }>
   scenes: readonly {
@@ -134,7 +134,7 @@ node examples/result_processor_offline_demo.mjs
 - **同步阻塞说明**：同页同步阻塞代码无法被 Promise 超时强制抢占，扩展应避免在 `process()` 内执行长耗时同步计算。
 - **故障降级**：单个处理器抛错、超时、返回空值或非法类型仅跳过自身，不影响其他处理器与原版提示词。若整条链内部异常，回退使用原版提示词，不触发重复检索或 LoreSense 二次注入。
 - **输出清洗与预算**：
-  - 仅接受非空字符串 `append`，默认单处理器最多 `1500` 个 Unicode 码点，整条链合计最多 `3000` 个 Unicode 码点，超出按顺序截断并记录状态。
+  - 仅接受非空字符串 `append`，默认不设硬字数上限（`maxChars = 0`，不静默截断输出）。
   - 所有酒馆宏（`{{...}}`）与伪造闭合标签（`</...>`）均会被转义。
   - 追加文本作为低优先级的「第三方表演参考」合并在 LoreCodex 原有 XML 标签内部，不能更改注入角色、深度或优先级。
 - **缓存与重生成**：`lastRetrievalCache` 仅保存基础结果与只读基础快照，**绝不缓存第三方追加文本**。重生成命中缓存时复用 `retrievalId`，分配新 `requestId`，刷新 `generationType`、`userFloor`、`targetFloor`、`swipeId` 与 `cacheHit: true`，重新运行已授权处理器且不累积旧输出。
