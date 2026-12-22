@@ -1,30 +1,10 @@
 #!/usr/bin/env node
-/**
- * LoreSense Universal Benchmark CLI
- *
- * Run on the bundled public sample (0 private data):
- *   node scripts/bench_loresense.mjs
- *   node scripts/bench_loresense.mjs --decision-base https://api.subq.ai/v1/systemone --decision-key sk-... --decision-model subq-snap-1.3
- *
- * Run on ANY SillyTavern worldbook JSON + chat log JSONL locally:
- *   node scripts/bench_loresense.mjs --worldbook path/to/worldbook.json --chat path/to/chat.jsonl --sample 10 \
- *     --decision-base https://api.subq.ai/v1/systemone --decision-key sk-... --decision-model subq-snap-1.3
- *
- * Optional flags:
- *   --turns 19,31,723          Evaluate specific filtered user turn indices in chat JSONL
- *   --sample N                 Stratified random sample of N user turns from chat JSONL (default: 8)
- *   --seed N                   Deterministic PRNG seed for --sample (default: 42)
- *   --threshold 0.50           Decision threshold for UnivR2 graded mode (default: 0.50)
- *   --skill-cache path.json    Load/save Skill V3 cache JSON for custom worldbook
- *   --build-skill              Build Skill V3 cache via OpenAI-compatible sidecar LLM before eval
- *   --chat-base / --chat-key / --chat-model   Sidecar LLM settings for --build-skill
- *   --out report.json          Write detailed JSON report
- */
-
+import { menu } from './bench_menu.mjs';
+import { selectAgentic } from './bench_agentic.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { parseWorldbookJson, matchEntryLexical } from '../extension/st-tree-lore/engine/loresense/worldbook_adapter.js';
+import { parseWorldbookJson, matchEntryLexical, isExternalIndexedEntry } from '../extension/st-tree-lore/engine/loresense/worldbook_adapter.js';
 import { buildRpQuery } from '../extension/st-tree-lore/engine/loresense/query_builder.js';
 import { runSemanticWorldbookSearch } from '../extension/st-tree-lore/engine/loresense/retrieval_engine.js';
 import { generateWorldbookSkillMeta, mergeCachedSkillMeta } from '../extension/st-tree-lore/engine/loresense/skill_builder.js';
@@ -71,64 +51,31 @@ function loadChatJsonl(chatPath) {
     return msgs;
 }
 
-function buildEntityTerms(entries) {
-    const map = new Map();
-    for (const e of entries) {
-        if (!e || e.disabled || e.disable || e.constant) continue;
-        const terms = (Array.isArray(e.skillMeta?.entities) && e.skillMeta.entities.length ? e.skillMeta.entities : (e.keys || []))
-            .map((s) => String(s || '').trim())
-            .filter((s) => s.length >= 2 && s.length <= 24 && !/^\d+$/.test(s));
-        if (!terms.length) continue;
-        const canonical = terms[0];
-        if (!map.has(canonical)) map.set(canonical, new Set());
-        for (const t of terms.slice(0, 4)) map.get(canonical).add(t);
-    }
-    return Array.from(map.entries()).map(([canonical, set]) => ({ canonical, aliases: Array.from(set) }));
-}
-
-function countEntities(text, entityTerms) {
-    const s = String(text || '');
-    const out = [];
-    for (const { canonical, aliases } of entityTerms) {
-        let count = 0;
-        for (const al of aliases) {
-            let idx = s.indexOf(al);
-            while (idx !== -1) { count++; idx = s.indexOf(al, idx + al.length); }
-        }
-        if (count > 0) out.push({ canonical, count });
-    }
-    return out.sort((a, b) => b.count - a.count);
-}
-
-function runLexicalBaseline(entries, messages) {
-    const { qLex } = buildRpQuery(messages, { scanDepth: 2 });
-    const hits = [];
-    for (const e of entries) {
-        if (e.disabled || e.disable || e.constant) continue;
-        const m = matchEntryLexical(e, qLex);
-        if (m.matched) hits.push(e);
-    }
-    return hits;
-}
-
 async function main() {
-    const args = parseArgs(process.argv.slice(2));
+    const args = process.argv.includes('--menu') ? await menu() : parseArgs(process.argv.slice(2));
+    if (!args) return;
+    if (args.compare && args.offline) throw new Error('三方对比需要两个模型，不能与离线模式同时使用');
     if (args.help) {
-        console.log('Usage: node scripts/bench_loresense.mjs [--offline] [--suite cases.json] [--case id] [--worldbook wb.json --chat chat.jsonl] [--sample 8] [--turns 19,31] [--threshold 0.50] [--decision-base URL --decision-key KEY --decision-model MODEL] [--skill-cache cache.json] [--build-skill --chat-base URL --chat-key KEY --chat-model MODEL] [--out report.json]');
+        console.log('用法：node scripts/bench_loresense.mjs [--menu | --offline | --compare --agent-base URL --agent-model MODEL --agent-key KEY] [--suite cases.json] [--case id] [--worldbook wb.json --chat chat.jsonl] [--sample 8] [--turns 19,31] [--threshold 0.50] [--decision-base URL --decision-key KEY --decision-model MODEL] [--skill-cache cache.json] [--build-skill --chat-base URL --chat-key KEY --chat-model MODEL] [--out report.json]');
         return;
     }
 
     if (args.offline && args['build-skill']) throw new Error('--offline cannot build remote Skills');
     if (args.suite && (args.worldbook || args.chat)) throw new Error('Choose --suite or --worldbook + --chat');
     if (args.chat && !args.worldbook) throw new Error('--chat requires --worldbook');
-    const decisionBase = args.offline ? '' : String(args['decision-base'] || process.env.LORESENSE_DECISION_BASE || '').trim();
-    const decisionKey = String(args['decision-key'] || process.env.LORESENSE_DECISION_KEY || '').trim();
-    const decisionModel = String(args['decision-model'] || process.env.LORESENSE_DECISION_MODEL || '').trim();
+    const get = (option, env) => String(args[option] ?? process.env['LORESENSE_' + env] ?? '').trim();
+    const agent = {base:get('agent-base','AGENT_BASE'), model:get('agent-model','AGENT_MODEL'), key:get('agent-key','AGENT_KEY')};
+    const decisionBase = args.offline ? '' : get('decision-base','DECISION_BASE');
+    const decisionKey = get('decision-key','DECISION_KEY');
+    const decisionModel = get('decision-model','DECISION_MODEL');
     const threshold = Number.isFinite(Number(args.threshold)) ? Number(args.threshold) : 0.50;
 
     if (args.threshold !== undefined && (args.threshold === true || !Number.isFinite(Number(args.threshold)) || threshold < 0 || threshold > 1)) {
         throw new Error('--threshold must be between 0 and 1');
     }
+    const hasDecision = Boolean(decisionBase && decisionModel);
+    if (args.compare && !(hasDecision && agent.base && agent.model)) throw new Error('请填写聊天模型和评分模型各自的地址及名称');
+    if (args.sample !== undefined && (!Number.isInteger(+args.sample) || +args.sample < 1)) throw new Error('抽样轮数必须为正整数');
     let entries = [];
     let cases = [];
     let datasetLabel = '';
@@ -136,7 +83,7 @@ async function main() {
     if (args.worldbook) {
         const wbRaw = JSON.parse(fs.readFileSync(args.worldbook, 'utf8'));
         entries = parseWorldbookJson(wbRaw, { bookId: path.basename(args.worldbook, '.json') }).entries;
-        datasetLabel = `Custom Worldbook (${path.basename(args.worldbook)}, ${entries.length} entries)`;
+        datasetLabel = `自选世界书 (${path.basename(args.worldbook)}, ${entries.length} 条)`;
         if (!args.chat) {
             throw new Error('When using --worldbook, please also provide --chat <sillytavern_chat.jsonl>');
         }
@@ -147,7 +94,7 @@ async function main() {
                 validTurns.push(i);
             }
         }
-        if (!validTurns.length) throw new Error('No assistant/user message pairs found');
+        if (!validTurns.length) throw new Error('没找到相邻的角色回复和用户输入');
         let picked = [];
         if (args.turns) {
             picked = String(args.turns).split(',').map((s) => Number(s.trim()));
@@ -166,7 +113,6 @@ async function main() {
             id: `turn_${t}`,
             category: `Turn ${t}`,
             messages: [chatMsgs[t - 1], chatMsgs[t]],
-            nextReply: chatMsgs[t + 1]?.mes || '',
         }));
     } else {
         const sample = JSON.parse(fs.readFileSync(args.suite || DEFAULT_SAMPLE_PATH, 'utf8'));
@@ -176,11 +122,17 @@ async function main() {
             return raw?.skillMeta ? { ...e, skillMeta: raw.skillMeta } : e;
         });
         cases = sample.cases;
-        datasetLabel = `${sample.name} (${entries.length} entries, ${cases.length} cases)`;
+        datasetLabel = `${sample.name} (${entries.length} 条，${cases.length} 个场景)`;
     }
 
     if (args.case) cases = cases.filter(c => c.id === args.case);
-    if (!cases.length) throw new Error('No matching cases');
+    if (!cases.length) throw new Error('找不到这个场景，请检查编号');
+    for (const c of cases) {
+        if (c.messages?.length !== 2 || c.messages[0].is_user || !c.messages[1].is_user ||
+            c.messages.some(m => typeof m.mes !== 'string' || !m.mes.trim())) {
+            throw new Error(c.id + ' 需要上一条角色回复和本轮用户输入');
+        }
+    }
     // Optional Skill V3 cache load / build
     const skillCachePath = args['skill-cache'] ? String(args['skill-cache']) : '';
     let skillCache = skillCachePath && fs.existsSync(skillCachePath)
@@ -209,131 +161,88 @@ async function main() {
         entries = mergeCachedSkillMeta(entries, skillCache, { skillV2: true });
     }
 
-    const activeEntries = entries.filter((e) => !e.disabled && !e.disable && !e.constant);
-    const entityTerms = buildEntityTerms(activeEntries);
-    const hasDecision = Boolean(decisionBase && decisionModel);
-
-    console.log(`\n=== LoreSense Benchmark ===`);
-    console.log(`Dataset: ${datasetLabel}`);
-    console.log(`Mode: ${hasDecision ? `Lexical vs UnivR2 (graded, th=${threshold.toFixed(2)}, model=${decisionModel})` : 'Lexical-only (pass --decision-base / --decision-key / --decision-model to run semantic UnivR2)'}\n`);
-
+    // Compare selection alone, without random omission, group limits or prior-turn state.
+    const active = entries.filter(e => !e.disabled && !e.disable && !e.constant && !isExternalIndexedEntry(e))
+        .map(e => ({...e, probability: 100, delay: 0, group: ''}));
+    if (!active.length) throw new Error('没有可供选择的条目');
+    const names = { lexical: '关键词', agentic: 'Agentic', semantic: 'LoreSense' };
+    const methods = ['lexical', ...(args.compare ? ['agentic'] : []), ...(hasDecision ? ['semantic'] : [])];
     const report = [];
-    let lexSumCnt = 0, lexSumChars = 0, lexMaxChars = 0;
-    let semSumCnt = 0, semSumChars = 0, semMaxChars = 0, semValidCases = 0, semFallbackCases = 0;
-    let expectedTotal = 0, expectedHitLex = 0, expectedTotalSem = 0, expectedHitSem = 0;
-    let forbiddenHitLex = 0, forbiddenHitSem = 0;
-
+    console.log(datasetLabel, '共', cases.length, '轮，比较', methods.map(m => names[m]).join(' / '));
     for (const c of cases) {
-        const lexHits = runLexicalBaseline(activeEntries, c.messages);
-        const lexChars = lexHits.reduce((a, e) => a + String(e.content || '').length, 0);
-        lexSumCnt += lexHits.length;
-        lexSumChars += lexChars;
-        if (lexChars > lexMaxChars) lexMaxChars = lexChars;
-
-        let semHits = [];
-        let semChars = 0;
-        let trace = null;
-        let isDecisionValid = false;
-
-        if (hasDecision) {
-            const res = await runSemanticWorldbookSearch({
-                entries: activeEntries,
-                chatMessages: c.messages,
-                config: {
-                    mode: 'decision',
-                    decisionBase,
-                    decisionKeys: decisionKey,
-                    decisionModel,
-                    decisionV2: true,
-                    singleQuestion: 'graded',
-                    decisionThreshold: threshold,
-                    timeoutMs: 25000,
-                    bypassCache: true,
-                },
-            });
-            semHits = res.selected || [];
-            semChars = semHits.reduce((a, e) => a + String(e.entry?.content ?? e.content ?? '').length, 0);
-            trace = res.trace;
-            isDecisionValid = trace?.modeUsed === 'decision' && trace?.strategyUsed === 'univr2_graded' && !trace?.fallbackNote;
-            if (isDecisionValid) {
-                semValidCases++;
-                semSumCnt += semHits.length;
-                semSumChars += semChars;
-                if (semChars > semMaxChars) semMaxChars = semChars;
-            } else {
-                semFallbackCases++;
+        const { qLex } = buildRpQuery(c.messages, {scanDepth:2});
+        const pool = active.filter(e => !matchEntryLexical(e, qLex).excluded);
+        const expected = c.expectedIds?.map(String);
+        const forbidden = (c.forbiddenIds || []).map(String);
+        const row = {id:c.id, category:c.category, candidates:pool.length, expectedIds:expected, forbiddenIds:forbidden};
+        console.log('\n' + c.id, c.category, '可选', pool.length, '条');
+        for (const method of methods) {
+            const start = Date.now();
+            let hits, meta = {};
+            try {
+                if (!pool.length) throw new Error('没有可选条目');
+                if (method === 'lexical') hits = pool.filter(e => matchEntryLexical(e, qLex).matched);
+                if (method === 'agentic') hits = await selectAgentic(pool, c.messages, agent);
+                if (method === 'semantic') {
+                    const res = await runSemanticWorldbookSearch({
+                        entries:pool, chatMessages:c.messages,
+                        config:{mode:'decision', decisionBase, decisionKeys:decisionKey, decisionModel,
+                            decisionV2:true, singleQuestion:'graded', decisionThreshold:threshold,
+                            timeoutMs:25000, bypassCache:true, scanDepth:2}
+                    });
+                    const trace = res.trace;
+                    meta = {modeUsed:trace?.modeUsed, strategyUsed:trace?.strategyUsed, semWindowSize:trace?.semWindowSize,
+                        validDecision:trace?.modeUsed === 'decision' && trace?.strategyUsed === 'univr2_graded' && !trace?.fallbackNote};
+                    if (!meta.validDecision) throw new Error('评分未成功或改用了其他方式');
+                    hits = res.selected;
+                }
+                const selected = hits.map(h => ({uid:String((h.entry || h).uid), title:(h.entry || h).title, score:h.score}));
+                const ids = selected.map(h => h.uid);
+                const chars = hits.reduce((sum,h) => sum + String((h.entry || h).content || '').length, 0);
+                const missed = expected?.filter(id => !ids.includes(id));
+                const wrong = forbidden.filter(id => ids.includes(id));
+                row[method] = {...meta, valid:true, count:ids.length, chars, ids, selected, missed, wrong, ms:Date.now()-start};
+                const describe = list => list.map(id => pool.find(e => String(e.uid) === id)?.title || id).join('、') || '无';
+                const labels = expected ? '，找回 ' + (expected.length-missed.length) + '/' + expected.length +
+                    '，漏选 ' + describe(missed) + '，误选 ' + describe(wrong) : '';
+                console.log(names[method] + '：' + ids.length + ' 条，' + chars + ' 字符' + labels + (expected ? '' : '，选中 ' + describe(ids)));
+            } catch (err) {
+                const error = err instanceof SyntaxError ? '服务返回格式错误' : err.message;
+                row[method] = {...meta, valid:false, error, ms:Date.now()-start};
+                console.log(names[method] + '：' + error);
             }
         }
-
-        const lexIds = new Set(lexHits.map((e) => String(e.uid ?? e.id)));
-        const semIds = new Set(semHits.map((e) => String(e.entry?.uid ?? e.uid ?? e.id)));
-
-        let evalNote = '';
-        if (Array.isArray(c.expectedIds)) {
-            expectedTotal += c.expectedIds.length;
-            const lh = c.expectedIds.filter((id) => lexIds.has(String(id))).length;
-            const sh = c.expectedIds.filter((id) => semIds.has(String(id))).length;
-            expectedHitLex += lh;
-            const lf = (c.forbiddenIds || []).filter((id) => lexIds.has(String(id))).length;
-            const sf = (c.forbiddenIds || []).filter((id) => semIds.has(String(id))).length;
-            forbiddenHitLex += lf;
-            if (isDecisionValid) {
-                expectedTotalSem += c.expectedIds.length;
-                expectedHitSem += sh;
-                forbiddenHitSem += sf;
-            }
-            evalNote = hasDecision
-                ? (isDecisionValid
-                    ? ` | Expect: Lex ${lh}/${c.expectedIds.length}(trap ${lf}) -> UnivR2 ${sh}/${c.expectedIds.length}(trap ${sf})`
-                    : ` | Expect: Lex ${lh}/${c.expectedIds.length}(trap ${lf}) -> EXCLUDED(${trace?.strategyUsed || trace?.modeUsed})`)
-                : ` | Expect: Lex ${lh}/${c.expectedIds.length}(trap ${lf})`;
-        } else if (c.nextReply) {
-            const nextEnts = countEntities(c.nextReply, entityTerms).slice(0, 6);
-            evalNote = ` | NextReplyTop: ${nextEnts.map((x) => `${x.canonical}(${x.count})`).join(', ') || '-'}`;
-        }
-
-        const semStr = hasDecision
-            ? (isDecisionValid
-                ? ` | UnivR2(win=${trace?.semWindowSize ?? '?'}): ${semHits.length}条/${semChars}c [${semHits.slice(0, 5).map((e) => `${e.title}(${(e.score || 0).toFixed(2)})`).join(', ')}]`
-                : ` | NON-UNIVR2(${trace?.strategyUsed || trace?.modeUsed || 'unknown'}): ${trace?.fallbackNote || 'strategy downgraded'}`)
-            : '';
-        console.log(`[${c.id}] (${c.category}) Lex: ${lexHits.length}条/${lexChars}c${semStr}${evalNote}`);
-
-        report.push({
-            id: c.id,
-            category: c.category,
-            ...(Array.isArray(c.expectedIds) ? { expectedIds: c.expectedIds, forbiddenIds: c.forbiddenIds || [] } : {}),
-            lexical: { count: lexHits.length, chars: lexChars, ids: [...lexIds] },
-            semantic: hasDecision ? { validDecision: isDecisionValid, strategyUsed: trace?.strategyUsed || null, fallbackNote: trace?.fallbackNote || null, semWindowSize: trace?.semWindowSize ?? null, count: semHits.length, chars: semChars, selected: semHits.map((e) => ({ uid: e.entry?.uid ?? e.uid, title: e.title, score: e.score })), modeUsed: trace?.modeUsed } : null,
-        });
+        row.included = methods.every(m => row[m].valid);
+        report.push(row);
     }
-
-    const n = Math.max(1, cases.length);
-    console.log('\n=== SUMMARY ===');
-    console.log(`Lexical Baseline : avg ${(lexSumCnt / n).toFixed(2)} 条 / ${Math.round(lexSumChars / n)} 字 (max ${lexMaxChars} 字)`);
-    if (hasDecision) {
-        if (semValidCases > 0) {
-            console.log(`UnivR2 (th=${threshold.toFixed(2)}) : avg ${(semSumCnt / semValidCases).toFixed(2)} 条 / ${Math.round(semSumChars / semValidCases)} 字 (max ${semMaxChars} 字) [valid ${semValidCases}/${cases.length}, fallback ${semFallbackCases}]`);
-        } else {
-            console.log(`UnivR2 (th=${threshold.toFixed(2)}) : NO VALID DECISION RESULTS (all ${semFallbackCases}/${cases.length} cases fell back)`);
-        }
+    const good = report.filter(r => r.included);
+    const n = good.length;
+    const summary = {};
+    console.log('\n共同完成 ' + n + '/' + report.length + ' 轮，未完成的轮次不参与任何一方的汇总。');
+    if (!good.some(r => r.expectedIds)) console.log('没有可用标注，不计算找回率。');
+    for (const m of methods) {
+        if (!n) break;
+        const sum = fn => good.reduce((total,r) => total + fn(r), 0);
+        const total = sum(r => r.expectedIds?.length || 0);
+        const found = total - sum(r => r[m].missed?.length || 0);
+        const wrong = sum(r => r[m].wrong.length);
+        const avgCount = +(sum(r => r[m].count)/n).toFixed(2);
+        const avgChars = Math.round(sum(r => r[m].chars)/n);
+        summary[m] = {rounds:n, total, found, wrong, avgCount, avgChars};
+        console.log(names[m] + '：' + (total ? '找回 ' + found + '/' + total + '，误选 ' + wrong + ' 次，' : '') +
+            '平均 ' + avgCount + ' 条，' + avgChars + ' 字符');
     }
-    if (expectedTotal > 0) {
-        console.log(`Expected Recall  : Lexical ${expectedHitLex}/${expectedTotal} (traps hit: ${forbiddenHitLex})` +
-            (hasDecision ? (semValidCases > 0 ? ` | UnivR2 ${expectedHitSem}/${expectedTotalSem} (traps hit: ${forbiddenHitSem}, fallback excluded: ${semFallbackCases})` : ` | UnivR2 N/A (all fallback)`) : ''));
-    }
-
+    const semValidCases = report.filter(r => r.semantic?.validDecision).length;
     if (args.out) {
-        fs.writeFileSync(String(args.out), JSON.stringify({ dataset: datasetLabel, threshold, model: hasDecision ? decisionModel : null, semValidCases, semFallbackCases, report }, null, 2));
-        console.log(`Detailed report written to ${args.out}`);
+        fs.writeFileSync(String(args.out), JSON.stringify({dataset:datasetLabel, threshold, model:hasDecision ? decisionModel : null,
+            agentModel:args.compare ? agent.model : null, semValidCases, semFallbackCases:hasDecision ? cases.length-semValidCases : 0,
+            summary, report}, null, 2));
+        console.log('详细结果已保存到 ' + args.out);
     }
-    if (hasDecision && semFallbackCases > 0) {
-        console.error(`[bench_loresense] WARNING: ${semFallbackCases}/${cases.length} case(s) fell back from decision mode and were excluded from UnivR2 metrics.`);
-        process.exitCode = 2;
-    }
+    if (n !== report.length) process.exitCode = 2;
 }
 
-main().catch((err) => {
-    console.error('[bench_loresense] Error:', err?.message || err);
-    process.exit(1);
+await main().catch(err => {
+    console.error('测试停止：', err.message);
+    process.exitCode = 1;
 });

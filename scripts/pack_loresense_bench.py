@@ -16,10 +16,12 @@ assert '../engine/loresense/retrieval_engine.js' in cli
 with ZipFile(out, 'w', ZIP_DEFLATED) as z:
     z.writestr('package.json', json.dumps({'private': True, 'type': 'module', 'engines': {'node': '>=18'}}))
     z.writestr('scripts/bench_loresense.mjs', cli)
+    for script in ('bench_agentic.mjs', 'bench_menu.mjs', 'verify_loresense_bench.mjs'):
+        z.write(root / 'scripts' / script, 'scripts/' + script)
     for mod in modules:
         z.write(engine / (mod + '.js'), 'engine/' + mod + '.js')
     z.write(root / 'LICENSE', 'LICENSE')
     z.write(root / 'benchmarks/README.md', 'README.md')
     z.write(root / 'benchmarks/loresense_public_sample.json', 'benchmarks/loresense_public_sample.json')
-    z.writestr('Start.cmd', '@echo off\r\ncd /d "%~dp0"\r\nnode scripts/bench_loresense.mjs --offline\r\npause\r\n')
+    z.writestr('Start.cmd', '@echo off\r\nchcp 65001 >nul\r\ncd /d "%~dp0"\r\nnode scripts/bench_loresense.mjs --menu\r\npause\r\n')
 print(out)
