@@ -128,9 +128,10 @@ async function main() {
     if (args.case) cases = cases.filter(c => c.id === args.case);
     if (!cases.length) throw new Error('找不到这个场景，请检查编号');
     for (const c of cases) {
-        if (c.messages?.length !== 2 || c.messages[0].is_user || !c.messages[1].is_user ||
+        if (![1, 2].includes(c.messages?.length) || (c.messages.length === 2 && c.messages[0].is_user) ||
+            !c.messages.at(-1).is_user ||
             c.messages.some(m => typeof m.mes !== 'string' || !m.mes.trim())) {
-            throw new Error(c.id + ' 需要上一条角色回复和本轮用户输入');
+            throw new Error(c.id + ' 需要本轮用户输入，可附上一条角色回复');
         }
     }
     // Optional Skill V3 cache load / build

@@ -17,7 +17,7 @@ const system = [
 
 export async function selectAgentic(entries, messages, config) {
     const input = messages.at(-1).mes;
-    const context = 'Character: ' + messages[0].mes;
+    const context = messages.length === 2 ? 'Character: ' + messages[0].mes : '';
     const user = terms(input), recent = terms(context);
     function weight(text, points) {
         const words = [...terms(text)];

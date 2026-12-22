@@ -18,7 +18,7 @@
 
 ## 怎么读结果
 
-每个场景只取上一条角色回复和本轮用户输入。三方共用可选条目，跳过关闭、常驻、外部索引及被本轮排除的条目。只比较选条，不模拟跨轮状态、延迟、互斥组和随机概率。关键词是工具内的扫描结果。Agentic 采用先排序再让聊天模型选编号的方式，未运行第三方插件。三方都不会看到答案标注。
+聊天记录只取上一条角色回复和本轮用户输入。自定义场景也可只给一句用户输入。三方共用可选条目，跳过关闭、常驻、外部索引及被本轮排除的条目。只比较选条，不模拟跨轮状态、延迟、互斥组和随机概率。关键词是工具内的扫描结果。Agentic 采用先排序再让聊天模型选编号的方式，未运行第三方插件。三方都不会看到答案标注。
 
 - **找回 2/3** 表示三条应该用的资料里找到了两条。**误选**只统计事先明确标为不该出现的条目。
 - **字符数**是所选条目的正文长度，未计算完整提示词或费用。自己的聊天没有答案时，只列选了什么、多少条和多少字。
@@ -26,7 +26,7 @@
 
 ## 自己改，自己测
 
-复制 `benchmarks/loresense_public_sample.json`，修改条目摘要或场景。每个场景有两条 messages，expectedIds 填应该选的编号，forbiddenIds 填不该选的编号。改好后从菜单选择「自定义标注集」。独立包中的 `scripts/bench_agentic.mjs` 和 `engine/loresense/retrieval_engine.js` 分别控制两种模型的选条方式。
+复制 `benchmarks/loresense_public_sample.json`，修改条目摘要或场景。每个场景用 messages 记录一至两条消息，expectedIds 填应该选的编号，forbiddenIds 填不该选的编号。改好后从菜单选择「自定义标注集」。独立包中的 `scripts/bench_agentic.mjs` 和 `engine/loresense/retrieval_engine.js` 分别控制两种模型的选条方式。
 
 命令行也能用。离线运行 `node scripts/bench_loresense.mjs --offline`，内置关键词结果应为找回 16/18、误选 5 次。用 `node scripts/verify_loresense_bench.mjs` 离线检查程序，里面的模型回答都是模拟的。
 
