@@ -1356,18 +1356,23 @@ async function commitTurnResult({
     if (procResult.aborted || !isStillValid()) return true;
 
     let finalPromptText = base.basePromptText;
+    let quietText = null;
     if (procResult.blocks.length) {
         try {
-            const finalAssembled = assembleUnifiedPrompt({
+            const assemble = (processorSections) => assembleUnifiedPrompt({
                 framing: base.framing,
                 data: base.dataForAssemble,
                 cfg,
                 wikiPages: base.wikiPages,
                 worldbookEntries: base.worldbookEntries,
-                processorSections: procResult.blocks,
+                processorSections,
                 escapeClosingXmlTag,
-            });
-            finalPromptText = finalAssembled.text;
+            }).text;
+            finalPromptText = assemble(procResult.blocks);
+            const inherited = procResult.blocks.filter(block => block.inheritOnQuiet);
+            if (inherited.length !== procResult.blocks.length) {
+                quietText = inherited.length ? assemble(inherited) : base.basePromptText;
+            }
         } catch (_) {
             finalPromptText = base.basePromptText;
         }
@@ -1394,6 +1399,7 @@ async function commitTurnResult({
     const depth = normalizeDepth(cfg.depth);
     clearLoreSenseInjection();
     if (finalPromptText) {
+        pendingQuietPrompt = quietText === null ? null : { text: quietText, depth, chatId: chatIdAtStart };
         setExtensionPrompt(PROMPT_TAG, finalPromptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
     } else {
         clear();
@@ -1686,7 +1692,11 @@ function normalizeDepth(v) {
     return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 1;
 }
 
+// An empty quiet prompt means every section opted out. null means leave the slot alone.
+let pendingQuietPrompt = null;
+
 function clearInjection(cfg) {
+    pendingQuietPrompt = null;
     setExtensionPrompt(PROMPT_TAG, '', extension_prompt_types.IN_CHAT, normalizeDepth(cfg?.depth), false, extension_prompt_roles.SYSTEM);
 }
 
@@ -2354,7 +2364,15 @@ async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
 }
 
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
-    if (type === 'quiet') return;
+    if (type === 'quiet') {
+        const pending = pendingQuietPrompt;
+        if (pending) {
+            pendingQuietPrompt = null;
+            const sameChat = (getContext()?.chatId ?? '') === pending.chatId;
+            setExtensionPrompt(PROMPT_TAG, sameChat ? pending.text : '', extension_prompt_types.IN_CHAT, pending.depth, false, extension_prompt_roles.SYSTEM);
+        }
+        return;
+    }
     const timer = startTurnTimer();
     // Unified pipeline owns the same generation. Late completions must not clear a newer prompt.
     activeRetrievalAbort?.abort();
@@ -3295,7 +3313,7 @@ jQuery(async () => {
             const st = item.lastStatus
                 ? `${statusLabels[item.lastStatus.status] || item.lastStatus.status} · ${Number(item.lastStatus.ms) || 0}ms${item.lastStatus.chars ? ` · +${item.lastStatus.chars}字${item.lastStatus.truncated ? '(截断)' : ''}` : ''}`
                 : '尚未运行';
-            const modeTag = item.runOnEmpty ? ' · 含零命中' : '';
+            const modeTag = (item.runOnEmpty ? ' · 含零命中' : '') + (item.inheritOnQuiet ? '' : ' · 静默不继承');
             const timeoutLabel = item.timeoutMs > 0 ? `超时 ${item.timeoutMs}ms` : '不限时';
             return `<div class="lorecodex-conn-bar" style="align-items:flex-start;gap:8px;margin-top:6px;">
                 <div style="min-width:0;flex:1;">

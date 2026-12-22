@@ -1,7 +1,7 @@
 // Public v1 third-party retrieval result processor runtime (DOM-free, offline-testable).
 
 export const API_VERSION = 1;
-export const API_CAPABILITIES = Object.freeze(['append', 'runOnEmpty']);
+export const API_CAPABILITIES = Object.freeze(['append', 'runOnEmpty', 'inheritOnQuiet']);
 export const DEFAULT_PRIORITY = 100;
 export const DEFAULT_TIMEOUT_MS = 0; // 0 = no timeout (wait until completion or AbortSignal)
 export const DEFAULT_CHAIN_TIMEOUT_MS = 0; // 0 = no chain timeout
@@ -204,7 +204,14 @@ function validateSpec(spec) {
         throw new TypeError(`Processor "${id}" runOnEmpty must be a boolean when provided.`);
     }
     const label = (typeof spec.label === 'string' ? spec.label.trim() : '').slice(0, 80) || id;
-    return { id, label, priority, timeoutMs, runOnEmpty: spec.runOnEmpty === true, process: spec.process };
+    if (spec.inheritOnQuiet !== undefined && typeof spec.inheritOnQuiet !== 'boolean') {
+        throw new TypeError(`Processor "${id}" inheritOnQuiet must be a boolean when provided.`);
+    }
+    return {
+        id, label, priority, timeoutMs, process: spec.process,
+        runOnEmpty: spec.runOnEmpty === true,
+        inheritOnQuiet: spec.inheritOnQuiet !== false,
+    };
 }
 
 export function createResultProcessorRegistry({
@@ -309,6 +316,7 @@ export function createResultProcessorRegistry({
             priority: e.priority,
             timeoutMs: e.timeoutMs,
             runOnEmpty: e.runOnEmpty === true,
+            inheritOnQuiet: e.inheritOnQuiet,
             enabled: cfg[e.id]?.enabled !== false,
             lastStatus: e.lastStatus ? { ...e.lastStatus } : null,
         }));
@@ -497,7 +505,7 @@ export async function runResultProcessors({
 
         if (totalLimit > 0) remainingChars -= cleaned.codePoints;
         totalChars += cleaned.codePoints;
-        blocks.push({ id: entry.id, label: entry.label, text: cleaned.text });
+        blocks.push({ id: entry.id, label: entry.label, text: cleaned.text, inheritOnQuiet: entry.inheritOnQuiet });
         const rep = {
             id: entry.id,
             label: entry.label,

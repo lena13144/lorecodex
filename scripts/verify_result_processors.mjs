@@ -27,6 +27,7 @@ export async function testResultProcessors() {
         assert.throws(() => reg.registerProcessor({ id: 'ok-id', timeoutMs: -5, process: () => {} }), RangeError);
         assert.throws(() => reg.registerProcessor({ id: 'ok-id', runOnEmpty: 'yes', process: () => {} }), TypeError);
 
+        assert.throws(() => reg.registerProcessor({ id: 'ok-id', inheritOnQuiet: 'false', process: () => {} }), TypeError);
         const unregB = reg.registerProcessor({ id: 'b.ext', priority: 100, timeoutMs: 99999, process: () => {} });
         const unregA = reg.registerProcessor({ id: 'a_ext', priority: 50, process: () => {} });
         const unregC = reg.registerProcessor({ id: 'c-ext', priority: 100, timeoutMs: 0, process: () => {} });
@@ -67,7 +68,7 @@ export async function testResultProcessors() {
         assert.strictEqual(typeof fakeGlobal.LoreCodex.registerProcessor, 'function');
         assert.strictEqual(Object.isFrozen(fakeGlobal.LoreCodex), true);
         assert.deepEqual(Object.keys(fakeGlobal.LoreCodex), ['apiVersion', 'capabilities', 'registerProcessor']);
-        assert.deepEqual(fakeGlobal.LoreCodex.capabilities, ['append', 'runOnEmpty']);
+        assert.deepEqual(fakeGlobal.LoreCodex.capabilities, ['append', 'runOnEmpty', 'inheritOnQuiet']);
         assert.strictEqual(Object.isFrozen(fakeGlobal.LoreCodex.capabilities), true);
         assert.strictEqual(events.length, 1);
         assert.strictEqual(events[0].type, READY_EVENT_NAME);
@@ -316,7 +317,7 @@ export async function testResultProcessors() {
         const res = await runResultProcessors({ registry: reg, turn });
         assert.strictEqual(revokedSignalAborted, true);
         assert.strictEqual(unregSignalAborted, true);
-        assert.deepEqual(res.blocks, [{ id: 'p-survivor', label: 'p-survivor', text: '幸存输出' }]);
+        assert.deepEqual(res.blocks, [{ id: 'p-survivor', label: 'p-survivor', text: '幸存输出', inheritOnQuiet: true }]);
     }
 
     // 7) Parent AbortSignal cancels entire chain immediately.
@@ -380,7 +381,7 @@ export async function testResultProcessors() {
         });
         const res = await runResultProcessors({ registry: reg, turn: emptyTurn });
         assert.deepEqual(calls, ['empty']);
-        assert.deepEqual(res.blocks, [{ id: 'p-empty', label: 'p-empty', text: '阅览室顶灯已修好。' }]);
+        assert.deepEqual(res.blocks, [{ id: 'p-empty', label: 'p-empty', text: '阅览室顶灯已修好。', inheritOnQuiet: true }]);
     }
 
     console.log('  PASS: result_processors registry, projection, sanitization, timeout, revoke & abort verified');

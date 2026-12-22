@@ -1503,7 +1503,7 @@ export async function testStExtension() {
 
 async function testResultProcessorIntegration({ lc, settings, interceptor, run }) {
   assert.strictEqual(globalThis.LoreCodex?.apiVersion, 1, 'globalThis.LoreCodex v1 must be installed');
-  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty']);
+  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty', 'inheritOnQuiet']);
   assert.strictEqual(typeof globalThis.LoreCodex.registerProcessor, 'function');
 
   // Reset clean synthetic state for processor integration checks.
@@ -1861,6 +1861,26 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   assert.ok(nonShareableInjected.includes('不作为人物扮演卡暴露'), 'base non-shareable content must be preserved');
   assert.ok(nonShareableInjected.includes('大厅落地钟停在三点'), 'runOnEmpty append must be included alongside base content');
 
+  // #7: quiet inherits the Wiki and default append, even if both processors share text.
+  const slot = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;
+  let privateCalls = 0;
+  const unregisterPrivate = globalThis.LoreCodex.registerProcessor({
+    id: 'normal-only', runOnEmpty: true, inheritOnQuiet: false,
+    process() { privateCalls++; return { append: sceneHint + 'LCP_DESK_73' }; },
+  });
+  await interceptor([u7], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  const searches = lc.payloads.length;
+  await interceptor([u7], 8192, () => {}, 'quiet');
+  assert.equal(slot(), nonShareableInjected);
+  const writes = lc.prompts.length;
+  await interceptor([u7], 8192, () => {}, 'quiet');
+  assert.equal(lc.prompts.length, writes);
+  assert.equal(lc.payloads.length, searches);
+  assert.equal(privateCalls, 1);
+  assert.equal(emptySeen.length, countBefore + 2);
+  unregisterPrivate();
+
   // 6f) Explicit no-corpus mode (__none__) skips corpus search and runs runOnEmpty cleanly.
   const prevCorpus = settings.corpus;
   const prevMeta = lc.meta;
@@ -1874,11 +1894,30 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   lc.payloads = [];
   await interceptor([u8], 8192, () => {}, 'normal');
   assert.strictEqual(lc.payloads.length, 0, 'explicit no-corpus must skip corpus retrieval');
-  assert.strictEqual(emptySeen.length, countBefore + 2);
+  assert.strictEqual(emptySeen.length, countBefore + 3);
   assert.strictEqual(emptySeen[emptySeen.length - 1].corpusId, '', 'internal __none__ sentinel must never leak to ctx.corpusId');
   assert.strictEqual(emptySeen[emptySeen.length - 1].emptyHit, true);
   const noCorpusInjected = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
   assert.ok(noCorpusInjected.includes('原创场景：雨夜便利店门口') && noCorpusInjected.includes('</lore_source_reference>'));
+
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.equal(slot(), noCorpusInjected, 'default inheritance must keep the exact original prompt');
+  const offPrivate = globalThis.LoreCodex.registerProcessor({
+    id: 'only-private', runOnEmpty: true, inheritOnQuiet: false,
+    process() { return { append: 'LCP_DESK_73' }; },
+  });
+  sceneHint = '';
+  await interceptor([u8], 8192, () => {}, 'normal');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.equal(slot(), '', 'omit empty reference wrapper');
+  await interceptor([u8], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('LCP_DESK_73'));
+  offPrivate();
+  sceneHint = '下一轮默认继承';
+  await interceptor([u8], 8192, () => {}, 'normal');
+  await interceptor([u8], 8192, () => {}, 'quiet');
+  assert.ok(slot().includes(sceneHint), 'a newer turn must replace the pending quiet prompt');
 
   // Empty return in no-corpus mode clears previous hint.
   sceneHint = '';

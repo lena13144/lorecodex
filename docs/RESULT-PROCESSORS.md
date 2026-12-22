@@ -13,7 +13,7 @@ LoreCodex 仅在 `globalThis.LoreCodex` 暴露以下冻结只读入口（绝不�
 ```ts
 interface LoreCodexV1 {
   readonly apiVersion: 1
-  readonly capabilities: readonly ('append' | 'runOnEmpty')[]
+  readonly capabilities: readonly ('append' | 'runOnEmpty' | 'inheritOnQuiet')[]
   registerProcessor(spec: Processor): () => void
 }
 
@@ -22,6 +22,7 @@ interface Processor {
   label?: string                   // 面板展示名称
   priority?: number                // 默认 100，数字越小越先运行；同值按注册顺序
   timeoutMs?: number               // 默认 0（不限时，等待回调完成或被 AbortSignal 取消）；如需自限可传正毫秒数
+  inheritOnQuiet?: boolean         // 默认 true。false 仅排除本处理器追加的段落
   runOnEmpty?: boolean             // 默认 false；设为 true 时允许在正常检索零命中（非异常/quiet/关闭）时运行
   process(ctx: Readonly<Turn>, signal: AbortSignal):
     void | { append: string } | Promise<void | { append: string }>
@@ -129,6 +130,7 @@ node examples/result_processor_offline_demo.mjs
 
 ## 4. 执行预算、缓存与降级规则
 
+- **静默生成**：`generateQuietPrompt()` 默认复用最近一轮的 LC 提示词，不重新检索或运行处理器。注册时设置 `inheritOnQuiet: false` 可让本处理器的 `append` 只参与正文生成。LC 原有资料和其他处理器的默认追加段仍会保留。该选项可与 `runOnEmpty: true` 同时使用。旧版会忽略未知字段，依赖此行为时请先检查 `globalThis.LoreCodex?.capabilities?.includes('inheritOnQuiet')`。
 - **调用范围**：默认仅在 LoreCodex 主检索产出可共享场景或人物资料时运行。若处理器显式声明 `runOnEmpty: true` 且已授权，则允许在以下三种正常无原幕/无人物（`ctx.emptyHit === true`）场景下运行并单次注入独立参考段（若无返回则照常保留原有内容或清空槽位）：
   1. 正常检索完全零命中（非异常、非兜底）；
   2. 正常检索仅命中世界书/大纲等非共享内容、没有可共享原幕与人物（保留世界书原有注入，不暴露世界书正文）；
