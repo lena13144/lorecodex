@@ -69,6 +69,7 @@ const {
 const MODULE_NAME = 'st_tree_lore';
 const PROMPT_TAG = 'lorecodex_context';
 const LORESENSE_PROMPT_TAG = 'loresense_worldbook';
+const NO_CORPUS_ID = '__none__';
 
 const defaultSettings = {
     enabled: true,
@@ -165,8 +166,31 @@ if (event_types?.GENERATION_STOPPED) {
 
 const batchEditors = new WeakMap();
 
+function isExplicitNoCorpus(cfg) {
+    return String(cfg?.corpus || '').trim() === NO_CORPUS_ID;
+}
+
+function resolveConfiguredCorpusId(cfg) {
+    if (isExplicitNoCorpus(cfg)) return '';
+    return String(cfg?.corpus || '').trim();
+}
+
+function resolveActiveCorpusId(cfg) {
+    if (isExplicitNoCorpus(cfg)) return '';
+    return String(cfg?.corpus || (isUsingLocalEngine(cfg) ? localPacksCache[0]?.id : serverDefaultCorpus) || '').trim();
+}
+
+function isNoCorpusConfigured(cfg) {
+    if (isExplicitNoCorpus(cfg)) return true;
+    if (resolveConfiguredCorpusId(cfg)) return false;
+    if (isUsingLocalEngine(cfg)) {
+        return localPacksCache.length === 0 && !lastLocalStorageError;
+    }
+    return Boolean(lastHealthInfo?.ok) && !serverDefaultCorpus && corporaCache.length === 0;
+}
+
 function wikiCorpus(cfg) {
-    return cfg.corpus || (isUsingLocalEngine(cfg) ? localPacksCache[0]?.id : serverDefaultCorpus);
+    return resolveActiveCorpusId(cfg);
 }
 
 function currentWikiKey(ctx, cfg) {
@@ -188,7 +212,7 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision) {
         idx,
         String(msgs[idx].mes),
         idx === msgs.length - 1 ? recentChat : collectRecentChat(msgs.slice(0, idx + 1), cfg.recentTurns, cfg.stripTags),
-        (cfg.corpus || serverDefaultCorpus || '').trim(),
+        isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : resolveActiveCorpusId(cfg),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
         cfg.chatBase || '',
@@ -552,7 +576,7 @@ function getLanFallbackBase(rawBase) {
 let onWorkbenchClosedHook = null;
 
 function buildWorkbenchUrls(cfg, { runId = '', corpusId = '', action = '' } = {}) {
-    const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
+    const cid = String(corpusId || resolveActiveCorpusId(cfg) || '').trim();
     const useLocalUi = Boolean(cfg.localMode) || !lastHealthInfo?.ok || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid));
     const qEmbed = new URLSearchParams();
     qEmbed.set('embed', '1');
@@ -712,7 +736,7 @@ async function openWorkbenchModal(cfg, { runId = '', corpusId = '', action = '' 
         const ok = await idbSetMeta('local_api_config', buildLocalApiConfigPayload(cfg), { onlyIfMissing: true });
         if (!ok && typeof toastr !== 'undefined') toastr.warning('未能将旧模型设置写入工作台的 IndexedDB');
     }
-    const cid = String(corpusId || cfg.corpus || serverDefaultCorpus || '').trim();
+    const cid = String(corpusId || resolveActiveCorpusId(cfg) || '').trim();
     const cName = corporaMap.get(cid)?.name || cid || 'LoreCodex';
 
     let backdrop = $('#lorecodex_wb_modal');
@@ -834,8 +858,8 @@ function isUsingLocalEngine(cfg) {
     return false;
 }
 
-async function getLocalAgent(corpusId, timing) {
-    const id = String(corpusId || '').trim() || (localPacksCache[0]?.id || '');
+async function getLocalAgent(corpusId, timing, { allowFallback = true } = {}) {
+    const id = String(corpusId || '').trim() || (allowFallback ? (localPacksCache[0]?.id || '') : '');
     if (!id || !localPacksMap.has(id)) return null;
     if (timing) timing.agentHit = localAgentsCache.has(id);
     if (!localAgentsCache.has(id)) {
@@ -944,7 +968,7 @@ async function fetchCorporaAndHealth(cfg) {
     }
 
     const allIds = [...corporaMap.keys()];
-    if (allIds.length > 0 && (!cfg.corpus || !corporaMap.has(cfg.corpus))) {
+    if (allIds.length > 0 && !isExplicitNoCorpus(cfg) && (!cfg.corpus || !corporaMap.has(cfg.corpus))) {
         cfg.corpus = corporaMap.has(serverDefaultCorpus) ? serverDefaultCorpus : allIds[0];
         saveSettingsDebounced();
     }
@@ -953,7 +977,7 @@ async function fetchCorporaAndHealth(cfg) {
 
 function getEffectiveFraming(corpusMeta, cfg) {
     const pf = corpusMeta?.prompt_framing || {};
-    const cName = corpusMeta?.name || cfg.corpus || '当前典籍';
+    const cName = corpusMeta?.name || resolveConfiguredCorpusId(cfg) || '当前典籍';
     const rawTag = (cfg.customXmlTag || pf.xml_tag || 'lore_source_reference').trim();
     const xmlTag = rawTag.replace(/[^a-zA-Z0-9_-]/g, '') || 'lore_source_reference';
     const header = (cfg.customHeader || pf.header || `以下为《${cName}》中检索并核实的过往剧情原文与设定片段。请将其作为角色回忆或既有经历自然融入扮演，不要机械复读旁白。`).trim();
@@ -1199,9 +1223,9 @@ function renderLastPreview(cfg) {
 }
 
 async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signal = null, timer } = {}) {
-    const cid = payload.corpus || cfg.corpus || serverDefaultCorpus || '';
+    const cid = String(payload.corpus || resolveActiveCorpusId(cfg) || '').trim();
     if (isUsingLocalEngine(cfg) || (cid && localPacksMap.has(cid) && !corporaCache.some(c => c.id === cid))) {
-        let localAgent = await getLocalAgent(cid, timer?.phases);
+        let localAgent = await getLocalAgent(cid, timer?.phases, { allowFallback: !isExplicitNoCorpus(cfg) });
         timer?.mark('book');
         if (signal?.aborted) return;
         if (!localAgent && !cid && payload.roleWiki) {
@@ -1379,48 +1403,21 @@ async function commitTurnResult({
 }
 
 async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, characterMetaMap = null, fastRecallBundle = null, carry, timer, turnCtx = null }) {
-    const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
-    const corpusMeta = corporaMap.get(corpusId) || null;
+    const corpusId = resolveActiveCorpusId(cfg);
+    const corpusMeta = corpusId ? (corporaMap.get(corpusId) || null) : null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
     const fastRecall = fastRecallBundle?.fastRecall || null;
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
+    const noCorpusPassThrough = isNoCorpusConfigured(cfg) && !wiki;
 
     let data;
     let searchFailed = false;
-    try {
-        data = await executeTreeSearchRequest(cfg, {
-            corpus: corpusId || undefined,
-            query,
-            onDemand,
-            sessionRecall: sessionRecall?.length ? sessionRecall : undefined,
-            recentChat,
-            sceneAnchor: {
-                charName: ctx?.name2 || '',
-                userName: ctx?.name1 || '旅人',
-                pov: cfg.pov || '',
-            },
-            maxScenes: normalizeMaxScenes(cfg.maxScenes),
-            maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            maxOrder: maxOrder === null ? undefined : maxOrder,
-            pov: cfg.pov || '',
-            apiConfig: buildApiConfig(cfg),
-            ...(fastRecall ? { fastRecall } : {}),
-            ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
-            ...(sessionRecall?.length ? { disableMemoryWrite: true } : {}),
-        }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
-        if (timer.phases.book == null) timer.mark('remote');
-    } catch (err) {
-        if (signal.aborted) return false;
-        searchFailed = true;
-        timer.mark('failed');
-        const errMsg = err?.message || String(err);
-        console.warn('[LoreCodex] tree-search failed:', errMsg);
-        if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
+    if (noCorpusPassThrough) {
         data = {
-            corpus_id: corpusId,
-            corpus_name: corpusMeta?.name || corpusId,
+            corpus_id: '',
+            corpus_name: '',
             skip: true,
-            reason: `检索请求异常: ${errMsg}`,
+            reason: '未配置书库',
             took_ms: 0,
             turns: 0,
             max_order: maxOrder || null,
@@ -1428,10 +1425,53 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             scenes: [],
             outlines: [],
         };
-        if (!carry.length) {
-            clear();
-            lastInjectionSnapshot = data;
-            return false;
+    } else {
+        try {
+            data = await executeTreeSearchRequest(cfg, {
+                corpus: corpusId || undefined,
+                query,
+                onDemand,
+                sessionRecall: sessionRecall?.length ? sessionRecall : undefined,
+                recentChat,
+                sceneAnchor: {
+                    charName: ctx?.name2 || '',
+                    userName: ctx?.name1 || '旅人',
+                    pov: cfg.pov || '',
+                },
+                maxScenes: normalizeMaxScenes(cfg.maxScenes),
+                maxTurns: normalizeMaxTurns(cfg.maxTurns),
+                maxOrder: maxOrder === null ? undefined : maxOrder,
+                pov: cfg.pov || '',
+                apiConfig: buildApiConfig(cfg),
+                ...(fastRecall ? { fastRecall } : {}),
+                ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
+                ...(sessionRecall?.length ? { disableMemoryWrite: true } : {}),
+            }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
+            if (timer.phases.book == null) timer.mark('remote');
+        } catch (err) {
+            if (signal.aborted) return false;
+            searchFailed = true;
+            timer.mark('failed');
+            const errMsg = err?.message || String(err);
+            console.warn('[LoreCodex] tree-search failed:', errMsg);
+            if (typeof toastr !== 'undefined') toastr.warning(`LoreCodex 检索失败: ${escHtml(errMsg)}`);
+            data = {
+                corpus_id: corpusId,
+                corpus_name: corpusMeta?.name || corpusId,
+                skip: true,
+                reason: `检索请求异常: ${errMsg}`,
+                took_ms: 0,
+                turns: 0,
+                max_order: maxOrder || null,
+                run_id: '',
+                scenes: [],
+                outlines: [],
+            };
+            if (!carry.length) {
+                clear();
+                lastInjectionSnapshot = data;
+                return false;
+            }
         }
     }
     // Guard against CHAT_CHANGED race: drop stale results if user switched chats while retrieval was in flight.
@@ -1491,7 +1531,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         }
     }
     const extra = [];
-    if (carry.length && carryScope === carryKey(cfg)) {
+    if (!noCorpusPassThrough && carry.length && carryScope === carryKey(cfg)) {
         const local = isUsingLocalEngine(cfg);
         const server = getServerBase(cfg);
         // Zero explicitly disables the default cutoff. The engine still enforces its hard cap.
@@ -1621,6 +1661,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         baseWorldbookCount: assembled.worldbookCount,
         baseScenes: projectedBase.scenes,
         baseCharacters: projectedBase.characters,
+        allowRunOnEmpty: !searchFailed && !data.fallback_note,
         snapshot: baseSnapshot,
     };
 
@@ -1700,7 +1741,8 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
 }
 
 function getActiveCorpusAliases(cfg) {
-    const corpusId = (cfg.corpus || serverDefaultCorpus || '').trim();
+    const corpusId = resolveActiveCorpusId(cfg);
+    if (!corpusId) return {};
     const meta = corporaMap.get(corpusId);
     if (meta?.aliases && typeof meta.aliases === 'object') return meta.aliases;
     const cachedAgent = localAgentsCache.get(corpusId);
@@ -2635,12 +2677,15 @@ jQuery(async () => {
         const sel = $('#lorecodex_corpus').empty();
         const entries = [...corporaMap.values()];
         if (!entries.length) {
-            sel.append(`<option value="${escHtml(cfg.corpus || '')}">${escHtml(cfg.corpus || '（暂无书库，点下方打开大面板导入）')}</option>`);
+            const label = isExplicitNoCorpus(cfg) ? '（不使用书库 · 仅世界书/处理器）' : (cfg.corpus || '（暂无书库，点下方打开大面板导入）');
+            sel.append(`<option value="${escHtml(cfg.corpus || '')}">${escHtml(label)}</option>`);
         } else {
             for (const c of entries) {
                 sel.append(`<option value="${escHtml(c.id)}">${escHtml(c.name)} (${Number(c.stats?.arcs) || 0}卷)</option>`);
             }
-            if (cfg.corpus && corporaMap.has(cfg.corpus)) sel.val(cfg.corpus);
+            sel.append(`<option value="${NO_CORPUS_ID}">（不使用书库 · 仅世界书/处理器）</option>`);
+            if (isExplicitNoCorpus(cfg)) sel.val(NO_CORPUS_ID);
+            else if (cfg.corpus && corporaMap.has(cfg.corpus)) sel.val(cfg.corpus);
         }
         renderStaticLlmWidget();
         updateBindingButton();
@@ -3414,14 +3459,16 @@ jQuery(async () => {
             updateBindingButton();
             if (typeof toastr !== 'undefined') toastr.info(`已解除「${escHtml(charKey)}」的专属书库绑定`);
         } else {
+            const boundCorpus = isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : (cfg.corpus || serverDefaultCorpus || '');
             cfg.charBindings[charKey] = {
-                corpus: cfg.corpus || serverDefaultCorpus || '',
+                corpus: boundCorpus,
                 maxOrder: normalizeMaxOrder(cfg.maxOrder),
                 pov: cfg.pov || '',
             };
             saveSettingsDebounced();
             updateBindingButton();
-            if (typeof toastr !== 'undefined') toastr.success(`已将当前书库绑定给「${escHtml(charKey)}」`);
+            const bindLabel = boundCorpus === NO_CORPUS_ID ? '「不使用书库」' : '当前书库';
+            if (typeof toastr !== 'undefined') toastr.success(`已将${bindLabel}绑定给「${escHtml(charKey)}」`);
         }
     });
 
@@ -3458,7 +3505,7 @@ jQuery(async () => {
             const localCfg = await idbGetMeta('local_api_config', null);
             if (localCfg && typeof localCfg === 'object') {
                 applySharedApiConfig(cfg, localCfg, { overwrite: true });
-                if (localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
+                if (!isExplicitNoCorpus(cfg) && localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
             }
         }
         saveSettingsDebounced();

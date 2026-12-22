@@ -1838,6 +1838,58 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   await interceptor([u6], 8192, () => {}, 'normal');
   assert.strictEqual(emptySeen.length, countBefore, 'quiet / disabled / search error must not invoke runOnEmpty');
   assert.strictEqual(skipCalls, 0);
+
+  // 6e) Non-shareable-only hit (e.g. plain card Wiki / outlines without scenes or characters) still triggers runOnEmpty and keeps base content.
+  sceneHint = '大厅落地钟停在三点。';
+  lc.searchResult = () => ({
+    corpus_id: 'demo',
+    skip: false,
+    scenes: [],
+    wiki_pages: [{ id: 'plain_wiki' }],
+    traversal: { read_wiki: ['plain_wiki'], read_wiki_sections: { plain_wiki: null } },
+    took_ms: 1,
+    turns: 1,
+  });
+  const u7 = userMsg('仅命中非共享内容测试');
+  lc.context.chat = [u7];
+  lc.prompts = [];
+  await interceptor([u7], 8192, () => {}, 'normal');
+  assert.strictEqual(skipCalls, 0, 'default processor must stay skipped when only non-shareable content hits');
+  assert.strictEqual(emptySeen.length, countBefore + 1, 'runOnEmpty must still run when baseRecord has no shareable scenes/characters');
+  assert.strictEqual(emptySeen[emptySeen.length - 1].emptyHit, true);
+  const nonShareableInjected = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(nonShareableInjected.includes('不作为人物扮演卡暴露'), 'base non-shareable content must be preserved');
+  assert.ok(nonShareableInjected.includes('大厅落地钟停在三点'), 'runOnEmpty append must be included alongside base content');
+
+  // 6f) Explicit no-corpus mode (__none__) skips corpus search and runs runOnEmpty cleanly.
+  const prevCorpus = settings.corpus;
+  const prevMeta = lc.meta;
+  settings.corpus = '__none__';
+  lc.meta = {};
+  lc.searchResult = () => { throw new Error('must not call corpus search when __none__'); };
+  sceneHint = '原创场景：雨夜便利店门口。';
+  const u8 = userMsg('原创角色卡无书库场景');
+  lc.context.chat = [u8];
+  lc.prompts = [];
+  lc.payloads = [];
+  await interceptor([u8], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.payloads.length, 0, 'explicit no-corpus must skip corpus retrieval');
+  assert.strictEqual(emptySeen.length, countBefore + 2);
+  assert.strictEqual(emptySeen[emptySeen.length - 1].corpusId, '', 'internal __none__ sentinel must never leak to ctx.corpusId');
+  assert.strictEqual(emptySeen[emptySeen.length - 1].emptyHit, true);
+  const noCorpusInjected = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
+  assert.ok(noCorpusInjected.includes('原创场景：雨夜便利店门口') && noCorpusInjected.includes('</lore_source_reference>'));
+
+  // Empty return in no-corpus mode clears previous hint.
+  sceneHint = '';
+  const u9 = userMsg('原创角色卡无需提示');
+  lc.context.chat = [u9];
+  lc.prompts = [];
+  await interceptor([u9], 8192, () => {}, 'normal');
+  assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context').pop()?.text, '', 'no-corpus empty return must clear slot');
+
+  settings.corpus = prevCorpus;
+  lc.meta = prevMeta;
   unregEmpty();
   unregSkip();
   settings.resultProcessors = {};
