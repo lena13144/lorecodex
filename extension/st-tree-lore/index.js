@@ -2692,6 +2692,33 @@ jQuery(async () => {
     };
 
     let unboundBaseline = null;
+    const applyActiveCharBinding = ({ persist = true } = {}) => {
+        const charKey = getActiveCharKey();
+        const b = charKey ? cfg.charBindings?.[charKey] : null;
+        if (b) {
+            if (!unboundBaseline) {
+                unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
+            }
+            if (b.corpus !== undefined && (b.corpus === NO_CORPUS_ID || !corporaMap.size || corporaMap.has(b.corpus))) {
+                cfg.corpus = b.corpus;
+            }
+            if (b.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(b.maxOrder);
+            if (b.pov !== undefined) cfg.pov = b.pov;
+            if (persist) saveSettingsDebounced();
+            return true;
+        }
+        if (unboundBaseline) {
+            // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
+            cfg.corpus = unboundBaseline.corpus;
+            cfg.maxOrder = unboundBaseline.maxOrder;
+            cfg.pov = unboundBaseline.pov;
+            unboundBaseline = null;
+            if (persist) saveSettingsDebounced();
+            return true;
+        }
+        return false;
+    };
+
     eventSource.on(event_types.CHAT_CHANGED, () => {
         dataVersion++;
         carriedNodes.clear();
@@ -2708,25 +2735,7 @@ jQuery(async () => {
         lastRetrievalCache = null;
         renderLastPreview(cfg);
         renderLoreSensePreview();
-        const charKey = getActiveCharKey();
-        const b = charKey ? cfg.charBindings?.[charKey] : null;
-        if (b) {
-            if (!unboundBaseline) {
-                unboundBaseline = { corpus: cfg.corpus, maxOrder: normalizeMaxOrder(cfg.maxOrder), pov: cfg.pov || '' };
-            }
-            if (b.corpus !== undefined) cfg.corpus = b.corpus;
-            if (b.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(b.maxOrder);
-            if (b.pov !== undefined) cfg.pov = b.pov;
-            saveSettingsDebounced();
-            syncUiFromCfg();
-            renderStaticLlmWidget();
-        } else if (unboundBaseline) {
-            // Restore pre-binding defaults so a bound character's corpus/gate does not leak into unbound characters.
-            cfg.corpus = unboundBaseline.corpus;
-            cfg.maxOrder = unboundBaseline.maxOrder;
-            cfg.pov = unboundBaseline.pov;
-            unboundBaseline = null;
-            saveSettingsDebounced();
+        if (applyActiveCharBinding()) {
             syncUiFromCfg();
             renderStaticLlmWidget();
         }
@@ -3128,6 +3137,7 @@ jQuery(async () => {
             });
         } catch (e) { toastr.error(e.message); }
     });
+    applyActiveCharBinding({ persist: false });
     renderConnStatus(initialOk);
     renderCorpusDropdown();
     syncUiFromCfg();
@@ -3505,7 +3515,9 @@ jQuery(async () => {
             const localCfg = await idbGetMeta('local_api_config', null);
             if (localCfg && typeof localCfg === 'object') {
                 applySharedApiConfig(cfg, localCfg, { overwrite: true });
-                if (!isExplicitNoCorpus(cfg) && localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) cfg.corpus = localCfg.defaultCorpus;
+                if (!isExplicitNoCorpus(cfg) && (!cfg.corpus || !corporaMap.has(cfg.corpus)) && localCfg.defaultCorpus && corporaMap.has(localCfg.defaultCorpus)) {
+                    cfg.corpus = localCfg.defaultCorpus;
+                }
             }
         }
         saveSettingsDebounced();

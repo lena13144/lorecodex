@@ -178,7 +178,7 @@ async function setMaxOrder(val, { reloadIndex = true } = {}) {
   }
 }
 
-async function switchCorpus(cid, { keepRun = false } = {}) {
+async function switchCorpus(cid, { keepRun = false, notifyParent = false } = {}) {
   const seq = ++switchSeq;
   if (cid !== state.corpusId) state.lastRead = null;
   state.corpusId = cid;
@@ -207,7 +207,7 @@ async function switchCorpus(cid, { keepRun = false } = {}) {
   $('#qMaxScenes').value = 0;
 
   renderCorpusSelect();
-  if (document.body.classList.contains('embed-mode') && window.parent !== window && cid) {
+  if (notifyParent && document.body.classList.contains('embed-mode') && window.parent !== window && cid) {
     try {
       window.parent.postMessage({ type: 'lorecodex:st-corpus-changed', corpusId: cid }, getExpectedParentOrigin());
     } catch (_) {}
@@ -431,7 +431,7 @@ function wireEvents() {
   });
 
   $('#corpusSelect').addEventListener('change', (e) => {
-    if (e.target.value) switchCorpus(e.target.value);
+    if (e.target.value) switchCorpus(e.target.value, { notifyParent: true });
   });
   $('#reloadCorporaBtn').addEventListener('click', async () => {
     const beforeSwitch = switchSeq;
