@@ -7,6 +7,6 @@
   "css": "extension/st-tree-lore/style.css",
   "generate_interceptor": "loreCodexGenerateInterceptor",
   "author": "LoreCodex",
-  "version": "4.3.2",
+  "version": "4.3.3",
   "homePage": "https://github.com/lena13144/lorecodex"
 }
