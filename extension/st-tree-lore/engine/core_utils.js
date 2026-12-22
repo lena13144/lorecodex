@@ -256,3 +256,235 @@ export function fnv1aHex(str) {
     }
     return (h >>> 0).toString(16).padStart(8, '0');
 }
+
+function cleanCharacterName(raw) {
+    const s = String(raw ?? '').trim();
+    if (!s || s.length > 48 || /[\r\n<>{}]/.test(s)) return '';
+    return s;
+}
+
+function dedupeCharacterList(list) {
+    const out = [];
+    const seen = new Set();
+    for (const item of Array.isArray(list) ? list : []) {
+        const s = String(item ?? '').trim();
+        if (!s) continue;
+        const k = s.toLowerCase();
+        if (seen.has(k)) continue;
+        seen.add(k);
+        out.push(s);
+    }
+    return out;
+}
+
+function rewriteCharacterList(list, matchKeys, replacement) {
+    if (!Array.isArray(list) || !list.length) return { changed: false, list };
+    let changed = false;
+    const next = [];
+    const seen = new Set();
+    for (const raw of list) {
+        const s = String(raw ?? '').trim();
+        if (!s) {
+            changed = true;
+            continue;
+        }
+        const k = s.toLowerCase();
+        let val = s;
+        if (matchKeys.has(k)) {
+            changed = true;
+            if (!replacement) continue;
+            val = replacement;
+        }
+        const vk = val.toLowerCase();
+        if (seen.has(vk)) {
+            changed = true;
+            continue;
+        }
+        seen.add(vk);
+        next.push(val);
+    }
+    return { changed, list: changed ? next : list };
+}
+
+/**
+ * Apply manual character edits (rename / merge / delete) to indexData & config.aliases in-place.
+ * Skips worldbook arcs (arc_key starting with "lore_") whose characters field stores keywords.
+ */
+export function applyCharacterEdit(indexData, config, payload) {
+    if (!indexData || !Array.isArray(indexData.arcs)) {
+        const err = new Error('invalid indexData');
+        err.statusCode = 400;
+        throw err;
+    }
+    const action = String(payload?.action || '').trim().toLowerCase();
+    const rawAliases = Array.isArray(config?.aliases) ? config.aliases : [];
+    const aliasGroups = rawAliases
+        .map((g) => (Array.isArray(g) ? dedupeCharacterList(g) : []))
+        .filter((g) => g.length >= 2);
+
+    const mutateArcs = (matchKeys, replacement) => {
+        let updatedArcs = 0;
+        let updatedScenes = 0;
+        for (const arc of indexData.arcs) {
+            if (String(arc?.arc_key || '').startsWith('lore_')) continue;
+            const aRes = rewriteCharacterList(arc.characters, matchKeys, replacement);
+            if (aRes.changed) {
+                arc.characters = aRes.list;
+                updatedArcs += 1;
+            }
+            for (const sc of arc.scenes || []) {
+                const sRes = rewriteCharacterList(sc.characters, matchKeys, replacement);
+                if (sRes.changed) {
+                    sc.characters = sRes.list;
+                    updatedScenes += 1;
+                }
+            }
+        }
+        return { updatedArcs, updatedScenes };
+    };
+
+    if (action === 'rename') {
+        const from = cleanCharacterName(payload?.from);
+        const to = cleanCharacterName(payload?.to);
+        if (!from || !to) {
+            const err = new Error('原人名与新人名均不能为空（且不超过 48 字）');
+            err.statusCode = 400;
+            throw err;
+        }
+        if (from === to) {
+            const err = new Error('新人名与原人名相同');
+            err.statusCode = 400;
+            throw err;
+        }
+        const keepAsAlias = Boolean(payload?.keepAsAlias);
+        const fromKey = from.toLowerCase();
+        const toKey = to.toLowerCase();
+        const matchKeys = new Set([fromKey]);
+        const { updatedArcs, updatedScenes } = mutateArcs(matchKeys, to);
+
+        const hitGroups = [];
+        const restGroups = [];
+        for (const grp of aliasGroups) {
+            if (grp.some((m) => {
+                const k = m.toLowerCase();
+                return k === fromKey || k === toKey;
+            })) {
+                hitGroups.push(grp);
+            } else {
+                restGroups.push(grp);
+            }
+        }
+        const merged = [to];
+        if (keepAsAlias && fromKey !== toKey) merged.push(from);
+        for (const grp of hitGroups) {
+            for (const m of grp) {
+                if (!keepAsAlias && m.toLowerCase() === fromKey) continue;
+                merged.push(m);
+            }
+        }
+        const finalGroup = dedupeCharacterList(merged);
+        if (finalGroup.length >= 2) restGroups.push(finalGroup);
+        if (config && typeof config === 'object') config.aliases = restGroups;
+
+        return {
+            action: 'rename',
+            from,
+            targetName: to,
+            updatedArcs,
+            updatedScenes,
+            aliases: restGroups,
+        };
+    }
+
+    if (action === 'merge') {
+        const target = cleanCharacterName(payload?.target);
+        const targetKey = target.toLowerCase();
+        const rawSources = Array.isArray(payload?.sources) ? payload.sources : [];
+        const cleanSources = dedupeCharacterList(rawSources.map(cleanCharacterName).filter(Boolean))
+            .filter((s) => s.toLowerCase() !== targetKey);
+        if (!target || !cleanSources.length) {
+            const err = new Error('请指定有效的目标人名和至少一个待合并人名');
+            err.statusCode = 400;
+            throw err;
+        }
+        const keepAsAlias = payload?.keepAsAlias !== false;
+        const sourceKeys = new Set(cleanSources.map((s) => s.toLowerCase()));
+        const replaceKeys = new Set(sourceKeys);
+
+        const targetGroups = [];
+        const sourceGroups = [];
+        const restGroups = [];
+        for (const grp of aliasGroups) {
+            const hitsTarget = grp.some((m) => m.toLowerCase() === targetKey);
+            const hitsSource = grp.some((m) => sourceKeys.has(m.toLowerCase()));
+            if (hitsTarget) {
+                targetGroups.push(grp);
+            } else if (hitsSource) {
+                sourceGroups.push(grp);
+                for (const m of grp) replaceKeys.add(m.toLowerCase());
+            } else {
+                restGroups.push(grp);
+            }
+        }
+
+        const { updatedArcs, updatedScenes } = mutateArcs(replaceKeys, target);
+
+        const merged = [target];
+        if (keepAsAlias) {
+            for (const grp of targetGroups) merged.push(...grp);
+            merged.push(...cleanSources);
+            for (const grp of sourceGroups) merged.push(...grp);
+        } else {
+            for (const grp of targetGroups) {
+                for (const m of grp) {
+                    if (!replaceKeys.has(m.toLowerCase())) merged.push(m);
+                }
+            }
+        }
+        const finalGroup = dedupeCharacterList(merged);
+        if (finalGroup.length >= 2) restGroups.push(finalGroup);
+        if (config && typeof config === 'object') config.aliases = restGroups;
+
+        return {
+            action: 'merge',
+            targetName: target,
+            mergedCount: cleanSources.length,
+            updatedArcs,
+            updatedScenes,
+            aliases: restGroups,
+        };
+    }
+
+    if (action === 'delete') {
+        const rawNames = Array.isArray(payload?.names) ? payload.names : (payload?.name ? [payload.name] : []);
+        const cleanNames = dedupeCharacterList(rawNames.map(cleanCharacterName).filter(Boolean));
+        if (!cleanNames.length) {
+            const err = new Error('请指定至少一个要删除的人名');
+            err.statusCode = 400;
+            throw err;
+        }
+        const deleteKeys = new Set(cleanNames.map((n) => n.toLowerCase()));
+        for (const grp of aliasGroups) {
+            if (grp[0] && deleteKeys.has(grp[0].toLowerCase())) {
+                for (const m of grp) deleteKeys.add(m.toLowerCase());
+            }
+        }
+        const { updatedArcs, updatedScenes } = mutateArcs(deleteKeys, null);
+        const restGroups = aliasGroups
+            .map((grp) => grp.filter((m) => !deleteKeys.has(m.toLowerCase())))
+            .filter((grp) => grp.length >= 2);
+        if (config && typeof config === 'object') config.aliases = restGroups;
+
+        return {
+            action: 'delete',
+            deletedCount: cleanNames.length,
+            updatedArcs,
+            updatedScenes,
+            aliases: restGroups,
+        };
+    }
+
+    const err = new Error(`unsupported character edit action: ${action || '(empty)'}`);
+    err.statusCode = 400;
+    throw err;
+}

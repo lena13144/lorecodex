@@ -6,20 +6,264 @@ import {
   actions,
   corpusName,
   getMarks,
+  showToast,
   expandSearchAliases,
   expandGrepQueryTerms,
   highlightEscapedText,
 } from './state.js';
-import { fetchGrep, loadCharacters } from './api.js';
+import { fetchGrep, loadCharacters, editCharacters } from './api.js';
+import { openDialog, closeModal } from './modal_core.js';
 
 let grepTimer = null;
 let grepSeq = 0;
 let tocListWired = false;
 let toneExpanded = false;
+let castManageMode = false;
+let lastPeopleList = [];
+const castSelected = new Set();
 const TONE_COLLAPSE_LIMIT = 12;
 
 export function resetToneExpanded() {
   toneExpanded = false;
+}
+
+export function resetCastManage() {
+  castManageMode = false;
+  castSelected.clear();
+  updateCastControls();
+}
+
+function updateCastControls() {
+  const isChars = state.searchMode === 'chars';
+  const btn = $('#castManageBtn');
+  const bar = $('#castBulkBar');
+  if (btn) {
+    btn.style.display = isChars ? '' : 'none';
+    btn.textContent = castManageMode ? '完成' : '整理';
+    btn.classList.toggle('active-toggle', castManageMode);
+  }
+  if (bar) {
+    bar.style.display = isChars && castManageMode ? 'flex' : 'none';
+  }
+  const info = $('#castBulkInfo');
+  if (info) info.textContent = `已选 ${castSelected.size} 人`;
+  const mergeBtn = $('#castBulkMergeBtn');
+  const delBtn = $('#castBulkDeleteBtn');
+  if (mergeBtn) mergeBtn.disabled = castSelected.size < 1;
+  if (delBtn) delBtn.disabled = castSelected.size < 1;
+}
+
+async function applyCharacterMutationAndRefresh(payload, { deletedNames = [] } = {}) {
+  const cid = state.corpusId;
+  if (!cid) return;
+  const res = await editCharacters(cid, payload);
+  for (const n of deletedNames) castSelected.delete(n);
+  if (payload.action === 'merge') {
+    for (const n of payload.sources || []) castSelected.delete(n);
+  }
+  if (payload.action === 'rename') {
+    castSelected.delete(payload.from);
+  }
+  if (actions.loadCorpusIndex) {
+    await actions.loadCorpusIndex(cid);
+  }
+  if (payload.action === 'rename' || payload.action === 'merge') {
+    const target = res.targetName;
+    if (target) actions.openCharacter?.(target);
+    showToast(
+      payload.action === 'rename'
+        ? `已改名为「${target}」`
+        : `已合并 ${res.mergedCount || 1} 个人名到「${target}」`,
+      'ok'
+    );
+  } else if (payload.action === 'delete') {
+    const delSet = new Set(deletedNames.map((x) => x.toLowerCase()));
+    if (state.view.type === 'character' && delSet.has(String(state.view.name || '').toLowerCase())) {
+      actions.openCover?.();
+    } else {
+      renderToc();
+    }
+    showToast(`已删除 ${res.deletedCount || deletedNames.length} 个人名`, 'ok');
+  }
+}
+
+export function openCharacterRenameModal(name) {
+  const oldName = String(name || '').trim();
+  if (!oldName || !state.corpusId) return;
+  openDialog(`
+    <div class="modal-head">
+      <h3>修改人名</h3>
+      <button type="button" class="btn-sm" data-close-modal>关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="pane-sub">当前人名：<strong>${esc(oldName)}</strong></div>
+      <label class="fld">改为新名称</label>
+      <input type="text" id="charRenameInput" value="${esc(oldName)}" maxlength="48" placeholder="输入正确的人名…" />
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--text-meta);color:var(--ink-soft);cursor:pointer;">
+        <input type="checkbox" id="charRenameKeepAlias" />
+        将原名「${esc(oldName)}」保留为别名（用于全文检索与别名展开）
+      </label>
+      <div id="charEditErr" class="pane-sub" style="color:var(--seal);display:none;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-modal>取消</button>
+      <button type="button" id="charRenameSubmit" class="btn-seal">保存修改</button>
+    </div>
+  `);
+  const input = $('#charRenameInput');
+  const errEl = $('#charEditErr');
+  const submitBtn = $('#charRenameSubmit');
+  input?.focus();
+  input?.select();
+  const submit = async () => {
+    const to = String(input?.value || '').trim();
+    if (!to) {
+      errEl.textContent = '请输入新人名';
+      errEl.style.display = 'block';
+      return;
+    }
+    if (to === oldName) {
+      closeModal();
+      return;
+    }
+    submitBtn.disabled = true;
+    errEl.style.display = 'none';
+    try {
+      const keepAsAlias = Boolean($('#charRenameKeepAlias')?.checked);
+      await applyCharacterMutationAndRefresh({ action: 'rename', from: oldName, to, keepAsAlias });
+      closeModal();
+    } catch (e) {
+      errEl.textContent = e.message || '修改失败';
+      errEl.style.display = 'block';
+      submitBtn.disabled = false;
+    }
+  };
+  submitBtn?.addEventListener('click', submit);
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+  });
+}
+
+export function openCharacterMergeModal(sources, peopleList = lastPeopleList) {
+  const cleanSources = [...new Set((Array.isArray(sources) ? sources : [sources]).map((s) => String(s || '').trim()).filter(Boolean))];
+  if (!cleanSources.length || !state.corpusId) return;
+  const allNames = (Array.isArray(peopleList) ? peopleList : []).map((p) => p.name).filter(Boolean);
+  const defaultTarget = cleanSources.length >= 2 ? cleanSources[0] : '';
+  const chipsHtml = cleanSources.length >= 2
+    ? `<div class="cast-pick-chips"><span class="pane-sub">快速选用：</span>${cleanSources
+        .map((n) => `<button type="button" class="btn-sm" data-pick-target="${esc(n)}">${esc(n)}</button>`)
+        .join('')}</div>`
+    : '';
+  openDialog(`
+    <div class="modal-head">
+      <h3>合并人名</h3>
+      <button type="button" class="btn-sm" data-close-modal>关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="pane-sub">待合并人名（${cleanSources.length} 个）：<strong>${esc(cleanSources.join('、'))}</strong></div>
+      ${chipsHtml}
+      <label class="fld">合并到目标人名（可选已有角色或输入新主名）</label>
+      <input type="text" id="charMergeTarget" list="charMergeDatalist" value="${esc(defaultTarget)}" maxlength="48" placeholder="输入或选择目标人名…" />
+      <datalist id="charMergeDatalist">
+        ${allNames.map((n) => `<option value="${esc(n)}"></option>`).join('')}
+      </datalist>
+      <label style="display:flex;align-items:center;gap:6px;font-size:var(--text-meta);color:var(--ink-soft);cursor:pointer;">
+        <input type="checkbox" id="charMergeKeepAlias" checked />
+        将原名保留为别名（保留全文检索与别名展开）
+      </label>
+      <div id="charEditErr" class="pane-sub" style="color:var(--seal);display:none;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-modal>取消</button>
+      <button type="button" id="charMergeSubmit" class="btn-seal">确认合并</button>
+    </div>
+  `);
+  const input = $('#charMergeTarget');
+  const errEl = $('#charEditErr');
+  const submitBtn = $('#charMergeSubmit');
+  document.querySelectorAll('[data-pick-target]').forEach((b) =>
+    b.addEventListener('click', () => {
+      if (input) {
+        input.value = b.dataset.pickTarget;
+        input.focus();
+      }
+    })
+  );
+  input?.focus();
+  if (defaultTarget) input?.select();
+  const submit = async () => {
+    const target = String(input?.value || '').trim();
+    if (!target) {
+      errEl.textContent = '请输入或选择目标人名';
+      errEl.style.display = 'block';
+      return;
+    }
+    const effectiveSources = cleanSources.filter((s) => s.toLowerCase() !== target.toLowerCase());
+    if (!effectiveSources.length) {
+      errEl.textContent = '目标人名与待合并人名完全相同，请选择其他目标';
+      errEl.style.display = 'block';
+      return;
+    }
+    submitBtn.disabled = true;
+    errEl.style.display = 'none';
+    try {
+      const keepAsAlias = Boolean($('#charMergeKeepAlias')?.checked);
+      await applyCharacterMutationAndRefresh({ action: 'merge', sources: effectiveSources, target, keepAsAlias });
+      closeModal();
+    } catch (e) {
+      errEl.textContent = e.message || '合并失败';
+      errEl.style.display = 'block';
+      submitBtn.disabled = false;
+    }
+  };
+  submitBtn?.addEventListener('click', submit);
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+  });
+}
+
+export function confirmDeleteCharacters(names) {
+  const cleanNames = [...new Set((Array.isArray(names) ? names : [names]).map((s) => String(s || '').trim()).filter(Boolean))];
+  if (!cleanNames.length || !state.corpusId) return;
+  const preview = cleanNames.length > 12
+    ? `${cleanNames.slice(0, 12).join('、')} 等共 ${cleanNames.length} 个`
+    : cleanNames.join('、');
+  openDialog(`
+    <div class="modal-head">
+      <h3>删除人名</h3>
+      <button type="button" class="btn-sm" data-close-modal>关闭</button>
+    </div>
+    <div class="modal-body">
+      <p style="margin:0;font-size:var(--text-ui);">确定要从人物目录与章节出场标签中删除以下 ${cleanNames.length} 个人名吗？</p>
+      <div style="padding:10px 12px;background:var(--paper-hover);border-radius:var(--radius);font-size:var(--text-meta);word-break:break-all;">${esc(preview)}</div>
+      <div class="pane-sub">仅清理人物索引与别名表，不会修改任何故事原文。</div>
+      <div id="charEditErr" class="pane-sub" style="color:var(--seal);display:none;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-modal>取消</button>
+      <button type="button" id="charDeleteSubmit" class="btn-danger">确认删除</button>
+    </div>
+  `);
+  const submitBtn = $('#charDeleteSubmit');
+  const errEl = $('#charEditErr');
+  submitBtn?.addEventListener('click', async () => {
+    submitBtn.disabled = true;
+    errEl.style.display = 'none';
+    try {
+      await applyCharacterMutationAndRefresh({ action: 'delete', names: cleanNames }, { deletedNames: cleanNames });
+      closeModal();
+    } catch (e) {
+      errEl.textContent = e.message || '删除失败';
+      errEl.style.display = 'block';
+      submitBtn.disabled = false;
+    }
+  });
 }
 
 function ensureTocDelegation() {
@@ -27,9 +271,35 @@ function ensureTocDelegation() {
   const listEl = $('#tocList');
   if (!listEl) return;
   tocListWired = true;
+  $('#castManageBtn')?.addEventListener('click', () => {
+    castManageMode = !castManageMode;
+    if (!castManageMode) castSelected.clear();
+    updateCastControls();
+    renderCharacters();
+  });
+  $('#castBulkMergeBtn')?.addEventListener('click', () => {
+    if (!castSelected.size) return;
+    openCharacterMergeModal([...castSelected], lastPeopleList);
+  });
+  $('#castBulkDeleteBtn')?.addEventListener('click', () => {
+    if (!castSelected.size) return;
+    confirmDeleteCharacters([...castSelected]);
+  });
   listEl.addEventListener('click', (e) => {
     const person = e.target.closest('[data-person]');
-    if (person) return actions.openCharacter(person.dataset.person);
+    if (person) {
+      if (castManageMode && state.searchMode === 'chars') {
+        const name = person.dataset.person;
+        if (castSelected.has(name)) castSelected.delete(name);
+        else castSelected.add(name);
+        updateCastControls();
+        const cb = person.querySelector('input[type="checkbox"]');
+        if (cb) cb.checked = castSelected.has(name);
+        person.setAttribute('aria-selected', String(castSelected.has(name)));
+        return;
+      }
+      return actions.openCharacter(person.dataset.person);
+    }
     const sceneEl = e.target.closest('.toc-scene');
     if (sceneEl && listEl.contains(sceneEl)) {
       e.stopPropagation();
@@ -193,6 +463,7 @@ async function renderCharacters() {
   const list = $('#tocList');
   $('#seriesExpandBtns').style.display = 'none';
   $('#aliasNote').style.display = 'none';
+  updateCastControls();
   if (!index.charactersPromise) {
     $('#tocCount').textContent = '正在查找人物…';
     list.replaceChildren();
@@ -200,11 +471,24 @@ async function renderCharacters() {
   try {
     const people = await loadCharacters(index, corpusId, maxOrder);
     if (state.index !== index || state.corpusId !== corpusId || state.maxOrder !== maxOrder || state.searchMode !== 'chars') return;
+    lastPeopleList = people;
+    const validNames = new Set(people.map((p) => p.name));
+    for (const s of [...castSelected]) {
+      if (!validNames.has(s)) castSelected.delete(s);
+    }
+    updateCastControls();
     const term = state.searchTerm.trim().toLowerCase();
     const matches = people.filter(p => p.aliases.some(a => a.toLowerCase().includes(term)));
     $('#tocCount').textContent = term ? `找到 ${matches.length} 人` : `共 ${people.length} 人 · 按出场幕数排列`;
     list.innerHTML = matches.map(p => {
       const aliases = p.aliases.filter(a => a !== p.name).join('、');
+      if (castManageMode) {
+        const checked = castSelected.has(p.name);
+        return `<button type="button" class="cast-row cast-selectable" data-person="${esc(p.name)}" aria-selected="${checked}">
+          <span class="cast-row-main"><input type="checkbox" tabindex="-1" ${checked ? 'checked' : ''} /><strong>${esc(p.name)}</strong></span><span>${p.sceneCount} 幕</span>
+          ${aliases ? `<small title="${esc(aliases)}">又名 ${esc(aliases)}</small>` : ''}
+        </button>`;
+      }
       return `<button type="button" class="cast-row" data-person="${esc(p.name)}" aria-current="${state.view.name === p.name}">
         <strong>${esc(p.name)}</strong><span>${p.sceneCount} 幕</span>
         ${aliases ? `<small title="${esc(aliases)}">又名 ${esc(aliases)}</small>` : ''}
@@ -222,6 +506,7 @@ export function renderToc() {
   ensureTocDelegation();
   $('#tocPane').classList.toggle('show-characters', state.searchMode === 'chars');
   if (state.searchMode === 'chars') return renderCharacters();
+  updateCastControls();
   const traceLegend = $('#tocTraceLegend');
   if (traceLegend) {
     traceLegend.style.display = state.activeRunData ? 'flex' : 'none';

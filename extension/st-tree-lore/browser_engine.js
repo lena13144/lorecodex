@@ -14,6 +14,7 @@
 
 export {
     normalizeCorpusConfig,
+    applyCharacterEdit,
 } from './engine/core_utils.js';
 
 export {

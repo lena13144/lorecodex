@@ -10,6 +10,7 @@ const { normalizeCorpusConfig } = require('./prompt_builder');
 const { filterLibrarianNotesByOrder } = require('./librarian_memory');
 const { normalizeCustomHeaders, mergeRequestHeaders, resolveMaskedCustomHeaders } = require('./llm_stream');
 const { detectPythonBin, writeJsonAtomic } = require('./utils');
+const { loadSharedEngine } = require('./engine_bridge');
 
 const ROOT_DIR = path.resolve(__dirname, '..');
 const UI_DIR = path.resolve(ROOT_DIR, 'ui');
@@ -1059,6 +1060,39 @@ const server = http.createServer(async (req, res) => {
       const res = agent.updateLibrarianMemory(payload);
       const visibleNotes = filterLibrarianNotesByOrder(res.notes, effectiveMaxOrder);
       return send({ ok: true, corpus_id: cid, max_order: effectiveMaxOrder, count: visibleNotes.length, changed: res.changed, notes: visibleNotes });
+    } catch (e) {
+      return send({ error: e.message }, e.statusCode || 400);
+    }
+  }
+
+  const corpusCharsMatch = pathname.match(/^\/corpora\/([^/]+)\/characters$/);
+  if (req.method === 'POST' && corpusCharsMatch) {
+    if (!isLocalOrAllowedOrigin(req.headers.origin, req)) {
+      return send({ error: 'origin not allowed' }, 403);
+    }
+    const cid = decodeURIComponent(corpusCharsMatch[1]).trim();
+    if (!/^[a-z0-9][a-z0-9_-]{0,47}$/i.test(cid) || !corpusManager.hasCorpus(cid)) {
+      return send({ error: `corpus "${cid}" not found` }, 404);
+    }
+    const activeJob = activeCorpusJobs.get(cid);
+    if (activeJob) {
+      return send({ error: `书库 "${cid}" 正在执行任务 (${activeJob.id})，请等待完成后再编辑人名` }, 409);
+    }
+    try {
+      const payload = await readJsonBody(req);
+      const corpusDir = path.join(CORPORA_DIR, cid);
+      const idxFile = ['tree_index.json', 'full_tree_index.json']
+        .map((f) => path.join(corpusDir, f))
+        .find((p) => fs.existsSync(p));
+      if (!idxFile) return send({ error: 'corpus index missing' }, 404);
+      const indexData = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
+      const meta = corpusManager.getCorpusMeta(cid);
+      const cfgCopy = { ...(meta?.config || {}) };
+      const { coreUtils } = await loadSharedEngine();
+      const result = coreUtils.applyCharacterEdit(indexData, cfgCopy, payload);
+      writeJsonAtomic(idxFile, indexData);
+      corpusManager.updateCorpusConfig(cid, { aliases: result.aliases });
+      return send({ ok: true, ...result });
     } catch (e) {
       return send({ error: e.message }, e.statusCode || 400);
     }

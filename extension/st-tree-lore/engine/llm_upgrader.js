@@ -763,8 +763,12 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
         if (scenes.length === 1) {
             const sc = scenes[0];
             arc.description = sc.summary || arc.description;
-            if (sc._chars?.length) {
-                arc.characters = [...new Set([...sc._chars, ...(arc.characters || [])])];
+            const scChars = Array.isArray(sc.characters)
+                ? sc.characters
+                : (Array.isArray(sc._chars) ? sc._chars : null);
+            if (scChars) {
+                sc.characters = [...new Set(scChars.map((x) => String(x || '').trim()).filter(Boolean))];
+                arc.characters = [...sc.characters];
             }
             arc.tone_tags = normalizeToneTags(sc.tone_tags, arc.tone_tags);
             arc.key_items = sc.title ? [sc.title] : [];
@@ -777,13 +781,27 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
         const sceneChars = [];
         const seenChars = new Set();
         const scToneCounts = new Map();
+        let hasLlmChars = false;
         for (const sc of scenes) {
-            for (const ch of sc._chars || []) {
-                const cs = String(ch || '').trim();
-                if (cs && !seenChars.has(cs)) {
-                    seenChars.add(cs);
-                    sceneChars.push(cs);
+            const rawChars = Array.isArray(sc.characters)
+                ? sc.characters
+                : (Array.isArray(sc._chars) ? sc._chars : null);
+            if (rawChars) {
+                hasLlmChars = true;
+                const cleanScChars = [];
+                const seenSc = new Set();
+                for (const ch of rawChars) {
+                    const cs = String(ch || '').trim();
+                    if (cs && !seenSc.has(cs)) {
+                        seenSc.add(cs);
+                        cleanScChars.push(cs);
+                    }
+                    if (cs && !seenChars.has(cs)) {
+                        seenChars.add(cs);
+                        sceneChars.push(cs);
+                    }
                 }
+                sc.characters = cleanScChars;
             }
             for (const t of normalizeToneTags(sc.tone_tags)) {
                 scToneCounts.set(t, (scToneCounts.get(t) || 0) + 1);
@@ -791,8 +809,8 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
         }
         const scTopTones = [...scToneCounts.entries()].sort((a, b) => b[1] - a[1]).map(([t]) => t).slice(0, 3);
         arc.key_items = keyItems;
-        if (sceneChars.length) {
-            arc.characters = [...new Set([...sceneChars, ...(arc.characters || [])])];
+        if (hasLlmChars) {
+            arc.characters = sceneChars;
         }
         arc.tone_tags = scTopTones.length ? scTopTones : normalizeToneTags(arc.tone_tags);
         arc.description = keyItems.join(' · ') || arc.description;
@@ -853,7 +871,7 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                             `你是《${bookName}》文本目录索引员。请为下面这段完整场景生成检索索引（注意把人称代词消解为具体人名）：\n` +
                             `1. title: 6-14字具体事件标题，必须写清核心人物与关键动作/状态转折（勿用泛化词或纯序号）；\n` +
                             `2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、暗号/作品名、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n` +
-                            `3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n` +
+                            `3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人；仅填具体人名或代号，勿填「众人」「男子」「神秘人」「系统」等泛指词）；\n` +
                             `4. tone_tags: 仅能从 [${ALLOWED_TONE_TAGS.join(', ')}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n` +
                             `只输出严格 JSON：{"title":"...","summary":"...","characters":[],"tone_tags":[]}\n\n` +
                             `所属篇章：${arc.series || ''} / ${arc.title}\n正文：\n${rawText}`;
@@ -864,8 +882,8 @@ export async function upgradeBrowserCorpusWithLLM(pack, apiCfg, opts = {}) {
                         sc.title = String(parsed.title || '').trim() || sc.title || `${arc.title}·片段`;
                         sc.summary = String(parsed.summary || '').trim() || sc.summary;
                         sc.tone_tags = normalizeToneTags(parsed.tone_tags, sc.tone_tags);
-                        sc._chars = Array.isArray(parsed.characters)
-                            ? parsed.characters.map((x) => String(x || '').trim()).filter(Boolean).slice(0, 6)
+                        sc.characters = Array.isArray(parsed.characters)
+                            ? [...new Set(parsed.characters.map((x) => String(x || '').trim()).filter(Boolean))].slice(0, 6)
                             : [];
                         sc._llm_done = true;
                         upgradedScenes += 1;

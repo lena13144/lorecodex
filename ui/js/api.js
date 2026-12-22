@@ -365,6 +365,25 @@ async function fetchCharacters(corpusId, maxOrder) {
   return agent.getCharacterIndex({ maxOrder, includeScenes: true });
 }
 
+export async function editCharacters(corpusId, payload) {
+  if (!forceLocalMode) {
+    return reqJson(`/corpora/${encodeURIComponent(corpusId)}/characters`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload || {}),
+    });
+  }
+  const be = await getBrowserEngine();
+  const pack = await be.idbGetCorpus(corpusId);
+  if (!pack) throw new Error(`找不到书库: ${corpusId}`);
+  const cfgCopy = be.normalizeCorpusConfig(pack.config || {}, pack.id);
+  const result = be.applyCharacterEdit(pack.indexData, cfgCopy, payload || {});
+  pack.config = cfgCopy;
+  await be.idbSaveCorpus(pack);
+  clearLocalCaches();
+  return { ok: true, ...result };
+}
+
 export async function fetchSceneText(corpusId, nodeId, maxOrder = 0) {
   if (!forceLocalMode) {
     return reqJson(`/tree-scene?corpus=${encodeURIComponent(corpusId)}&id=${encodeURIComponent(nodeId)}&maxOrder=${maxOrder}`);

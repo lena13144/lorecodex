@@ -428,8 +428,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const name = raw.trim();
             if (!name || name.length > 48 || /[\r\n<>{}]/.test(name)) return;
             const group = defaultExpandAliases(name);
-            const key = (group[0] || name).toLowerCase();
-            if (!people.has(key)) people.set(key, { name, aliases: canonAliases(name, group), ids: new Set() });
+            const canonical = group[0] || name;
+            const key = canonical.toLowerCase();
+            if (!people.has(key)) people.set(key, { name: canonical, aliases: canonAliases(canonical, group), ids: new Set() });
             if (id) people.get(key).ids.add(id);
         };
         for (const arc of indexData.arcs || []) {

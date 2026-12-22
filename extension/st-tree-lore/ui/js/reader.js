@@ -250,13 +250,22 @@ async function renderCharacterSheet(sheet, name, seq) {
       <div class="running-head"><span>${esc(corpusName())}</span><span>人物出场档案</span></div>
       <h1 class="book-h1">${esc(name)}</h1>
       ${aliases.length ? `<div class="colophon-tags">别名 ${aliases.map(a => `<span class="cast-alias">${esc(a)}</span>`).join('')}</div>` : ''}
-      <div class="cast-summary"><strong>出场 ${scenes.length} 幕</strong>
-        ${embedded ? '<button type="button" class="btn-seal" data-canon>打开原作人物图鉴</button>' : ''}
+      <div class="cast-summary">
+        <strong>出场 ${scenes.length} 幕</strong>
+        <div class="cast-actions">
+          <button type="button" class="btn-sm" data-char-rename>改名</button>
+          <button type="button" class="btn-sm" data-char-merge>合并</button>
+          <button type="button" class="btn-sm btn-danger" data-char-delete>删除</button>
+          ${embedded ? '<button type="button" class="btn-seal" data-canon>打开原作人物图鉴</button>' : ''}
+        </div>
       </div>
       ${scenes.map((sc, i) => `<button type="button" class="cast-row" data-nid="${esc(sc.node_id)}">
         <strong>${i + 1} · ${esc(sc.title || sc.group_title || sc.node_id)}</strong><span>阅读 →</span>
         <small>${esc(sc.arc_title)}</small>
       </button>`).join('') || '书中仅标注了人物，暂无具体分幕记录。'}`;
+    sheet.querySelector('[data-char-rename]')?.addEventListener('click', () => actions.openCharacterRename?.(name));
+    sheet.querySelector('[data-char-merge]')?.addEventListener('click', () => actions.openCharacterMerge?.([name], people));
+    sheet.querySelector('[data-char-delete]')?.addEventListener('click', () => actions.deleteCharacters?.([name]));
     sheet.querySelector('[data-canon]')?.addEventListener('click', () => actions.openCanon(name));
     sheet.querySelectorAll('[data-nid]').forEach(el => el.addEventListener('click', () => openScene(el.dataset.nid)));
   } catch (error) {

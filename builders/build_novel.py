@@ -2178,7 +2178,7 @@ def main():
                     sc["title"] = ckpt[key].get("title", "")
                     sc["summary"] = ckpt[key].get("summary", "")
                     sc["tone_tags"] = normalize_tone_tags(ckpt[key].get("tone_tags"), fallback=sc.get("tone_tags"))
-                    sc["_chars"] = ckpt[key].get("characters", [])
+                    sc["characters"] = [str(x).strip() for x in (ckpt[key].get("characters") or []) if str(x).strip()][:6]
                     sc["_llm_done"] = True
                 else:
                     todo_leaves.append((a, sc, sc_idx, key, leaf_hash))
@@ -2190,7 +2190,7 @@ def main():
                 f"你是《{args.name}》文本目录索引员。请为下面这段完整场景生成检索索引（注意把人称代词消解为具体人名）：\n"
                 "1. title: 6-14字具体事件标题，必须写清核心人物与关键动作/状态转折（勿用泛化词或纯序号）；\n"
                 "2. summary: 2句话（70-140字），保留人名、化名/外号、专有名词、重要物品、暗号/作品名、数字和事件转折；若角色在对话中回忆或提及往事、身世、救援、小队组建等过往经历，必须明确记录“回忆当年/提及某人某事”等线索；\n"
-                "3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人）；\n"
+                "3. characters: 本幕直接出场或对话中明确提及的关键/过往人物数组（最多6人；仅填具体人名或代号，勿填「众人」「男子」「神秘人」「系统」等泛指词）；\n"
                 f"4. tone_tags: 仅能从 [{', '.join(ALLOWED_TONE_TAGS)}] 中严格挑选 1-2 个，严禁自造、改写或拆分标签。\n"
                 "只输出严格 JSON：{\"title\":\"...\",\"summary\":\"...\",\"characters\":[],\"tone_tags\":[]}\n\n"
                 f"所属篇章：{a.get('series', '')} / {a['title']}\n正文：\n{txt}"
@@ -2227,7 +2227,7 @@ def main():
                         sc["title"] = rec["title"]
                         sc["summary"] = rec["summary"]
                         sc["tone_tags"] = rec["tone_tags"]
-                        sc["_chars"] = rec["characters"]
+                        sc["characters"] = rec["characters"]
                         sc["_llm_done"] = True
                         leaf_ok += 1
                     except _LlmHttpError as err:
@@ -2276,7 +2276,9 @@ def main():
                     continue
                 if sc.get("_llm_done") and str(sc.get("summary") or "").strip():
                     a["description"] = sc["summary"]
-                    a["characters"] = list(dict.fromkeys(list(sc.get("_chars") or []) + list(a.get("characters") or [])))
+                    sc_chars = sc.get("characters") if isinstance(sc.get("characters"), list) else sc.get("_chars")
+                    if isinstance(sc_chars, list):
+                        a["characters"] = list(dict.fromkeys(str(x).strip() for x in sc_chars if str(x).strip()))
                     a["tone_tags"] = normalize_tone_tags(sc.get("tone_tags"), fallback=a.get("tone_tags"))
                     a["key_items"] = [sc["title"]] if sc.get("title") else []
                     a["_llm_done"] = True
@@ -2297,11 +2299,16 @@ def main():
             # deterministically from scene titles/metadata (zero prose arc-summary LLM calls).
             scene_chars = []
             seen_fc = set()
+            has_llm_chars = False
             for sc in scenes:
-                for ch in sc.get("_chars") or []:
-                    if ch not in seen_fc:
-                        seen_fc.add(ch)
-                        scene_chars.append(ch)
+                sc_chars = sc.get("characters") if isinstance(sc.get("characters"), list) else sc.get("_chars")
+                if isinstance(sc_chars, list):
+                    has_llm_chars = True
+                    for ch in sc_chars:
+                        cs = str(ch or "").strip()
+                        if cs and cs not in seen_fc:
+                            seen_fc.add(cs)
+                            scene_chars.append(cs)
             key_items = list(dict.fromkeys(str(s.get("title") or "").strip() for s in scenes if str(s.get("title") or "").strip()))
             sc_tone_counts = collections.Counter(t for s in scenes for t in normalize_tone_tags(s.get("tone_tags")))
 
@@ -2322,8 +2329,8 @@ def main():
                 continue
 
             a["key_items"] = key_items
-            if scene_chars:
-                a["characters"] = list(dict.fromkeys(scene_chars + list(a.get("characters") or [])))
+            if has_llm_chars:
+                a["characters"] = scene_chars
             a["tone_tags"] = [k for k, _ in sc_tone_counts.most_common(3)] or normalize_tone_tags(a.get("tone_tags"))
             # Auto-derive concise milestone description from scene titles unless already set by an explicit arc summary
             if not (a.get("_llm_done") and str(a.get("description") or "").strip()):

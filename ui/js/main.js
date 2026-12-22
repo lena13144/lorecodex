@@ -1,6 +1,16 @@
 import { $, $$, esc, fmtChars, prefs, savePrefs, applyPrefs, state, actions, corpusName } from './state.js';
 import { fetchHealth, fetchCorpora, reloadCorpora, fetchTreeIndex } from './api.js';
-import { renderFilters, renderToc, triggerGrep, scheduleGrep, resetToneExpanded } from './toc.js';
+import {
+  renderFilters,
+  renderToc,
+  triggerGrep,
+  scheduleGrep,
+  resetToneExpanded,
+  resetCastManage,
+  openCharacterRenameModal,
+  openCharacterMergeModal,
+  confirmDeleteCharacters,
+} from './toc.js';
 import {
   initReaderScroll,
   setStageTab,
@@ -191,6 +201,7 @@ async function switchCorpus(cid, { keepRun = false, notifyParent = false } = {})
   state.highlightTerms = [];
   state.collapsedSeries.clear();
   state.sceneCache.clear();
+  resetCastManage();
   state.view = { type: 'cover', arcId: null, nodeId: null };
   if (!keepRun) {
     state.activeRunId = null;
@@ -286,6 +297,10 @@ Object.assign(actions, {
   openCharacter,
   openScene,
   openArcRead,
+  loadCorpusIndex,
+  openCharacterRename: openCharacterRenameModal,
+  openCharacterMerge: openCharacterMergeModal,
+  deleteCharacters: confirmDeleteCharacters,
   setMaxOrder,
   switchCorpus,
   renderEmptyLibraryState,
