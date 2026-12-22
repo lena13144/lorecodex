@@ -1111,6 +1111,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     }
                 } catch (e) {
                     if (signal?.aborted) throw e;
+                    console.warn('[LoreCodex] Decision fallback:', e?.message || e);
                     rerankStatus = `fallback:${String(e?.message || 'decision_429').slice(0, 60)}`;
                     onProgress({ stage: 'fallback', summary: 'Decision' + retrievalFailureReason(e) + ' → ' + (hasChunked ? 'Rerank' : '本地预筛') });
                     if (hasChunked) tryChunked = true;
@@ -2402,8 +2403,11 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 const reqArcIds = Array.isArray(args?.arc_ids) ? args.arc_ids : null;
                 const reqChars = Array.isArray(args?.characters) ? args.characters : null;
                 const cf = await runAgentCrossFireTool(args?.query || '', apiCfg, { timing, visibleArcs, maxOrder, limit: args?.limit, arcIds: reqArcIds, characters: reqChars, signal,
-                    onFallback: (name, err, next) => onProgress({ stage: 'fallback',
-                        summary: name + retrievalFailureReason(err) + ' → ' + (next === 'rerank-direct' ? 'Rerank' : '本地预筛') }),
+                    onFallback: (name, err, next) => {
+                        console.warn(`[LoreCodex] ${name} fallback:`, err?.message || err);
+                        onProgress({ stage: 'fallback',
+                            summary: name + retrievalFailureReason(err) + ' → ' + (next === 'rerank-direct' ? 'Rerank' : '本地预筛') });
+                    },
                 });
                 const nodeIds = cf.candidates.map((c) => c.node_id);
                 const arcIds = [...new Set(cf.candidates.map((c) => c.arc_id).filter(Boolean))];

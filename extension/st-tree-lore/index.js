@@ -2050,7 +2050,7 @@ async function loadActiveStWorldbookBooks(ctx) {
             const skillCacheKey = `loresense_skill_cache:${name}`;
             const cachedSkillMap = await idbGetMeta(skillCacheKey, {}).catch(() => ({}));
             const mergedEntries = typeof mergeCachedSkillMeta === 'function'
-                ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap)
+                ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap, { skillV2: true })
                 : (parsed.entries || []);
             books.push({
                 name,
@@ -2143,6 +2143,9 @@ async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder
             runtimeState,
             config: {
                 mode: wikiOnlyLocal ? 'local' : (cfg.loreSenseMode || 'auto'),
+                decisionV2: true,
+                singleQuestion: 'graded',
+                decisionThreshold: 0.50,
                 aliases,
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
                 bypassCache: cfg.reuseOnReroll === false,
@@ -3409,6 +3412,7 @@ jQuery(async () => {
                 const res = await generateWorldbookSkillMeta({
                     entries: book.entries,
                     existingCache: book.cachedSkillMap,
+                    skillV2: true,
                     llmCfg: apiCfg,
                     signal: ctrl.signal,
                     onBatchSaved: async (nextCache) => {

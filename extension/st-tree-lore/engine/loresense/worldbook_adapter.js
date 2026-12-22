@@ -744,6 +744,12 @@ export function buildScanCardText(entry, { charName = '', userName = '', maxChar
         const trig = resolveReadOnlyMacros(skill.triggerWhen || '', macroOpts).replace(/\s+/g, ' ').trim();
         if (desc) parts.push(`摘要:${desc}`);
         if (trig) parts.push(`触发时机:${trig}`);
+        if (skill.version === 2) {
+            if (skill.knowledgeType) parts.push(`类型:${skill.knowledgeType}`);
+            for (const [field, label] of [['entities', '实体'], ['implicitTriggers', '隐含线索'], ['excludeWhen', '反例']]) {
+                if (skill[field]?.length) parts.push(`${label}:${resolveReadOnlyMacros(skill[field].join('、'), macroOpts)}`);
+            }
+        }
     } else {
         const body = resolveReadOnlyMacros(String(entry.content || ''), macroOpts)
             .replace(/\s+/g, ' ')

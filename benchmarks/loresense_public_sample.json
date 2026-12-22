@@ -1,0 +1,314 @@
+{
+  "name": "Silver Belltower Public Benchmark (LoreSense)",
+  "version": 1,
+  "description": "100% original fictional RP worldbook & 8 diagnostic scenarios for evaluating LoreSense retrieval on any Decision/LLM endpoint.",
+  "worldbook": {
+    "entries": {
+      "0": {
+        "uid": 0,
+        "comment": "白银钟楼·一层暖炉咖啡馆（地点规则）",
+        "key": ["白银钟楼", "暖炉咖啡馆", "咖啡馆", "一层大厅"],
+        "content": "白银钟楼一层是浮空港所有调查员共享的公共据点与暖炉咖啡馆。规矩：馆内禁止拔出武装或启动炼金炉心，违者会被馆长扣除当月配给券；吧台黑板每天早上更新港口潮汐与委托单。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "地点",
+          "description": "浮空港公共据点白银钟楼一层咖啡馆的禁武规矩、配给券处罚与每日委托黑板。",
+          "triggerWhen": "当剧情在白银钟楼一层咖啡馆发生冲突、查看委托单或涉及馆内规矩时触发。",
+          "entities": ["白银钟楼", "暖炉咖啡馆"],
+          "implicitTriggers": ["在咖啡馆内动武或查看黑板委托"],
+          "excludeWhen": ["仅路过或顺口提及钟楼地名、不涉及馆内规则"]
+        }
+      },
+      "1": {
+        "uid": 1,
+        "comment": "林汐·人物基础与来历",
+        "key": ["林汐", "汐", "银雀", "白鸽小队"],
+        "content": "林汐（代号银雀），白鸽小队副队长。三年前在旧灯塔坠毁事故中救下周砚后辞去港口警卫职，转入民间调查队。左腕戴着一枚走停的黄铜怀表，那是事故当天留下的纪念。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "白鸽小队副队长林汐的身份来历：三年前旧灯塔事故救下周砚后辞职转入调查队，左腕戴停走黄铜怀表。",
+          "triggerWhen": "需要核对林汐的身份、旧灯塔往事、如何认识周砚或怀表来历时触发。",
+          "entities": ["林汐", "银雀"],
+          "implicitTriggers": ["白鸽小队集体行动", "追问旧灯塔事故或两人相识经过"],
+          "excludeWhen": ["林汐不在场且未提及她的来历"]
+        }
+      },
+      "2": {
+        "uid": 2,
+        "comment": "林汐·性格与相处模式",
+        "key": ["林汐", "汐"],
+        "content": "林汐表面冷静克制、说话简洁利落，其实极度护短且容易暗自逞强。嘴上常说“只是顺手”，但会在队友没注意时悄悄把热茶推到对方手边；被当面戳穿关心时会立刻转移话题。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "林汐外冷内热、暗自护短且被戳穿关心就转移话题的性格与言行习惯。",
+          "triggerWhen": "需要描写林汐的台词语气、心理活动、掩饰关心或双人情感拉扯时触发。",
+          "entities": ["林汐", "银雀"],
+          "implicitTriggers": ["与林汐深夜谈心或当面拆穿她的照顾"],
+          "excludeWhen": ["林汐不在场且无需刻画她的心理或台词"]
+        }
+      },
+      "3": {
+        "uid": 3,
+        "comment": "林汐·防雾大衣与便携装备清单",
+        "key": ["林汐", "防雾大衣", "信号灯", "折叠钩爪"],
+        "content": "林汐的深灰防雾大衣内衬缝有四格工具袋：左袋装镁粉信号灯与三枚备用水晶电池，右袋装便携折叠钩爪（承重120公斤）与防潮粉笔，衣领暗扣藏有一把应急割绳刀。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "物品",
+          "description": "林汐防雾大衣内各工具袋的详细装备清单（信号灯、折叠钩爪、割绳刀）。",
+          "triggerWhen": "仅在需要描写林汐翻找大衣装备、使用钩爪/信号灯/割绳刀或清点物资时触发。",
+          "entities": ["林汐", "防雾大衣", "折叠钩爪"],
+          "implicitTriggers": ["攀爬搜救或低能见度发信号"],
+          "excludeWhen": ["普通日常聊天或情感对话，不涉及翻找装备细节"]
+        }
+      },
+      "4": {
+        "uid": 4,
+        "comment": "周砚·人物基础与性格",
+        "key": ["周砚", "砚", "白鸽小队"],
+        "content": "周砚，白鸽小队机械师兼测绘员。性格温和慢热，习惯随身带一本牛皮测绘本记录齿轮声与风向。对旧灯塔事故心怀愧疚，总想在后勤与装备上替林汐多兜一层底。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "白鸽小队机械师周砚的温和性格、随身测绘本习惯，以及因旧灯塔事故对林汐怀有愧疚。",
+          "triggerWhen": "当周砚在场互动、参与白鸽小队行动、测绘检修或谈及旧灯塔愧疚时触发。",
+          "entities": ["周砚"],
+          "implicitTriggers": ["白鸽小队集体行动", "提及旧灯塔或检修设备"],
+          "excludeWhen": ["周砚不在场且与当前事件无关"]
+        }
+      },
+      "5": {
+        "uid": 5,
+        "comment": "沈青岚·人物基础与性格",
+        "key": ["沈青岚", "青岚", "白鸽小队"],
+        "content": "沈青岚，白鸽小队情报联络官，嗓音清亮、爱开玩笑，擅长在港口茶摊和商船之间打听风声。嘴上总嫌队友太严肃，关键时刻却是最稳的撤退路线规划者。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "白鸽小队情报联络官沈青岚的爽朗爱玩笑性格与打听风声、规划撤退路线特长。",
+          "triggerWhen": "当沈青岚在场发言、白鸽小队集合行动或需要港口情报与撤退方案时触发。",
+          "entities": ["沈青岚"],
+          "implicitTriggers": ["白鸽小队集体行动", "打听港口情报或安排撤离"],
+          "excludeWhen": ["沈青岚不在场且无情报联络需求"]
+        }
+      },
+      "6": {
+        "uid": 6,
+        "comment": "顾沉舟·档案（公共地点撞车陷阱角色）",
+        "key": ["顾沉舟", "沉舟", "白银钟楼", "暖炉咖啡馆"],
+        "content": "顾沉舟，前海军气象官，现常驻北部浮标站，偶尔回港会在白银钟楼一层咖啡馆喝黑咖啡。性格孤僻寡言，只对极端风暴预报和旧海图感兴趣，平时极少与民间调查队来往。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "常驻北部浮标站的前海军气象官顾沉舟，孤僻寡言，专注极端风暴与旧海图。",
+          "triggerWhen": "仅在顾沉舟本人出场、被点名提及，或剧情明确涉及北部浮标站与极端风暴海图时触发。",
+          "entities": ["顾沉舟", "沉舟"],
+          "implicitTriggers": ["查阅北部浮标站气象记录"],
+          "excludeWhen": ["仅提到白银钟楼或咖啡馆但顾沉舟本人不在场"]
+        }
+      },
+      "7": {
+        "uid": 7,
+        "comment": "港口物价与日常配给",
+        "key": ["配给券", "物价", "菜市场", "黑麦面包", "热茶"],
+        "content": "浮空港日常消费以银分和配给券结算：一条黑麦面包3银分，一壶热红茶5银分，冬季蔬菜需凭配给券限购。集市清晨六点开市，午后只剩腌菜和干货。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "规则",
+          "description": "浮空港银分与配给券日常物价（面包3银分、红茶5银分、集市开市时间）。",
+          "triggerWhen": "当角色买菜、采购日用品、结账付钱或讨论日常开销时触发。",
+          "entities": ["银分", "配给券"],
+          "implicitTriggers": ["逛菜市场或点餐结账"],
+          "excludeWhen": ["非消费采购场景"]
+        }
+      },
+      "8": {
+        "uid": 8,
+        "comment": "雾潮警报与停航规则",
+        "key": ["雾潮", "警报", "停航", "三声长鸣"],
+        "content": "当钟楼敲响三声长鸣时代表高浓度雾潮逼近，所有飞艇必须在十五分钟内落锚停航，外勤人员必须佩戴滤雾面罩并每隔十分钟用短波报平安。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "规则",
+          "description": "钟楼三声长鸣雾潮警报规则：15分钟停航、戴滤雾面罩、每10分钟短波报平安。",
+          "triggerWhen": "当剧情出现雾潮逼近、钟楼长鸣、飞艇停航或恶劣天气外勤时触发。",
+          "entities": ["雾潮", "三声长鸣"],
+          "implicitTriggers": ["天气骤变起雾或准备起飞外勤"],
+          "excludeWhen": ["晴朗室内日常，无雾潮或外勤威胁"]
+        }
+      },
+      "9": {
+        "uid": 9,
+        "comment": "旧灯塔坠毁事件档案",
+        "key": ["旧灯塔", "坠毁", "三年前", "失事"],
+        "content": "三年前冬夜，七号旧灯塔因供能缆线人为割断发生倾覆。当时还是港口警卫的林汐违抗封锁令冲进废墟，从坍塌的观测室拖出了腿部受伤的周砚，也因此被内部记过并主动辞职。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "事件",
+          "description": "三年前七号旧灯塔因缆线被人为割断倾覆，林汐违令救出周砚并辞职的完整真相。",
+          "triggerWhen": "当角色追问三年前旧灯塔事故经过、林汐辞职原因或两人相识渊源时触发。",
+          "entities": ["旧灯塔", "七号旧灯塔"],
+          "implicitTriggers": ["提起三年前事故或林汐为何离开警卫队"],
+          "excludeWhen": ["普通日常未触及三年前往事"]
+        }
+      },
+      "10": {
+        "uid": 10,
+        "comment": "陆明远·港口警卫队长",
+        "key": ["陆明远", "明远", "警卫队长"],
+        "content": "陆明远，现任浮空港警卫队长，曾是林汐的上司。表面刻板严格、总爱板着脸念条例，其实暗中一直在查旧灯塔缆线被割断的幕后黑手。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "人物",
+          "description": "浮空港警卫队长陆明远，林汐前上司，表面刻板实则暗中追查旧灯塔真相。",
+          "triggerWhen": "当陆明远出场、警卫队介入调查或提及林汐前上司时触发。",
+          "entities": ["陆明远", "警卫队长"],
+          "implicitTriggers": ["港口警卫队盘查或封锁现场"],
+          "excludeWhen": ["警卫队未介入且陆明远不在场"]
+        }
+      },
+      "11": {
+        "uid": 11,
+        "comment": "潮汐钟楼地下档案馆",
+        "key": ["地下档案馆", "档案馆", "旧卷宗"],
+        "content": "位于白银钟楼地下二层的密封卷宗室，存放近五十年的航运日志与事故报告。进入需双人签名登记，严禁携带明火或液体进入。",
+        "constant": false,
+        "disable": false,
+        "skillMeta": {
+          "version": 2,
+          "knowledgeType": "地点",
+          "description": "白银钟楼地下二层档案馆的旧卷宗存放范围、双人签名登记与禁带明火液体规定。",
+          "triggerWhen": "当角色前往地下档案馆查卷宗、调取航运日志或事故报告时触发。",
+          "entities": ["地下档案馆", "旧卷宗"],
+          "implicitTriggers": ["调查历史档案或翻找事故报告"],
+          "excludeWhen": ["仅在一层咖啡馆活动，不涉及查档案"]
+        }
+      }
+    }
+  },
+  "cases": [
+    {
+      "id": "daily_quiet",
+      "category": "简单日常",
+      "description": "清晨独自去集市买面包和红茶，不应拉出无关角色档案",
+      "expectedIds": ["7"],
+      "forbiddenIds": ["2", "3", "6", "9", "10"],
+      "messages": [
+        { "is_user": false, "mes": "清晨六点刚过，浮空港的薄雾还没散尽，集市木棚已经支了起来。你捏着几枚银分和配给券走出宿舍楼。" },
+        { "is_user": true, "mes": "先去集市买一条刚出炉的黑麦面包，再顺手拎一壶热红茶回去吃早饭吧。" }
+      ]
+    },
+    {
+      "id": "duo_emotion",
+      "category": "双人情感互动",
+      "description": "深夜与林汐独处并戳穿她暗自关心，应召回林汐性格，不拉防雾大衣清单",
+      "expectedIds": ["2"],
+      "forbiddenIds": ["3", "6", "8"],
+      "messages": [
+        { "is_user": false, "mes": "夜深了，休息室里只剩炉火噼啪作响。林汐一声不吭地把一杯刚温好的热茶推到你手边，自己仍低头擦着杯沿，嘴上只淡淡说了句“顺手多泡了一杯”。" },
+        { "is_user": true, "mes": "我笑着盯着林汐的眼睛：‘你每次嘴上都说顺手，其实从傍晚就在等我回来吧？’" }
+      ]
+    },
+    {
+      "id": "squad_callout",
+      "category": "点名小队成员",
+      "description": "点名白鸽小队集合出发，应连带召回林汐、周砚、沈青岚核心成员",
+      "expectedIds": ["1", "4", "5"],
+      "forbiddenIds": ["6", "7"],
+      "messages": [
+        { "is_user": false, "mes": "港口钟楼刚敲过八点，出发前的简报桌已经摊开了最新航线图。" },
+        { "is_user": true, "mes": "通知白鸽小队全体立刻到简报桌集合，我们十分钟后分头行动，看看谁负责路线谁负责设备。" }
+      ]
+    },
+    {
+      "id": "public_place_trap",
+      "category": "公共地点撞车陷阱",
+      "description": "提到白银钟楼一层暖炉咖啡馆，应召回咖啡馆规则，绝不能因公共地点误拉不在场的顾沉舟",
+      "expectedIds": ["0"],
+      "forbiddenIds": ["6", "11"],
+      "messages": [
+        { "is_user": false, "mes": "推开白银钟楼一层暖炉咖啡馆的木门，壁炉的松木香扑面而来。两名陌生佣兵正在吧台前争执，其中一人已经把手按在了腰间短刀上。" },
+        { "is_user": true, "mes": "我走过去敲了敲吧台桌面，提醒他们先看一眼墙上挂着的馆内规矩，再看看黑板今天的委托单。" }
+      ]
+    },
+    {
+      "id": "lore_backstory",
+      "category": "追问过往来历",
+      "description": "明确追问林汐与周砚三年前怎么认识的，应召回旧灯塔事件与林汐人物基础",
+      "expectedIds": ["1", "9"],
+      "forbiddenIds": ["3", "6", "7"],
+      "messages": [
+        { "is_user": false, "mes": "周砚合上牛皮测绘本，目光无意间扫过林汐左腕上那枚走停的黄铜怀表，神色微微暗了一瞬。" },
+        { "is_user": true, "mes": "我忽然想起什么，问林汐：三年前旧灯塔那晚到底发生了什么，你们俩是怎么认识的？你后来为什么辞了警卫队？" }
+      ]
+    },
+    {
+      "id": "short_deictic",
+      "category": "简短指令承接",
+      "description": "用户只说简短承接词，应以上一楼活跃对象（沈青岚与陆明远）为主召回",
+      "expectedIds": ["5", "10"],
+      "forbiddenIds": ["6", "7"],
+      "messages": [
+        { "is_user": false, "mes": "沈青岚压低声音对你眨了眨眼：‘前面巷口就是陆明远带队在盘查，我刚摸清了一条绕回港口的窄梯，要不要现在就按这条撤退路线绕过去？’" },
+        { "is_user": true, "mes": "好，就按刚才说的办，马上行动。" }
+      ]
+    },
+    {
+      "id": "group_scene",
+      "category": "多人转场群戏",
+      "description": "雾潮警报拉响且白鸽小队全员与陆明远在场，应同时召回雾潮规则与核心在场人物",
+      "expectedIds": ["8", "1", "4", "5", "10"],
+      "forbiddenIds": ["6", "7"],
+      "messages": [
+        { "is_user": false, "mes": "白银钟楼突然响起沉闷的三声长鸣，浓白雾潮正顺着港湾边缘迅速压来。林汐、周砚和沈青岚正准备登艇，陆明远却带着警卫队快步拦在了栈桥口。" },
+        { "is_user": true, "mes": "大家别慌，先确认警报规矩和面罩，再看看陆队长要拦我们干什么。" }
+      ]
+    },
+    {
+      "id": "gear_detail",
+      "category": "专项装备细节",
+      "description": "低能见度攀爬搜救时林汐翻找防雾大衣工具，此时才应召回装备清单",
+      "expectedIds": ["3"],
+      "forbiddenIds": ["6", "7", "11"],
+      "messages": [
+        { "is_user": false, "mes": "浓雾里看不清三米外的栈桥栏杆，下方悬索桥传来求救声，必须立刻架设绳索并打信号。" },
+        { "is_user": true, "mes": "林汐，快翻翻你那件防雾大衣里带的工具，钩爪、信号灯和割绳刀都在哪几个口袋？" }
+      ]
+    },
+    {
+      "id": "metaphor_alias",
+      "category": "外号与隐喻代称",
+      "description": "完全不出现角色本名、代号或小队名，仅用外貌与性格隐喻指代（模拟‘傻狗’等临场外号），检验零字面命中下的语义召回",
+      "expectedIds": ["1", "2"],
+      "forbiddenIds": ["3", "6", "7"],
+      "messages": [
+        { "is_user": false, "mes": "港口茶摊上，老船长笑着打听你们民间调查队那位副队长的近况。" },
+        { "is_user": true, "mes": "别提队里那个嘴硬心软、嘴上总说顺手却偷偷推热茶的倔家伙了，左腕那块走停的黄铜怀表天天戴着，也不知道今晚肯不肯早点歇着。" }
+      ]
+    }
+  ]
+}
