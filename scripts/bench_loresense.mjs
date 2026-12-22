@@ -114,15 +114,21 @@ function runLexicalBaseline(entries, messages) {
 async function main() {
     const args = parseArgs(process.argv.slice(2));
     if (args.help) {
-        console.log('Usage: node scripts/bench_loresense.mjs [--worldbook wb.json --chat chat.jsonl] [--sample 8] [--turns 19,31] [--threshold 0.50] [--decision-base URL --decision-key KEY --decision-model MODEL] [--skill-cache cache.json] [--build-skill --chat-base URL --chat-key KEY --chat-model MODEL] [--out report.json]');
+        console.log('Usage: node scripts/bench_loresense.mjs [--offline] [--suite cases.json] [--case id] [--worldbook wb.json --chat chat.jsonl] [--sample 8] [--turns 19,31] [--threshold 0.50] [--decision-base URL --decision-key KEY --decision-model MODEL] [--skill-cache cache.json] [--build-skill --chat-base URL --chat-key KEY --chat-model MODEL] [--out report.json]');
         return;
     }
 
-    const decisionBase = String(args['decision-base'] || process.env.LORESENSE_DECISION_BASE || '').trim();
+    if (args.offline && args['build-skill']) throw new Error('--offline cannot build remote Skills');
+    if (args.suite && (args.worldbook || args.chat)) throw new Error('Choose --suite or --worldbook + --chat');
+    if (args.chat && !args.worldbook) throw new Error('--chat requires --worldbook');
+    const decisionBase = args.offline ? '' : String(args['decision-base'] || process.env.LORESENSE_DECISION_BASE || '').trim();
     const decisionKey = String(args['decision-key'] || process.env.LORESENSE_DECISION_KEY || '').trim();
     const decisionModel = String(args['decision-model'] || process.env.LORESENSE_DECISION_MODEL || '').trim();
     const threshold = Number.isFinite(Number(args.threshold)) ? Number(args.threshold) : 0.50;
 
+    if (args.threshold !== undefined && (args.threshold === true || !Number.isFinite(Number(args.threshold)) || threshold < 0 || threshold > 1)) {
+        throw new Error('--threshold must be between 0 and 1');
+    }
     let entries = [];
     let cases = [];
     let datasetLabel = '';
@@ -136,14 +142,16 @@ async function main() {
         }
         const chatMsgs = loadChatJsonl(args.chat);
         const validTurns = [];
-        for (let i = 1; i < chatMsgs.length - 1; i++) {
-            if (chatMsgs[i].is_user && !chatMsgs[i - 1].is_user && !chatMsgs[i + 1].is_user) {
+        for (let i = 1; i < chatMsgs.length; i++) {
+            if (chatMsgs[i].is_user && !chatMsgs[i - 1].is_user && !chatMsgs[i + 1]?.is_user) {
                 validTurns.push(i);
             }
         }
+        if (!validTurns.length) throw new Error('No assistant/user message pairs found');
         let picked = [];
         if (args.turns) {
-            picked = String(args.turns).split(',').map((s) => Number(s.trim())).filter((n) => Number.isInteger(n) && n >= 1 && n < chatMsgs.length);
+            picked = String(args.turns).split(',').map((s) => Number(s.trim()));
+            if (!picked.every(t => validTurns.includes(t))) throw new Error('--turns must identify valid user turns');
         } else {
             const n = Math.max(1, Math.min(validTurns.length, Number(args.sample) || 8));
             const rng = mulberry32(Number(args.seed) || 42);
@@ -161,7 +169,7 @@ async function main() {
             nextReply: chatMsgs[t + 1]?.mes || '',
         }));
     } else {
-        const sample = JSON.parse(fs.readFileSync(DEFAULT_SAMPLE_PATH, 'utf8'));
+        const sample = JSON.parse(fs.readFileSync(args.suite || DEFAULT_SAMPLE_PATH, 'utf8'));
         const parsed = parseWorldbookJson(sample.worldbook, { bookId: 'public_sample' });
         entries = parsed.entries.map((e) => {
             const raw = sample.worldbook.entries[String(e.uid)];
@@ -171,6 +179,8 @@ async function main() {
         datasetLabel = `${sample.name} (${entries.length} entries, ${cases.length} cases)`;
     }
 
+    if (args.case) cases = cases.filter(c => c.id === args.case);
+    if (!cases.length) throw new Error('No matching cases');
     // Optional Skill V3 cache load / build
     const skillCachePath = args['skill-cache'] ? String(args['skill-cache']) : '';
     let skillCache = skillCachePath && fs.existsSync(skillCachePath)
@@ -292,6 +302,7 @@ async function main() {
         report.push({
             id: c.id,
             category: c.category,
+            ...(Array.isArray(c.expectedIds) ? { expectedIds: c.expectedIds, forbiddenIds: c.forbiddenIds || [] } : {}),
             lexical: { count: lexHits.length, chars: lexChars, ids: [...lexIds] },
             semantic: hasDecision ? { validDecision: isDecisionValid, strategyUsed: trace?.strategyUsed || null, fallbackNote: trace?.fallbackNote || null, semWindowSize: trace?.semWindowSize ?? null, count: semHits.length, chars: semChars, selected: semHits.map((e) => ({ uid: e.entry?.uid ?? e.uid, title: e.title, score: e.score })), modeUsed: trace?.modeUsed } : null,
         });
@@ -313,7 +324,7 @@ async function main() {
     }
 
     if (args.out) {
-        fs.writeFileSync(String(args.out), JSON.stringify({ dataset: datasetLabel, threshold, semValidCases, semFallbackCases, report }, null, 2));
+        fs.writeFileSync(String(args.out), JSON.stringify({ dataset: datasetLabel, threshold, model: hasDecision ? decisionModel : null, semValidCases, semFallbackCases, report }, null, 2));
         console.log(`Detailed report written to ${args.out}`);
     }
     if (hasDecision && semFallbackCases > 0) {

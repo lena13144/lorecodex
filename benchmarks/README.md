@@ -7,6 +7,17 @@
 
 ---
 
+## 独立终端版
+
+从 [Experimental 发布页](https://github.com/lena13144/lorecodex/releases/tag/v4.4.0-experimental.1) 下载 `LoreSense-Bench-standalone.zip`。解压后在该目录打开终端，需要 Node.js 18+，推荐 22 LTS。无需酒馆、LoreCodex 插件、npm install 或 Python。Windows 双击 Start.cmd 可离线运行关键词基线。下列命令也能在仓库根目录使用。
+
+1. 运行 `node scripts/bench_loresense.mjs --offline --out before.json`。自带 9 个场景，预期关键词命中 16/18、误触 5 次。离线模式忽略环境中的 Decision 配置。
+2. 复制 `benchmarks/loresense_public_sample.json` 为 `mine.json`。修改条目的 `skillMeta`、关键词、对话和标注，保留原文件作为参照。使用 `--suite mine.json --case metaphor_alias` 单测一例。去掉 `--case` 可跑整套。
+3. 要验证语义检索，设置环境变量 `LORESENSE_DECISION_BASE`、`LORESENSE_DECISION_MODEL` 和 `LORESENSE_DECISION_KEY`，然后运行 `node scripts/bench_loresense.mjs --suite mine.json --case metaphor_alias --out after.json`。这会把场景及候选发给指定服务，可能计费。请确认输出中含有有效的 UnivR2 结果。没有配置接口及模型时只会计算关键词。
+4. 修改独立包内 `engine/loresense/retrieval_engine.js` 的 UNIV_R2_RULES 或分级标准，或使用 `--threshold 0.55`。保留同一套样本和模型，改用新的报告文件名重跑。对照报告中的 expectedIds、forbiddenIds、实际 UID、分数和字符数。回退或非目标策略会被排除，进程返回 2。报告可能含条目名，请勿直接公开私人报告。
+
+自备聊天时用下方的 `--worldbook` 和 `--chat`，每例取上一条角色回复和用户输入。没有标注时只显示选择与开销，不能推算真实召回率。该终端内置关键词与 UnivR2 两种评测，未集成 Agentic 世界书。只有维护者从仓库重新打包时才需要运行 `python scripts/pack_loresense_bench.py`。
+
 ## 内置公开基准：9 大典型 RP 痛点场景
 
 | 场景 ID | 类别 | 核心考察点 |

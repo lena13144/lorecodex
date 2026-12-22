@@ -1,7 +1,7 @@
 {
   "name": "Silver Belltower Public Benchmark (LoreSense)",
   "version": 1,
-  "description": "100% original fictional RP worldbook & 8 diagnostic scenarios for evaluating LoreSense retrieval on any Decision/LLM endpoint.",
+  "description": "100% original fictional RP worldbook & 9 diagnostic scenarios for evaluating LoreSense retrieval on any Decision/LLM endpoint.",
   "worldbook": {
     "entries": {
       "0": {
