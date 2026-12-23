@@ -76,6 +76,21 @@ async function applyCharacterMutationAndRefresh(payload, { deletedNames = [] } =
         : `已合并 ${res.mergedCount || 1} 个人名到「${target}」`,
       'ok'
     );
+  } else if (payload.action === 'split') {
+    const target = res.targetName;
+    const moved = res.movedScenes || 0;
+    const shared = res.sharedScenes || 0;
+    if (moved + shared > 0 && target) {
+      actions.openCharacter?.(target);
+      showToast(`已拆出「${target}」（独立 ${moved} 幕，同场 ${shared} 幕）`, 'ok');
+    } else {
+      if (state.view.type === 'character' && state.view.name) {
+        actions.openCharacter?.(state.view.name);
+      } else {
+        renderToc();
+      }
+      showToast(`已从「${payload.from}」解绑「${target}」（原文未命中独立出场）`, 'ok');
+    }
   } else if (payload.action === 'delete') {
     const delSet = new Set(deletedNames.map((x) => x.toLowerCase()));
     if (state.view.type === 'character' && delSet.has(String(state.view.name || '').toLowerCase())) {
@@ -215,6 +230,100 @@ export function openCharacterMergeModal(sources, peopleList = lastPeopleList) {
       closeModal();
     } catch (e) {
       errEl.textContent = e.message || '合并失败';
+      errEl.style.display = 'block';
+      submitBtn.disabled = false;
+    }
+  };
+  submitBtn?.addEventListener('click', submit);
+  input?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submit();
+    }
+  });
+}
+
+export function openCharacterSplitModal(name, aliases = []) {
+  const from = String(name || '').trim();
+  if (!from || !state.corpusId) return;
+  const cleanAliases = [...new Set((Array.isArray(aliases) ? aliases : []).map((a) => String(a || '').trim()).filter((a) => a && a.toLowerCase() !== from.toLowerCase()))];
+  const defaultTarget = cleanAliases[0] || '';
+  const chipsHtml = cleanAliases.length
+    ? `<div class="cast-pick-chips"><span class="pane-sub">已有别名：</span>${cleanAliases
+        .map((a) => `<button type="button" class="btn-sm" data-pick-split="${esc(a)}">${esc(a)}</button>`)
+        .join('')}</div>`
+    : '';
+  const extraAliasChecksHtml = cleanAliases.length >= 2
+    ? `<div class="fld-group" style="margin-top:6px;">
+        <label class="fld">一并带走的别名（可选，用于归入拆出角色并参与原文重分）</label>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;">
+          ${cleanAliases
+            .map(
+              (a) => `<label style="display:inline-flex;align-items:center;gap:4px;font-size:var(--text-meta);color:var(--ink-soft);cursor:pointer;">
+                <input type="checkbox" data-split-alias="${esc(a)}" ${a === defaultTarget ? 'checked' : ''} />
+                ${esc(a)}
+              </label>`
+            )
+            .join('')}
+        </div>
+      </div>`
+    : '';
+  openDialog(`
+    <div class="modal-head">
+      <h3>拆分人名</h3>
+      <button type="button" class="btn-sm" data-close-modal>关闭</button>
+    </div>
+    <div class="modal-body">
+      <div class="pane-sub">当前人物：<strong>${esc(from)}</strong></div>
+      ${chipsHtml}
+      <label class="fld">要拆出的独立人名（将按各幕原文重新划分出场归属）</label>
+      <input type="text" id="charSplitTarget" value="${esc(defaultTarget)}" maxlength="48" placeholder="输入误合并的人名…" />
+      ${extraAliasChecksHtml}
+      <div class="pane-sub" style="margin-top:4px;">仅含拆出人名的幕将移交新人物；两人同时提及的幕将两边保留；同时从别名表中解绑。</div>
+      <div id="charEditErr" class="pane-sub" style="color:var(--seal);display:none;"></div>
+    </div>
+    <div class="modal-foot">
+      <button type="button" data-close-modal>取消</button>
+      <button type="button" id="charSplitSubmit" class="btn-seal">确认拆分</button>
+    </div>
+  `);
+  const input = $('#charSplitTarget');
+  const errEl = $('#charEditErr');
+  const submitBtn = $('#charSplitSubmit');
+  document.querySelectorAll('[data-pick-split]').forEach((b) =>
+    b.addEventListener('click', () => {
+      if (input) {
+        input.value = b.dataset.pickSplit;
+        input.focus();
+      }
+      const box = document.querySelector(`[data-split-alias="${CSS.escape(b.dataset.pickSplit)}"]`);
+      if (box) box.checked = true;
+    })
+  );
+  input?.focus();
+  if (defaultTarget) input?.select();
+  const submit = async () => {
+    const target = String(input?.value || '').trim();
+    if (!target) {
+      errEl.textContent = '请输入要拆出的人名';
+      errEl.style.display = 'block';
+      return;
+    }
+    if (target.toLowerCase() === from.toLowerCase()) {
+      errEl.textContent = '要拆出的人名不能与当前人名相同';
+      errEl.style.display = 'block';
+      return;
+    }
+    const targetAliases = [...document.querySelectorAll('[data-split-alias]:checked')]
+      .map((el) => el.dataset.splitAlias)
+      .filter((a) => a && a.toLowerCase() !== target.toLowerCase());
+    submitBtn.disabled = true;
+    errEl.style.display = 'none';
+    try {
+      await applyCharacterMutationAndRefresh({ action: 'split', from, target, targetAliases });
+      closeModal();
+    } catch (e) {
+      errEl.textContent = e.message || '拆分失败';
       errEl.style.display = 'block';
       submitBtn.disabled = false;
     }

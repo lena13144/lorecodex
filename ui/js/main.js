@@ -9,6 +9,7 @@ import {
   resetCastManage,
   openCharacterRenameModal,
   openCharacterMergeModal,
+  openCharacterSplitModal,
   confirmDeleteCharacters,
 } from './toc.js';
 import {
@@ -300,6 +301,7 @@ Object.assign(actions, {
   loadCorpusIndex,
   openCharacterRename: openCharacterRenameModal,
   openCharacterMerge: openCharacterMergeModal,
+  openCharacterSplit: openCharacterSplitModal,
   deleteCharacters: confirmDeleteCharacters,
   setMaxOrder,
   switchCorpus,

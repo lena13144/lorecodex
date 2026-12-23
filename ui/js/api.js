@@ -377,7 +377,7 @@ export async function editCharacters(corpusId, payload) {
   const pack = await be.idbGetCorpus(corpusId);
   if (!pack) throw new Error(`找不到书库: ${corpusId}`);
   const cfgCopy = be.normalizeCorpusConfig(pack.config || {}, pack.id);
-  const result = be.applyCharacterEdit(pack.indexData, cfgCopy, payload || {});
+  const result = be.applyCharacterEdit(pack.indexData, cfgCopy, payload || {}, pack.textsData || pack.texts || null);
   pack.config = cfgCopy;
   await be.idbSaveCorpus(pack);
   clearLocalCaches();

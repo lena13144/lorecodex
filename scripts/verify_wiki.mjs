@@ -72,6 +72,57 @@ export function testWiki() {
   assert.throws(() => applyCharacterEdit(editIdx, editCfg, { action: 'rename', from: 'a', to: 'a' }));
   assert.throws(() => applyCharacterEdit(editIdx, editCfg, { action: 'delete', names: [] }));
 
+  // Character split: re-assigns scenes by text (moved / shared / kept), avoids substring collision, unbinds aliases.
+  const splitIdx = {
+    arcs: [
+      {
+        arc_id: 'a1', arc_key: 'ch1', order: 1,
+        characters: ['莱娜'],
+        scenes: [
+          { node_id: 's1', order: 1, characters: ['莱娜'] },
+          { node_id: 's2', order: 2, characters: ['莱娜'] },
+          { node_id: 's3', order: 3, characters: ['莱娜'] },
+        ],
+      },
+      {
+        arc_id: 'a2', arc_key: 'ch2', order: 2,
+        characters: ['莱娜'],
+        scenes: [{ node_id: 's4', order: 4, characters: ['莱娜'] }],
+      },
+      {
+        arc_id: 'l1', arc_key: 'lore_terms', order: 1,
+        characters: ['莱娜'],
+        scenes: [{ node_id: 'ls1', order: 1, characters: ['莱娜'] }],
+      },
+    ],
+  };
+  const splitCfg = { aliases: [['莱娜', '小莱娜', '9妹']] };
+  const splitTexts = {
+    s1: { text: '莱娜独自巡逻。' },
+    s2: { text: '小莱娜在基地待命。' },
+    s3: { text: '莱娜和9妹一起行动。' },
+    s4: { text: '小莱娜单独完成了任务。' },
+    ls1: { text: '小莱娜词条' },
+  };
+  const rSplit = applyCharacterEdit(
+    splitIdx,
+    splitCfg,
+    { action: 'split', from: '莱娜', target: '小莱娜', targetAliases: ['9妹'] },
+    splitTexts
+  );
+  assert.equal(rSplit.movedScenes, 2);
+  assert.equal(rSplit.sharedScenes, 1);
+  assert.equal(rSplit.keptScenes, 1);
+  assert.deepEqual(splitIdx.arcs[0].scenes[0].characters, ['莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].scenes[1].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].scenes[2].characters, ['莱娜', '小莱娜']);
+  assert.deepEqual(splitIdx.arcs[0].characters, ['莱娜', '小莱娜']);
+  assert.deepEqual(splitIdx.arcs[1].scenes[0].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[1].characters, ['小莱娜']);
+  assert.deepEqual(splitIdx.arcs[2].characters, ['莱娜']);
+  assert.deepEqual(splitCfg.aliases, [['小莱娜', '9妹']]);
+  assert.throws(() => applyCharacterEdit(splitIdx, splitCfg, { action: 'split', from: '莱娜', target: '莱娜' }));
+
   // Tightened importer cast extraction: keeps repeated speakers & colon speakers, drops narrative phrases.
   const built = buildNovelCorpusInBrowser({
     corpusId: 'cast-test',

@@ -1088,8 +1088,15 @@ const server = http.createServer(async (req, res) => {
       const indexData = JSON.parse(fs.readFileSync(idxFile, 'utf8'));
       const meta = corpusManager.getCorpusMeta(cid);
       const cfgCopy = { ...(meta?.config || {}) };
+      let textsData = null;
+      if (String(payload?.action || '').trim().toLowerCase() === 'split') {
+        const txtFile = ['tree_texts.json', 'full_tree_texts.json']
+          .map((f) => path.join(corpusDir, f))
+          .find((p) => fs.existsSync(p));
+        if (txtFile) textsData = JSON.parse(fs.readFileSync(txtFile, 'utf8'));
+      }
       const { coreUtils } = await loadSharedEngine();
-      const result = coreUtils.applyCharacterEdit(indexData, cfgCopy, payload);
+      const result = coreUtils.applyCharacterEdit(indexData, cfgCopy, payload, textsData);
       writeJsonAtomic(idxFile, indexData);
       corpusManager.updateCorpusConfig(cid, { aliases: result.aliases });
       return send({ ok: true, ...result });

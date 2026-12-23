@@ -255,6 +255,7 @@ async function renderCharacterSheet(sheet, name, seq) {
         <div class="cast-actions">
           <button type="button" class="btn-sm" data-char-rename>改名</button>
           <button type="button" class="btn-sm" data-char-merge>合并</button>
+          <button type="button" class="btn-sm" data-char-split>拆分</button>
           <button type="button" class="btn-sm btn-danger" data-char-delete>删除</button>
           ${embedded ? '<button type="button" class="btn-seal" data-canon>打开原作人物图鉴</button>' : ''}
         </div>
@@ -265,6 +266,7 @@ async function renderCharacterSheet(sheet, name, seq) {
       </button>`).join('') || '书中仅标注了人物，暂无具体分幕记录。'}`;
     sheet.querySelector('[data-char-rename]')?.addEventListener('click', () => actions.openCharacterRename?.(name));
     sheet.querySelector('[data-char-merge]')?.addEventListener('click', () => actions.openCharacterMerge?.([name], people));
+    sheet.querySelector('[data-char-split]')?.addEventListener('click', () => actions.openCharacterSplit?.(name, aliases));
     sheet.querySelector('[data-char-delete]')?.addEventListener('click', () => actions.deleteCharacters?.([name]));
     sheet.querySelector('[data-canon]')?.addEventListener('click', () => actions.openCanon(name));
     sheet.querySelectorAll('[data-nid]').forEach(el => el.addEventListener('click', () => openScene(el.dataset.nid)));
