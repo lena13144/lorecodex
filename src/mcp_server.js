@@ -775,24 +775,29 @@ async function handleToolCall(name, args = {}) {
     }
     const cfg = loadRuntimeConfig();
     if (args.fast_engine) cfg.fastEngine = String(args.fast_engine).trim().toLowerCase();
+    const fallbacks = [];
     const cf = await agent.crossfireSearch(String(args.query || ''), cfg, {
       maxOrder: args.max_order,
       limit: args.limit,
       arcIds: Array.isArray(args.arc_ids) ? args.arc_ids : null,
       characters: Array.isArray(args.characters) ? args.characters : null,
+      onFallback: (from, err, to) => {
+        fallbacks.push(`${from}->${to}(${String(err?.message || err || 'unknown').slice(0, 100)})`);
+      },
     });
     const prunePart = cf.charPruneInfo
       ? ` | Pruned:[${cf.charPruneInfo.names.join('+')}]->${cf.charPruneInfo.matchedArcs}/${cf.charPruneInfo.totalArcs}arcs`
       : '';
+    const fbPart = fallbacks.length ? ` | Fallback:${fallbacks.join('; ')}` : '';
     if (!cf.candidates?.length) {
       return `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
         cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
-      }${prunePart}): 0 hits for "${args.query}"`;
+      }${fbPart}${prunePart}): 0 hits for "${args.query}"`;
     }
     const srcMap = { vector: '向量', bm25: '词法', grep: '正文', rerank: '精排', decision: '决策' };
     const head = `[${cid}] Cross-Fire Search (${cf.took_ms}ms | BM25F:${cf.bm25Hits} | Grep:${cf.grepHits}${
       cf.rerankStatus && cf.rerankStatus !== 'off' ? ` | FastEngine:${cf.rerankStatus}` : ''
-    }${prunePart}): ${cf.candidates.length} candidates`;
+    }${fbPart}${prunePart}): ${cf.candidates.length} candidates`;
     const rows = cf.candidates.map((c, idx) => {
       const tags = (c._rrf?.sources || []).map((s) =>
         s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : srcMap[s] || s

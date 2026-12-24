@@ -454,3 +454,54 @@ export async function fetchWithStCorsProxyFallback(runnerFetch, url, init, mode)
         return proxyRes;
     }
 }
+
+const QUOTA_EXHAUSTED_RE = /insufficient[_\s-]*quota|billing|credit(?:s)?\s*(?:exhausted|depleted|limit)|quota\s*(?:exceeded|exhausted|depleted)/i;
+
+const PAYLOAD_LIMIT_RE = new RegExp(
+    [
+        'payload\\s*too\\s*large',
+        'request\\s*(?:entity\\s*)?too\\s*large',
+        'content\\s*too\\s*large',
+        'body\\s*(?:is\\s*)?too\\s*(?:large|big)',
+        'too\\s*many\\s*(?:questions|items|documents|entries|tokens?)',
+        'at\\s*most\\s*\\d+\\s*(?:questions|items|documents|entries|tokens?)',
+        'max(?:imum)?\\s*(?:number\\s*of\\s*)?(?:\\d+\\s*)?(?:questions|items|documents|entries|batch\\s*size)(?:\\s*(?:exceed(?:ed)?|reached|limit|allowed|is\\b))?',
+        '(?:questions|items|documents|entries)\\s*(?:limit|count)\\s*(?:exceed(?:ed)?|reached)',
+        'input\\s*tokens?\\s*(?:per\\s*minute|limit|exceed(?:ed)?|too\\s*large)',
+        'tokens?\\s*per\\s*minute',
+        'tpm\\s*(?:limit|exceed(?:ed)?)',
+        'token\\s*limit\\s*(?:exceed(?:ed)?|reached)',
+        'context[_\\s-]*(?:length|window|size)?\\s*(?:exceed(?:ed)?|overflow|limit|too\\s*long)',
+        'max(?:imum)?[_\\s-]*(?:context|token|input|content|prompt|request|body|payload)[_\\s-]*(?:length|size|tokens?|limit)?\\s*(?:exceed(?:ed)?|reached|is\\b)',
+        'input\\s*(?:is\\s*)?too\\s*long',
+        'prompt\\s*(?:is\\s*)?too\\s*long',
+    ].join('|'),
+    'i'
+);
+
+/**
+ * Shared detector for payload / batch-size / per-request token capacity errors.
+ * Explicitly excludes ordinary RPM rate limits ("rate limit exceeded") and quota exhaustion.
+ */
+export function isPayloadLimitMessage(text) {
+    const msg = String(text || '');
+    if (!msg) return false;
+    if (QUOTA_EXHAUSTED_RE.test(msg)) return false;
+    return PAYLOAD_LIMIT_RE.test(msg);
+}
+
+/**
+ * Shared gate for deciding whether a failed Decision/Rerank batch should be split in half.
+ * - 413: always split
+ * - 400/422/500: split only when message explicitly indicates payload/question-count/token-capacity overflow
+ * - 429: split only when flagged as token-capacity limit (e.g. input tokens per minute), never on ordinary RPM or quota limits
+ * - 502/503/504: never split (handled via bounded backoff retry)
+ */
+export function isSplittableLimitError(err) {
+    const st = Number(err?.status || 0);
+    const msg = String(err?.message || '');
+    if (st === 413) return true;
+    if (st === 500 || st === 400 || st === 422) return isPayloadLimitMessage(msg);
+    if (st === 429) return Boolean(err?.isTokenLimit) || isPayloadLimitMessage(msg);
+    return false;
+}

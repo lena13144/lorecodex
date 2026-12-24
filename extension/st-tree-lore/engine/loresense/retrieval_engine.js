@@ -1,4 +1,4 @@
-import { fetchWithStCorsProxyFallback } from '../llm_stream.js';
+import { fetchWithStCorsProxyFallback, isPayloadLimitMessage, isSplittableLimitError } from '../llm_stream.js';
 /**
  * LoreSense - Zero-Vector Full-Catalog Semantic Worldbook Retrieval Engine
  *
@@ -47,33 +47,95 @@ function normalizeCustomHeaders(input) {
     return out;
 }
 
-function isSplittableLimitError(err) {
+const DEFAULT_HTTP_CONCURRENCY = 4;
+
+function isTransientGatewayError(err) {
     const st = Number(err?.status || 0);
-    const msg = String(err?.message || '');
-    if (st === 413) return true;
-    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
-    if (st === 400 || st === 422) {
-        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
-            return false;
-        }
-        return true;
-    }
-    return false;
+    return st === 502 || st === 503 || st === 504;
 }
 
-async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
+function createPooledFetch(baseFetch, maxConcurrency = DEFAULT_HTTP_CONCURRENCY, roundSignal = null) {
+    const limit = Math.max(1, Math.floor(Number(maxConcurrency) || DEFAULT_HTTP_CONCURRENCY));
+    let active = 0;
+    const queue = [];
+
+    const release = () => {
+        active--;
+        while (queue.length > 0 && active < limit) {
+            const next = queue.shift();
+            if (!next.cancelled) next.start();
+        }
+    };
+
+    const acquire = (sig) => new Promise((resolve, reject) => {
+        if (sig?.aborted) return reject(sig.reason || new Error('Aborted'));
+        if (active < limit) {
+            active++;
+            return resolve();
+        }
+        const entry = { cancelled: false, start: null };
+        const onAbort = () => {
+            entry.cancelled = true;
+            reject(sig.reason || new Error('Aborted'));
+        };
+        entry.start = () => {
+            if (sig) sig.removeEventListener('abort', onAbort);
+            active++;
+            resolve();
+        };
+        if (sig) sig.addEventListener('abort', onAbort, { once: true });
+        queue.push(entry);
+    });
+
+    return async (url, opt = {}) => {
+        const effSignal = opt?.signal || roundSignal;
+        await acquire(effSignal);
+        try {
+            if (effSignal?.aborted) throw effSignal.reason || new Error('Aborted');
+            return await baseFetch(url, opt);
+        } finally {
+            release();
+        }
+    };
+}
+
+function sleepWithSignal(ms, signal = null) {
+    return new Promise((resolve, reject) => {
+        if (signal?.aborted) return reject(signal.reason || new Error('Aborted'));
+        const timer = setTimeout(() => {
+            if (signal) signal.removeEventListener('abort', onAbort);
+            resolve();
+        }, ms);
+        const onAbort = () => {
+            clearTimeout(timer);
+            reject(signal.reason || new Error('Aborted'));
+        };
+        if (signal) signal.addEventListener('abort', onAbort, { once: true });
+    });
+}
+
+async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0, retryCount = 0) {
+    if (signal?.aborted) throw signal.reason || new Error('Aborted');
     try {
         return [await runSingleBatch(items)];
     } catch (err) {
         if (signal?.aborted) throw err;
+        // Transient gateway errors (502/503/504): short backoff retry once instead of splitting into a request storm.
+        if (isTransientGatewayError(err) && retryCount < 1) {
+            await sleepWithSignal(350, signal);
+            return runWithAutoSplit(items, runSingleBatch, signal, depth, retryCount + 1);
+        }
         const st = Number(err?.status || 0);
-        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
-        const allowedByDepth = st === 429 ? depth < 2 : true;
+        const allowedByDepth = st === 429
+            ? depth < 2
+            : st === 500
+                ? (depth < 2 && items.length >= 4)
+                : true;
         if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
             const mid = Math.ceil(items.length / 2);
             const [left, right] = await Promise.all([
-                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal, depth + 1),
-                runWithAutoSplit(items.slice(mid), runSingleBatch, signal, depth + 1),
+                runWithAutoSplit(items.slice(0, mid), runSingleBatch, signal, depth + 1, 0),
+                runWithAutoSplit(items.slice(mid), runSingleBatch, signal, depth + 1, 0),
             ]);
             return [...left, ...right];
         }
@@ -413,7 +475,7 @@ export async function requestDecisionApi(
                 });
                 if (res.status === 429 && apiKey) {
                     const raw429 = await res.text().catch(() => '');
-                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const isTokenLimit = isPayloadLimitMessage(raw429);
                     const err429 = new Error(`Decision HTTP 429: ${raw429 ? raw429.slice(0, 140) : 'rate limited'}`);
                     err429.status = 429;
                     err429.isTokenLimit = isTokenLimit;
@@ -839,15 +901,28 @@ export async function runSemanticWorldbookSearch({
         }
 
         const droppedBeforeDecision = dropped.length;
+        // Per-round AbortController cancels all in-flight/queued batches immediately on fallback.
+        const roundCtrl = new AbortController();
+        const onParentAbort = () => roundCtrl.abort(signal.reason || new Error('Aborted'));
+        if (signal) {
+            if (signal.aborted) onParentAbort();
+            else signal.addEventListener('abort', onParentAbort, { once: true });
+        }
+        const batchConcurrency = Math.max(1, Math.floor(Number(config.maxConcurrency) || DEFAULT_HTTP_CONCURRENCY));
+        const pooledFetch = createPooledFetch(fetchImpl, batchConcurrency, roundCtrl.signal);
         try {
-            const nestedResponses = await Promise.all(
-                batches.map((batch) =>
-                    runWithAutoSplit(
-                        batch,
+            const nestedResponses = new Array(batches.length);
+            let nextBatchIdx = 0;
+            const runBatchWorker = async () => {
+                while (!roundCtrl.signal.aborted) {
+                    const idx = nextBatchIdx++;
+                    if (idx >= batches.length) break;
+                    nestedResponses[idx] = await runWithAutoSplit(
+                        batches[idx],
                         async (subBatch) => {
                             if (tier === 'rerank') {
                                 const docs = subBatch.map(c => buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars }));
-                                const hits = await requestSceneRerank(semanticQuery, docs, config, { signal, timeoutMs, fetchImpl });
+                                const hits = await requestSceneRerank(semanticQuery, docs, config, { signal: roundCtrl.signal, timeoutMs, fetchImpl: pooledFetch });
                                 if (!hits.length) throw new Error('重排响应为空');
                                 const scores = new Map(hits.map(h => [h.index, clamp01(h.relevanceScore, 0)]));
                                 return { batch: subBatch, parsed: docs.map((_, i) => {
@@ -872,16 +947,17 @@ export async function runSemanticWorldbookSearch({
                                 qs[`n_${i}`] = { type: 'noul', instructions: `[E${i}]下一轮回复是否需要此设定？`, criteria: DECISION_NEED_CRITERIA };
                             });
                             const raw = await requestDecisionApi(lines.join('\n'), qs, decisionCfg, {
-                                signal,
+                                signal: roundCtrl.signal,
                                 timeoutMs,
-                                fetchImpl,
+                                fetchImpl: pooledFetch,
                             });
                             return { batch: subBatch, parsed: parseDecisionAnswers(raw, subBatch) };
                         },
-                        signal
-                    )
-                )
-            );
+                        roundCtrl.signal
+                    );
+                }
+            };
+            await Promise.all(Array.from({ length: Math.min(batchConcurrency, batches.length) }, runBatchWorker));
             const batchResponses = nestedResponses.flat();
             if (signal?.aborted) throw signal.reason || new Error('Aborted');
 
@@ -922,13 +998,17 @@ export async function runSemanticWorldbookSearch({
             evaluated = kept;
             break;
         } catch (err) {
+            roundCtrl.abort(err);
             if (signal?.aborted) throw err;
+            console.warn(`[LoreSense] ${labels[modeUsed]} fallback:`, err?.message || err);
             dropped.length = droppedBeforeDecision;
             const next = modeUsed === 'decision' ? 'rerank' : modeUsed === 'rerank' ? 'llm' : 'local';
             fallbackNote ||= labels[modeUsed];
             modeUsed = resolveEffectiveMode({ ...config, mode: next });
             fallbackNote += retrievalFailureReason(err) + ' → ' + labels[modeUsed];
             report();
+        } finally {
+            if (signal) signal.removeEventListener('abort', onParentAbort);
         }
     }
 

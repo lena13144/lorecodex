@@ -1,5 +1,5 @@
 // ---- Directory-level Obi Vector Index (zero-chunking) + CJK BM25 + RRF ----
-import { mergeRequestHeaders, fetchWithStCorsProxyFallback } from './llm_stream.js';
+import { mergeRequestHeaders, fetchWithStCorsProxyFallback, isPayloadLimitMessage, isSplittableLimitError } from './llm_stream.js';
 
 export function buildSceneObiText(arc, scene) {
     const parts = [];
@@ -712,28 +712,18 @@ const DEFAULT_SYSTEMONE_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
 const DEFAULT_SYSTEMONE_MODEL = 'subq-snap-1.3';
 
-function isSplittableLimitError(err) {
-    const st = Number(err?.status || 0);
-    const msg = String(err?.message || '');
-    if (st === 413) return true;
-    if (st === 429) return Boolean(err?.isTokenLimit) || /token|tpm|too large|exceed/i.test(msg);
-    if (st === 400 || st === 422) {
-        if (/unknown parameter|api.?key|unrecognized|not found|invalid.*model|permission|unauthorized/i.test(msg)) {
-            return false;
-        }
-        return true;
-    }
-    return false;
-}
-
 async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0) {
     try {
         return [await runSingleBatch(items)];
     } catch (err) {
         if (signal?.aborted) throw err;
         const st = Number(err?.status || 0);
-        // Cap 429 splits at depth < 2 (at most 4 chunks) so an exhausted-quota key never triggers a 2N-1 429 storm.
-        const allowedByDepth = st === 429 ? depth < 2 : true;
+        // Cap 429 (depth < 2) and 5xx (depth < 3, batch >= 4) splits so an exhausted or down server never triggers a 2N-1 storm.
+        const allowedByDepth = st === 429
+            ? depth < 2
+            : st >= 500
+                ? (depth < 3 && items.length >= 4)
+                : true;
         if (isSplittableLimitError(err) && allowedByDepth && items.length > 1) {
             const mid = Math.ceil(items.length / 2);
             const [left, right] = await Promise.all([
@@ -1077,7 +1067,7 @@ export async function requestGeminiDecisions(
                 }
                 if (res.status === 429) {
                     const raw429 = await res.text().catch(() => '');
-                    const isTokenLimit = /input token|token.*limit|too large|exceed/i.test(raw429);
+                    const isTokenLimit = isPayloadLimitMessage(raw429);
                     const err429 = new Error(`Gemini Decisions rate limited (429)${raw429 ? ': ' + raw429.slice(0, 140) : ''}`);
                     err429.status = 429;
                     err429.isTokenLimit = isTokenLimit;
