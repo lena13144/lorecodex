@@ -1,7 +1,7 @@
 // Public v1 third-party retrieval result processor runtime (DOM-free, offline-testable).
 
 export const API_VERSION = 1;
-export const API_CAPABILITIES = Object.freeze(['append', 'runOnEmpty', 'inheritOnQuiet']);
+export const API_CAPABILITIES = Object.freeze(['append', 'runOnEmpty', 'inheritOnQuiet', 'omitScenes', 'receipt']);
 export const DEFAULT_PRIORITY = 100;
 export const DEFAULT_TIMEOUT_MS = 0; // 0 = no timeout (wait until completion or AbortSignal)
 export const DEFAULT_CHAIN_TIMEOUT_MS = 0; // 0 = no chain timeout
@@ -22,12 +22,12 @@ export function deepFreeze(value) {
 }
 
 export function normalizeProcessorSettings(raw) {
-    const out = {};
+    const out = Object.create(null);
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
     for (const [id, entry] of Object.entries(raw)) {
         if (!PROCESSOR_ID_RE.test(id)) continue;
         if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
-            out[id] = { enabled: entry.enabled === true };
+            out[id] = { enabled: entry.enabled === true, allowOmitScenes: entry.allowOmitScenes === true };
         }
     }
     return out;
@@ -207,7 +207,15 @@ function validateSpec(spec) {
     if (spec.inheritOnQuiet !== undefined && typeof spec.inheritOnQuiet !== 'boolean') {
         throw new TypeError(`Processor "${id}" inheritOnQuiet must be a boolean when provided.`);
     }
+    if (spec.canOmitScenes !== undefined && typeof spec.canOmitScenes !== 'boolean') {
+        throw new TypeError('canOmitScenes must be a boolean.');
+    }
+    if (spec.onCommit !== undefined && typeof spec.onCommit !== 'function') {
+        throw new TypeError('onCommit must be a function.');
+    }
     return {
+        canOmitScenes: spec.canOmitScenes === true,
+        onCommit: spec.onCommit,
         id, label, priority, timeoutMs, process: spec.process,
         runOnEmpty: spec.runOnEmpty === true,
         inheritOnQuiet: spec.inheritOnQuiet !== false,
@@ -274,7 +282,7 @@ export function createResultProcessorRegistry({
         if (!PROCESSOR_ID_RE.test(String(id || ''))) return false;
         const flag = Boolean(enabled);
         const next = readConfig();
-        next[id] = { enabled: flag };
+        next[id] = { ...next[id], enabled: flag };
         setConfig(next);
         if (!flag) {
             const entry = entries.get(id);
@@ -282,6 +290,18 @@ export function createResultProcessorRegistry({
         }
         notify();
         return true;
+    }
+
+    function setOmissionAllowed(id, allowed) {
+        if (!entries.get(id)?.canOmitScenes) return;
+        const next = readConfig();
+        next[id] = { enabled: next[id]?.enabled !== false, allowOmitScenes: allowed === true };
+        setConfig(next);
+        notify();
+    }
+
+    function canOmit(entry) {
+        return isAuthorized(entry) && entry.canOmitScenes && readConfig()[entry.id]?.allowOmitScenes === true;
     }
 
     function isAuthorized(entry) {
@@ -317,6 +337,8 @@ export function createResultProcessorRegistry({
             timeoutMs: e.timeoutMs,
             runOnEmpty: e.runOnEmpty === true,
             inheritOnQuiet: e.inheritOnQuiet,
+            canOmitScenes: e.canOmitScenes,
+            allowOmitScenes: cfg[e.id]?.allowOmitScenes === true,
             enabled: cfg[e.id]?.enabled !== false,
             lastStatus: e.lastStatus ? { ...e.lastStatus } : null,
         }));
@@ -325,6 +347,8 @@ export function createResultProcessorRegistry({
     return {
         registerProcessor,
         setEnabled,
+        setOmissionAllowed,
+        canOmit,
         isAuthorized,
         getOrderedEntries,
         getAuthorizedEntries,
@@ -342,6 +366,7 @@ export function createResultProcessorRegistry({
 export async function runResultProcessors({
     registry,
     turn,
+    started = new Map(),
     signal = null,
     chainTimeoutMs = DEFAULT_CHAIN_TIMEOUT_MS,
     maxPerProcessor = DEFAULT_PER_PROCESSOR_MAX_CODEPOINTS,
@@ -409,8 +434,15 @@ export async function runResultProcessors({
 
         let timerId = null;
         let outcome;
+        let canOmitScenes = false;
         try {
-            const invocation = Promise.resolve().then(() => entry.process(turn, subCtrl.signal));
+            const invocation = Promise.resolve().then(() => {
+                if (subCtrl.signal.aborted || !registry.isAuthorized(entry)) return;
+                canOmitScenes = registry.canOmit(entry);
+                const { process } = entry;
+                started.set(entry.id, entry);
+                return process(Object.freeze({ ...turn, canOmitScenes }), subCtrl.signal);
+            });
             // Prevent unhandled rejection if a processor rejects after timeout or abort.
             invocation.catch(() => {});
 
@@ -477,8 +509,23 @@ export async function runResultProcessors({
             continue;
         }
 
-        const raw = outcome.value;
-        if (!raw || typeof raw !== 'object' || typeof raw.append !== 'string') {
+        let append, requested;
+        try {
+            const raw = outcome.value;
+            if (raw && typeof raw === 'object') {
+                append = raw.append;
+                if (canOmitScenes) {
+                    const ids = raw.omitSceneIds;
+                    if (Array.isArray(ids)) requested = new Set(ids);
+                }
+            }
+        } catch {
+            const rep = { id: entry.id, label: entry.label, status: 'error', ms: elapsed, chars: 0, truncated: false };
+            reports.push(rep);
+            registry.recordStatus(entry, rep);
+            continue;
+        }
+        if (typeof append !== 'string') {
             const rep = { id: entry.id, label: entry.label, status: 'skipped', ms: elapsed, chars: 0, truncated: false };
             reports.push(rep);
             registry.recordStatus(entry, rep);
@@ -495,7 +542,7 @@ export async function runResultProcessors({
         const cap = perLimit > 0 && totalLimit > 0
             ? Math.min(perLimit, remainingChars)
             : (perLimit > 0 ? perLimit : (totalLimit > 0 ? remainingChars : 0));
-        const cleaned = sanitizeAppendText(raw.append, cap);
+        const cleaned = sanitizeAppendText(append, cap);
         if (!cleaned.text) {
             const rep = { id: entry.id, label: entry.label, status: 'skipped', ms: elapsed, chars: 0, truncated: false };
             reports.push(rep);
@@ -505,7 +552,13 @@ export async function runResultProcessors({
 
         if (totalLimit > 0) remainingChars -= cleaned.codePoints;
         totalChars += cleaned.codePoints;
-        blocks.push({ id: entry.id, label: entry.label, text: cleaned.text, inheritOnQuiet: entry.inheritOnQuiet });
+        const block = { id: entry.id, label: entry.label, text: cleaned.text, inheritOnQuiet: entry.inheritOnQuiet };
+        if (requested?.size) {
+            block.omitSceneIds = turn.scenes
+                .filter(s => s.source === 'retrieved' && requested.has(s.nodeId))
+                .map(s => s.nodeId);
+        }
+        blocks.push(block);
         const rep = {
             id: entry.id,
             label: entry.label,

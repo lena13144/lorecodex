@@ -1,5 +1,5 @@
 import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles, canonPage } from './engine/role_wiki.js';
-import { createResultProcessorRegistry, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
+import { createResultProcessorRegistry, deepFreeze, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -1172,6 +1172,7 @@ function renderLastPreview(cfg) {
         const actLabel = lmSaved.action === 'created' ? '新录' : lmSaved.action === 'merged' ? '合并' : '复用';
         memDetails.push(`手账${actLabel}：《${escHtml(lmSaved.topic)}》`);
     }
+    if (snap.omittedCount) memDetails.push('正文已省略 ' + snap.omittedCount + ' 幕');
     const procReports = Array.isArray(snap.processorReports) ? snap.processorReports : [];
     if (procReports.length) {
         const statusLabels = { ok: '成功', skipped: '跳过', timeout: '超时', error: '错误', aborted: '取消' };
@@ -1322,6 +1323,7 @@ async function commitTurnResult({
 
     if (!isStillValid()) return true;
 
+    const started = new Map();
     let procResult = { blocks: [], reports: [], totalChars: 0, aborted: false };
     const hasShareable = (base.baseScenes?.length || 0) > 0 || (base.baseCharacters?.length || 0) > 0;
     const allowEmptyRun = !hasShareable && base.allowRunOnEmpty === true;
@@ -1345,6 +1347,7 @@ async function commitTurnResult({
             });
             procResult = await runResultProcessors({
                 registry: resultProcessorRegistry,
+                started,
                 turn,
                 signal,
             });
@@ -1353,59 +1356,96 @@ async function commitTurnResult({
         }
     }
 
-    if (procResult.aborted || !isStillValid()) return true;
+    let committed = false;
+    let accepted = [];
+    let omitted = new Set();
+    try {
+        if (procResult.aborted || !isStillValid()) return true;
 
-    let finalPromptText = base.basePromptText;
-    let quietText = null;
-    if (procResult.blocks.length) {
-        try {
-            const assemble = (processorSections) => assembleUnifiedPrompt({
-                framing: base.framing,
-                data: base.dataForAssemble,
-                cfg,
-                wikiPages: base.wikiPages,
-                worldbookEntries: base.worldbookEntries,
-                processorSections,
-                escapeClosingXmlTag,
-            }).text;
-            finalPromptText = assemble(procResult.blocks);
-            const inherited = procResult.blocks.filter(block => block.inheritOnQuiet);
-            if (inherited.length !== procResult.blocks.length) {
-                quietText = inherited.length ? assemble(inherited) : base.basePromptText;
+        let finalPromptText = base.basePromptText;
+        let quietText = null;
+        if (procResult.blocks.length) {
+            try {
+                // A later processor may have waited while the user revoked an earlier one.
+                accepted = procResult.blocks.filter(block => resultProcessorRegistry.isAuthorized(started.get(block.id)));
+                const assemble = (processorSections) => {
+                    const ids = new Set(processorSections.flatMap(block =>
+                        resultProcessorRegistry.canOmit(started.get(block.id)) ? block.omitSceneIds || [] : []));
+                    const { text } = assembleUnifiedPrompt({
+                        framing: base.framing,
+                        data: base.dataForAssemble,
+                        omittedSceneIds: ids,
+                        cfg,
+                        wikiPages: base.wikiPages,
+                        worldbookEntries: base.worldbookEntries,
+                        processorSections,
+                        escapeClosingXmlTag,
+                    });
+                    return { text, ids };
+                };
+                if (accepted.length) {
+                    const main = assemble(accepted);
+                    finalPromptText = main.text;
+                    omitted = main.ids;
+                    const inherited = accepted.filter(block => block.inheritOnQuiet);
+                    if (inherited.length !== accepted.length) {
+                        quietText = inherited.length ? assemble(inherited).text : base.basePromptText;
+                    }
+                }
+            } catch {
+                accepted = [];
+                omitted.clear();
+                finalPromptText = base.basePromptText;
+                quietText = null;
             }
-        } catch (_) {
-            finalPromptText = base.basePromptText;
+        }
+
+        lastInjectionSnapshot = {
+            ...base.snapshot,
+            skip: !finalPromptText,
+            reused: cacheHit,
+            timing: cacheHit ? null : base.snapshot.timing,
+            prompt_chars: finalPromptText.length,
+            omittedCount: omitted.size,
+            processorReports: procResult.reports,
+        };
+
+        if (!cacheHit && cacheKey && !dataFallbackNote) {
+            lastRetrievalCache = {
+                key: cacheKey,
+                skip: !base.baseHasContent,
+                snapshot: base.snapshot,
+                base,
+            };
+        }
+
+        const depth = normalizeDepth(cfg.depth);
+        clearLoreSenseInjection();
+        if (finalPromptText) {
+            pendingQuietPrompt = quietText === null ? null : { text: quietText, depth, chatId: chatIdAtStart };
+            setExtensionPrompt(PROMPT_TAG, finalPromptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
+            committed = true;
+        } else {
+            clear();
+        }
+        if (carry.length) consumeCarry(cfg, carry);
+        return true;
+    } finally {
+        if (started.size) {
+            const ids = committed ? [...new Set(base.baseScenes.map(s => s.nodeId))] : [];
+            const keptSceneIds = ids.filter(id => !omitted.has(id));
+            const omittedSceneIds = ids.filter(id => omitted.has(id));
+            for (const { id, onCommit } of started.values()) {
+                if (!onCommit) continue;
+                const receipt = deepFreeze({
+                    requestId, retrievalId: base.retrievalId, committed,
+                    appendAccepted: committed && accepted.some(block => block.id === id),
+                    keptSceneIds, omittedSceneIds,
+                });
+                try { Promise.resolve(onCommit(receipt)).catch(() => {}); } catch {}
+            }
         }
     }
-
-    lastInjectionSnapshot = {
-        ...base.snapshot,
-        skip: !finalPromptText,
-        reused: cacheHit,
-        timing: cacheHit ? null : base.snapshot.timing,
-        prompt_chars: finalPromptText.length,
-        processorReports: procResult.reports,
-    };
-
-    if (!cacheHit && cacheKey && !dataFallbackNote) {
-        lastRetrievalCache = {
-            key: cacheKey,
-            skip: !base.baseHasContent,
-            snapshot: base.snapshot,
-            base,
-        };
-    }
-
-    const depth = normalizeDepth(cfg.depth);
-    clearLoreSenseInjection();
-    if (finalPromptText) {
-        pendingQuietPrompt = quietText === null ? null : { text: quietText, depth, chatId: chatIdAtStart };
-        setExtensionPrompt(PROMPT_TAG, finalPromptText, extension_prompt_types.IN_CHAT, depth, false, extension_prompt_roles.SYSTEM);
-    } else {
-        clear();
-    }
-    if (carry.length) consumeCarry(cfg, carry);
-    return true;
 }
 
 async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, sessionRecall, externalRecall, clear, cacheKey = '', signal, chatIdAtStart = '', wikiKey, wiki, memory, characterMetaMap = null, fastRecallBundle = null, carry, timer, turnCtx = null }) {
@@ -3319,6 +3359,7 @@ jQuery(async () => {
                 <div style="min-width:0;flex:1;">
                     <div><strong>${escHtml(item.label)}</strong> <code>${escHtml(item.id)}</code></div>
                     <div class="lorecodex-muted">${timeoutLabel} · 优先级 ${item.priority}${modeTag} · 最近：${escHtml(st)}</div>
+                    ${item.canOmitScenes ? `<label><input type="checkbox" class="lorecodex-proc-omit" data-proc-id="${escHtml(item.id)}" ${item.allowOmitScenes ? 'checked' : ''} /> 允许省略已处理原幕（仅自动检索）</label>` : ''}
                 </div>
                 <label class="lorecodex-switch" title="开启后向该处理器传入本轮允许注入的资料">
                     <input type="checkbox" class="lorecodex-proc-toggle" data-proc-id="${escHtml(item.id)}" ${item.enabled ? 'checked' : ''} />
@@ -3327,6 +3368,9 @@ jQuery(async () => {
                 </label>
             </div>`;
         }).join(''));
+        box.find('.lorecodex-proc-omit').on('change', function () {
+            resultProcessorRegistry.setOmissionAllowed(this.dataset.procId, this.checked);
+        });
         box.find('.lorecodex-proc-toggle').on('change', function () {
             const id = String(this.dataset.procId || '');
             const enabled = $(this).prop('checked');

@@ -1472,6 +1472,16 @@ export async function testStExtension() {
         ],
         worldbookEntries: [{ id: 'wb:1', title: '特市规矩', content: '入城须登记武器。' }],
       });
+      const onlyGuide = assembleUnifiedPrompt({
+        data: {
+          scenes: [{ node_id: 's', _lcSource: 'retrieved', text: 'SCENE_TEXT' }],
+          max_order: 5, profiles: [{ tag: 'A', text: 'PROFILE_TEXT' }], relations: ['RELATION_TEXT'],
+        },
+        omittedSceneIds: new Set(['s']),
+        processorSections: ['GUIDE_TEXT'],
+      });
+      assert.doesNotMatch(onlyGuide.text, /SCENE_TEXT/);
+      for (const part of ['PROFILE_TEXT', 'RELATION_TEXT', '防剧透进度锁定', 'GUIDE_TEXT']) assert.ok(onlyGuide.text.includes(part));
       const idxL1 = unified.text.indexOf('本局记忆 (L1');
       const idxL2Wiki = unified.text.indexOf('本卡 Wiki (L2');
       const idxL2Wb = unified.text.indexOf('世界书设定 (L2');
@@ -1503,7 +1513,7 @@ export async function testStExtension() {
 
 async function testResultProcessorIntegration({ lc, settings, interceptor, run }) {
   assert.strictEqual(globalThis.LoreCodex?.apiVersion, 1, 'globalThis.LoreCodex v1 must be installed');
-  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty', 'inheritOnQuiet']);
+  assert.deepEqual(globalThis.LoreCodex?.capabilities, ['append', 'runOnEmpty', 'inheritOnQuiet', 'omitScenes', 'receipt']);
   assert.strictEqual(typeof globalThis.LoreCodex.registerProcessor, 'function');
 
   // Reset clean synthetic state for processor integration checks.
@@ -1686,6 +1696,62 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   assert.ok(injected2.includes('表演建议 #2') && !injected2.includes('表演建议 #1'), 'reroll must not accumulate previous append');
   assert.ok(injected3.includes('表演建议 #3') && !injected3.includes('表演建议 #2'), 'second reroll must not accumulate previous append');
 
+  // #9: compare the actual prompt slot with per-request receipts.
+  const slot = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;
+  const receipts = [], permissions = [];
+  const offGuide = globalThis.LoreCodex.registerProcessor({
+    id: 'guide', canOmitScenes: true, inheritOnQuiet: false,
+    process(ctx) {
+      permissions.push([Object.isFrozen(ctx), ctx.canOmitScenes]);
+      return { append: 'GUIDE_A', omitSceneIds: ['0001', '0001', '0009', 'unknown'] };
+    },
+    onCommit(r) { receipts.push(r); throw Error('isolated callback'); },
+  });
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.deepEqual(permissions[0], [true, false]);
+  assert.ok(slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_A'));
+  settings.resultProcessors.guide = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.deepEqual(permissions[1], [true, true]);
+  assert.ok(!slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_A'));
+  assert.deepEqual(receipts[1].omittedSceneIds, ['0001']);
+  assert.deepEqual(receipts[1].keptSceneIds, []);
+  assert.ok(receipts[1].committed && receipts[1].appendAccepted && Object.isFrozen(receipts[1]) && Object.isFrozen(receipts[1].omittedSceneIds));
+  await interceptor([u2], 8192, () => {}, 'quiet');
+  assert.ok(slot().includes('苏璃望向星港灯火。') && !slot().includes('GUIDE_A'));
+  assert.equal(receipts.length, 2);
+  let revoke = false;
+  const other = [];
+  const offOther = globalThis.LoreCodex.registerProcessor({
+    id: 'other', canOmitScenes: true,
+    process() {
+      if (revoke) settings.resultProcessors.guide.allowOmitScenes = false;
+      return { append: revoke ? '  ' : 'GUIDE_B', omitSceneIds: ['0001', '0002'] };
+    },
+    onCommit: r => other.push(r),
+  });
+  settings.resultProcessors.other = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.match(slot(), /GUIDE_A[\s\S]*GUIDE_B/);
+  assert.deepEqual(other[0].omittedSceneIds, ['0001']);
+  assert.deepEqual(receipts.at(-1), other[0]);
+  await interceptor([u2], 8192, () => {}, 'quiet');
+  assert.ok(!slot().includes('苏璃望向星港灯火。') && slot().includes('GUIDE_B') && !slot().includes('GUIDE_A'));
+  revoke = true;
+  await interceptor([u2], 8192, () => {}, 'swipe');
+  assert.ok(slot().includes('苏璃望向星港灯火。'));
+  assert.deepEqual(other[1].keptSceneIds, ['0001']);
+  assert.ok(other[1].committed && !other[1].appendAccepted && receipts.at(-1).appendAccepted);
+  assert.equal(receipts.at(-1).retrievalId, t1.retrievalId);
+  revoke = false;
+  settings.resultProcessors.guide.allowOmitScenes = true;
+  const originalSearch = lc.searchResult;
+  lc.searchResult = () => {
+    const data = originalSearch();
+    data.scenes.push({ node_id: '0002', text: 'AUTO_TWO', order: 2 });
+    return data;
+  };
+
   // 4) Carry scene deduplication + blocked scene not exposed.
   globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', title: '手选观测塔', selected: true });
   globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0009', title: '手选第二幕', selected: true });
@@ -1695,14 +1761,33 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   await interceptor([u2], 8192, () => {}, 'normal');
   assert.strictEqual(lc.payloads.length, 1, 'carry must bypass previous cache');
   const tCarry = seenTurns[seenTurns.length - 1];
-  assert.deepEqual(tCarry.scenes.map((s) => [s.nodeId, s.source]), [['0001', 'carry'], ['0009', 'carry']]);
+  assert.deepEqual(tCarry.scenes.map((s) => [s.nodeId, s.source]), [['0001', 'carry'], ['0009', 'carry'], ['0002', 'retrieved']]);
+  assert.deepEqual(receipts.at(-1).keptSceneIds, ['0001', '0009']);
+  assert.deepEqual(receipts.at(-1).omittedSceneIds, ['0002']);
+  assert.ok(slot().includes('[node:0001]') && slot().includes('[node:0009]') && !slot().includes('AUTO_TWO'));
+  offOther();
+  offGuide();
+  const timeoutReceipts = [];
+  const offTimeout = globalThis.LoreCodex.registerProcessor({
+    id: 'timeout-guide', timeoutMs: 5, canOmitScenes: true,
+    process: () => new Promise(() => {}),
+    onCommit: r => timeoutReceipts.push(r),
+  });
+  settings.resultProcessors['timeout-guide'] = { enabled: true, allowOmitScenes: true };
+  await interceptor([u2], 8192, () => {}, 'normal');
+  assert.equal(timeoutReceipts.length, 1);
+  assert.ok(timeoutReceipts[0].committed && !timeoutReceipts[0].appendAccepted);
+  assert.ok(slot().includes('苏璃望向星港灯火。'));
+  offTimeout();
+  lc.searchResult = originalSearch;
 
   // 5) GENERATION_STOPPED aborts in-flight processor and prevents late injection.
   unregMain();
+  const cancelled = [];
   let releaseSlow;
   let slowAborted = false;
   const unregSlow = globalThis.LoreCodex.registerProcessor({
-    id: 'test-slow',
+    id: 'test-slow', onCommit: r => cancelled.push(r),
     timeoutMs: 3000,
     process(_ctx, signal) {
       return new Promise((resolve) => {
@@ -1722,13 +1807,16 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   await pending;
   assert.strictEqual(slowAborted, true, 'GENERATION_STOPPED must abort in-flight processor');
   assert.strictEqual(lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).length, 0, 'aborted turn must not inject');
+  assert.equal(cancelled.length, 1);
+  assert.ok(!cancelled[0].committed && !cancelled[0].appendAccepted);
+  assert.deepEqual(cancelled[0].keptSceneIds, []);
   unregSlow();
 
   // 5b) Stale older request finishing after a newer request must not overwrite newer prompt or cache.
   let releaseOlder;
   let raceCall = 0;
   const unregRace = globalThis.LoreCodex.registerProcessor({
-    id: 'test-race',
+    id: 'test-race', onCommit: r => cancelled.push(r),
     timeoutMs: 3000,
     process() {
       raceCall++;
@@ -1753,7 +1841,25 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   await oldReq;
   const latestAfterRace = lc.prompts.filter((p) => p.tag === 'lorecodex_context' && p.text).pop()?.text || '';
   assert.ok(latestAfterRace.includes('新轮正确结果') && !latestAfterRace.includes('旧轮迟到结果'), 'stale turn must never overwrite newer prompt');
+  assert.deepEqual(cancelled.map(r => r.committed), [false, false, true]);
+  assert.equal(new Set(cancelled.map(r => r.requestId)).size, 3);
   unregRace();
+
+  const originalChatId = lc.context.chatId;
+  const stale = [];
+  const offStale = globalThis.LoreCodex.registerProcessor({
+    id: 'chat-switch',
+    process() {
+      lc.context.chatId = 'switched-during-process';
+      return { append: 'STALE_CHAT' };
+    },
+    onCommit: r => stale.push(r),
+  });
+  await interceptor([uNew], 8192, () => {}, 'swipe');
+  lc.context.chatId = originalChatId;
+  offStale();
+  assert.deepEqual(stale.map(r => r.committed), [false]);
+  assert.ok(!slot()?.includes('STALE_CHAT'));
 
   // 5c) Low-cost mode must not load Wiki characters.
   let lowCostChars = null;
@@ -1862,7 +1968,6 @@ async function testResultProcessorIntegration({ lc, settings, interceptor, run }
   assert.ok(nonShareableInjected.includes('大厅落地钟停在三点'), 'runOnEmpty append must be included alongside base content');
 
   // #7: quiet inherits the Wiki and default append, even if both processors share text.
-  const slot = () => lc.prompts.findLast(p => p.tag === 'lorecodex_context')?.text;
   let privateCalls = 0;
   const unregisterPrivate = globalThis.LoreCodex.registerProcessor({
     id: 'normal-only', runOnEmpty: true, inheritOnQuiet: false,

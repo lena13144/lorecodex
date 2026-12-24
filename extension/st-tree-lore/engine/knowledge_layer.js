@@ -310,6 +310,7 @@ export function assembleUnifiedPrompt({
     wikiPages = [],
     worldbookEntries = [],
     processorSections = [],
+    omittedSceneIds = null,
     maxPromptChars = 0,
     escapeClosingXmlTag = defaultEscapeClosingTag,
 } = {}) {
@@ -373,8 +374,13 @@ export function assembleUnifiedPrompt({
         ).join('\n\n')
         : '';
 
-    const sceneBlock = scenes.length
-        ? '\n\n' + scenes.map((s, i) => {
+    // Keep the original evidence gate for profiles, relations and progress even if all scenes are omitted.
+    const visibleScenes = omittedSceneIds?.size ? scenes.filter(s => {
+        const id = typeof s.nodeId === 'string' ? s.nodeId : s.node_id;
+        return s._lcSource !== 'retrieved' || typeof id !== 'string' || !omittedSceneIds.has(id.trim());
+    }) : scenes;
+    const sceneBlock = visibleScenes.length
+        ? '\n\n' + visibleScenes.map((s, i) => {
             const povNote = (cfg.pov && s.present === false) ? ` | 注：${cfg.pov}当时不在场，仅作背景或转述记忆` : '';
             const cat = s.category ? ` (${s.category})` : '';
             const st = s.title ? ` | ${s.title}` : '';

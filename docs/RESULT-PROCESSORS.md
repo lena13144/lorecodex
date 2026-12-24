@@ -13,7 +13,7 @@ LoreCodex 仅在 `globalThis.LoreCodex` 暴露以下冻结只读入口（绝不�
 ```ts
 interface LoreCodexV1 {
   readonly apiVersion: 1
-  readonly capabilities: readonly ('append' | 'runOnEmpty' | 'inheritOnQuiet')[]
+  readonly capabilities: readonly ('append' | 'runOnEmpty' | 'inheritOnQuiet' | 'omitScenes' | 'receipt')[]
   registerProcessor(spec: Processor): () => void
 }
 
@@ -22,13 +22,30 @@ interface Processor {
   label?: string                   // 面板展示名称
   priority?: number                // 默认 100，数字越小越先运行；同值按注册顺序
   timeoutMs?: number               // 默认 0（不限时，等待回调完成或被 AbortSignal 取消）；如需自限可传正毫秒数
-  inheritOnQuiet?: boolean         // 默认 true。false 仅排除本处理器追加的段落
+  inheritOnQuiet?: boolean         // 默认 true。false 时静默回放同时排除本处理器的追加和省略
+  canOmitScenes?: boolean          // 默认 false，声明支持申请省略原幕
+  onCommit?(receipt: Readonly<Receipt>): void
   runOnEmpty?: boolean             // 默认 false；设为 true 时允许在正常检索零命中（非异常/quiet/关闭）时运行
   process(ctx: Readonly<Turn>, signal: AbortSignal):
-    void | { append: string } | Promise<void | { append: string }>
+    void | Result | Promise<void | Result>
+}
+
+interface Result {
+  append: string
+  omitSceneIds?: string[]
+}
+
+interface Receipt {
+  requestId: string
+  retrievalId: string
+  committed: boolean
+  appendAccepted: boolean
+  keptSceneIds: readonly string[]
+  omittedSceneIds: readonly string[]
 }
 
 interface Turn {
+  readonly canOmitScenes: boolean   // 仅表示本处理器调用时的有效权限
   apiVersion: 1
   requestId: string                // 每次生成新建，含命中缓存的重生成
   retrievalId: string              // 新检索新建，复用同一基础结果时保持
@@ -120,6 +137,24 @@ node examples/result_processor_offline_demo.mjs
 
 ## 3. 授权、隐私与数据边界
 
+### 可选的原幕省略与采纳回执
+
+通过 `capabilities.includes('omitScenes')` 和 `capabilities.includes('receipt')` 分别检测支持情况。原幕默认完整注入。处理器需声明 `canOmitScenes: true`，用户还需在「第三方处理器」中为该处理器勾选「允许省略已处理原幕」。该授权按处理器 ID 单独保存，默认关闭。处理器可以根据 `ctx.canOmitScenes` 提前跳过辅助模型调用，LC 在提交前再次检查授权。
+
+仅在清洗后的 `append` 非空且被采纳时，LC 才接受该处理器的 `omitSceneIds`。请仅提交指导确实覆盖的 `ctx.scenes` 中的 `retrieved` 原幕 ID。手选幕、未知 ID、重复 ID 均不产生额外省略。多个处理器看到同一份完整资料，追加按原顺序独立采纳，省略 ID 取并集。静默回放仅合并允许继承的处理器，两种结果均不写入基础缓存。
+
+每次进入 `process` 后，已注册的 `onCommit` 会收到一次深冻结的终态回执。回调同步调用，LC 不等待其返回的 Promise。回执描述正文提示词槽位的写入结果，不能证明模型已经收到请求。Quiet 不重复发回执。
+
+| 情况 | committed | appendAccepted | 原幕 ID 列表 |
+| --- | --- | --- | --- |
+| 正文已写入且本处理器追加被采纳 | true | true | 本轮全局保留和省略结果 |
+| 本处理器超时、失败或返回空值，正文仍写入 | true | false | 本轮全局保留和省略结果 |
+| 整轮取消、切换聊天、被新请求取代或没有正文可写入 | false | false | 两个空数组 |
+
+列表仅包含本轮可共享的原幕 ID。使用 `requestId` 关联请求，用 `appendAccepted` 判断自身输出是否被采纳。其他处理器可能独立申请省略同一幕。
+
+### 资料范围
+
 - **默认启用、可随时关闭**：注册的处理器默认启用（零配置即用），用户可随时在 **LoreCodex → 第三方处理器** 中手动停用（停用时立即中止在途调用并丢弃未提交输出）。设置中仅持久化开关状态，回调函数只在内存中保存。
 - **非安全沙箱说明**：同一浏览器页面中的酒馆扩展共享 JS 运行环境，授权开关只控制 LoreCodex 是否主动传参，不能视为安全沙箱。
 - **白名单深冻结快照**：`ctx` 仅包含上述白名单字段并经 `deepFreeze` 冻结，绝不传入 `cfg`、API Key、原始缓存键、整个 `chat`、`swipes`、隐藏推理、系统提示、请求头、原始响应或完整 `promptText`。
@@ -130,7 +165,7 @@ node examples/result_processor_offline_demo.mjs
 
 ## 4. 执行预算、缓存与降级规则
 
-- **静默生成**：`generateQuietPrompt()` 默认复用最近一轮的 LC 提示词，不重新检索或运行处理器。注册时设置 `inheritOnQuiet: false` 可让本处理器的 `append` 只参与正文生成。LC 原有资料和其他处理器的默认追加段仍会保留。该选项可与 `runOnEmpty: true` 同时使用。旧版会忽略未知字段，依赖此行为时请先检查 `globalThis.LoreCodex?.capabilities?.includes('inheritOnQuiet')`。
+- **静默生成**：`generateQuietPrompt()` 默认复用最近一轮的 LC 提示词，不重新检索或运行处理器。注册时设置 `inheritOnQuiet: false` 可让本处理器的 `append` 和对应的省略申请只参与正文生成。其他处理器的默认追加段与获准的省略仍会保留。该选项可与 `runOnEmpty: true` 同时使用。旧版会忽略未知字段，依赖此行为时请先检查 `globalThis.LoreCodex?.capabilities?.includes('inheritOnQuiet')`。
 - **调用范围**：默认仅在 LoreCodex 主检索产出可共享场景或人物资料时运行。若处理器显式声明 `runOnEmpty: true` 且已授权，则允许在以下三种正常无原幕/无人物（`ctx.emptyHit === true`）场景下运行并单次注入独立参考段（若无返回则照常保留原有内容或清空槽位）：
   1. 正常检索完全零命中（非异常、非兜底）；
   2. 正常检索仅命中世界书/大纲等非共享内容、没有可共享原幕与人物（保留世界书原有注入，不暴露世界书正文）；
@@ -150,7 +185,7 @@ node examples/result_processor_offline_demo.mjs
 
 ## 5. 明确不支持的路径（v1）
 
-- 全量替换或任意改写原著场景/人物原文。
+- 直接改写原幕、人物原文或省略手选原幕。
 - 读取整本人物图鉴、整座书库或未经本轮授权的章节/小节。
 - 写回本局记忆、角色 Wiki、图鉴或世界书。
 - 在 `quiet`、检索请求异常或 LoreCodex 关闭时接管注入。
