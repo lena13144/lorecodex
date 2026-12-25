@@ -111,8 +111,11 @@ const defaultSettings = {
     loreSenseEnabled: false,
     autoQueueMissingCanon: 'off',
     loreSenseMode: 'auto',
-    loreSenseMaxChars: 16000,
+    loreSenseMaxChars: 0,
     loreSenseMaxEntries: 0,
+    loreSenseTimeoutMs: 0,
+    loreSenseThreshold: 0.55,
+    loreSenseCrossfire: true,
     resultProcessors: {},
 };
 
@@ -1924,8 +1927,10 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
 }
 
 const LORESENSE_DEFAULT_DEPTH = 3;
-const LORESENSE_DEFAULT_MAX_CHARS = 16000;
+const LORESENSE_DEFAULT_MAX_CHARS = 0;
 const LORESENSE_DEFAULT_MAX_ENTRIES = 0;
+const LORESENSE_DEFAULT_TIMEOUT_MS = 0;
+const LORESENSE_DEFAULT_THRESHOLD = 0.55;
 const LORESENSE_DEFAULT_VIBE_FLOOR = 0.25;
 
 function normalizeNonNegInt(val, fallback) {
@@ -1933,6 +1938,13 @@ function normalizeNonNegInt(val, fallback) {
     const n = Number(val);
     if (!Number.isFinite(n) || n < 0) return fallback;
     return Math.floor(n);
+}
+
+function normalizeLoreSenseThreshold(val, fallback = LORESENSE_DEFAULT_THRESHOLD) {
+    if (val === '' || val === null || val === undefined) return fallback;
+    const n = Number(val);
+    if (!Number.isFinite(n) || n < 0 || n > 1) return fallback;
+    return Number(n.toFixed(2));
 }
 const LORESENSE_SOURCE_LABELS = {
     keyword: '关键词',
@@ -2191,9 +2203,12 @@ async function runLoreSenseWorldbook(chat, type, signal, { wiki = null, maxOrder
                 mode: wikiOnlyLocal ? 'local' : (cfg.loreSenseMode || 'auto'),
                 decisionV2: true,
                 singleQuestion: 'graded',
-                decisionThreshold: 0.50,
+                decisionThreshold: normalizeLoreSenseThreshold(cfg.loreSenseThreshold, LORESENSE_DEFAULT_THRESHOLD),
+                crossfire: cfg.loreSenseCrossfire !== false,
+                compactSkill: true,
                 aliases,
                 vibeFloor: LORESENSE_DEFAULT_VIBE_FLOOR,
+                timeoutMs: normalizeNonNegInt(cfg.loreSenseTimeoutMs, LORESENSE_DEFAULT_TIMEOUT_MS),
                 bypassCache: cfg.reuseOnReroll === false,
                 decisionBase: cfg.decisionBase || '',
                 decisionKeys: cfg.decisionKeys || '',
@@ -2588,6 +2603,8 @@ jQuery(async () => {
         $('#lorecodex_loresense_mode').val(validLsModes.has(cfg.loreSenseMode) ? cfg.loreSenseMode : 'auto');
         $('#lorecodex_loresense_max_chars').val(normalizeNonNegInt(cfg.loreSenseMaxChars, LORESENSE_DEFAULT_MAX_CHARS));
         $('#lorecodex_loresense_max_entries').val(normalizeNonNegInt(cfg.loreSenseMaxEntries, LORESENSE_DEFAULT_MAX_ENTRIES));
+        $('#lorecodex_loresense_threshold').val(normalizeLoreSenseThreshold(cfg.loreSenseThreshold, LORESENSE_DEFAULT_THRESHOLD));
+        $('#lorecodex_loresense_crossfire').prop('checked', cfg.loreSenseCrossfire !== false);
         $('#lorecodex_corpus').val(cfg.corpus || '');
         const needsApi = !String(cfg.chatBase || '').trim() || (isUsingLocalEngine(cfg) && !String(cfg.chatKey || '').trim());
         $('#lorecodex_api_banner').toggle(needsApi);
@@ -3089,7 +3106,15 @@ jQuery(async () => {
                                         <span>条数上限</span>
                                         <input id="lorecodex_loresense_max_entries" type="number" min="0" step="1" class="text_pole" placeholder="0=不限" />
                                     </label>
+                                    <label class="lorecodex-ls-limit-field" title="决策模型语义触发阈值（0~1，搭配同场交火推荐 0.55~0.60）">
+                                        <span>触发阈值</span>
+                                        <input id="lorecodex_loresense_threshold" type="number" min="0" max="1" step="0.05" class="text_pole" placeholder="0.55" />
+                                    </label>
                                 </div>
+                                <label class="lorecodex-row" style="gap:6px;align-items:center;margin-top:4px;cursor:pointer;" title="条目超过单批（16条）时，将初筛高分候选汇合进同一批再打一次分，显著减少误触">
+                                    <input id="lorecodex_loresense_crossfire" type="checkbox" ${cfg.loreSenseCrossfire !== false ? 'checked' : ''} />
+                                    <span>二阶段同场交火精筛</span>
+                                </label>
                                 <div class="lorecodex-muted">每轮上限填 0 表示不限。</div>
                             </details>
                         </div>
@@ -3443,6 +3468,20 @@ jQuery(async () => {
         cfg.loreSenseMaxEntries = next;
         $(this).val(next);
         saveSettingsDebounced();
+    });
+
+    $('#lorecodex_loresense_threshold').on('change', function () {
+        const next = normalizeLoreSenseThreshold($(this).val(), LORESENSE_DEFAULT_THRESHOLD);
+        cfg.loreSenseThreshold = next;
+        $(this).val(next);
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+    });
+
+    $('#lorecodex_loresense_crossfire').on('change', function () {
+        cfg.loreSenseCrossfire = Boolean($(this).prop('checked'));
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
     });
 
     let loreSenseSkillAbort = null;

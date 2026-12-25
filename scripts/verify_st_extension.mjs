@@ -1125,9 +1125,152 @@ export async function testStExtension() {
       const tinyCap = lc.prompts.find((p) => p.tag === 'lorecodex_context' && p.text);
       assert(!tinyCap || !tinyCap.text.includes('霜鸣刃'), 'tiny loreSenseMaxChars must skip entries exceeding char ceiling without truncating');
       lc.worldbooks.demo_wb = prevDemoWb;
-      settings.loreSenseMaxChars = 16000;
+      settings.loreSenseMaxChars = 0;
       settings.loreSenseMaxEntries = 0;
       settings.loreSenseEnabled = false;
+
+      // Default injector maxTotalChars=0 (unlimited) and default timeoutMs=0 (unlimited) must NOT impose 16k/8s caps.
+      {
+        const { packWorldbookEntries } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'injector.js')).href);
+        const hugeEntry = { id: 'huge', uid: 'huge', title: '长设定', content: '设'.repeat(25000), order: 100 };
+        const defaultPacked = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }] });
+        assert.strictEqual(defaultPacked.injectedEntries.length, 1, 'default packWorldbookEntries must not silently drop >16k entries');
+        assert.strictEqual(defaultPacked.totalChars, 25000, 'default packWorldbookEntries must preserve full >16k entry');
+        const explicitCapped = packWorldbookEntries({ selected: [{ id: 'huge', title: '长设定', entry: hugeEntry, score: 0.9 }], maxTotalChars: 20000 });
+        assert.strictEqual(explicitCapped.overflowedEntries.length, 1, 'explicit positive maxTotalChars must still be honored');
+
+        let observedSignalAborted = null;
+        const origSetTimeout = globalThis.setTimeout;
+        const scheduledDelays = [];
+        globalThis.setTimeout = (fn, ms, ...rest) => {
+          scheduledDelays.push(ms);
+          return origSetTimeout(fn, ms, ...rest);
+        };
+        try {
+          await runSemanticWorldbookSearch({
+            entries: [{ id: 't0', uid: 't0', title: '无超时测试', keys: ['测试'], content: '内容' }],
+            chatMessages: [userMsg('测试一下')],
+            config: {
+              mode: 'decision',
+              decisionBase: 'https://example.invalid/v1/systemone',
+              decisionKeys: 'dummy-key',
+              decisionModel: 'subq-test',
+              decisionV2: true,
+              singleQuestion: 'graded',
+              timeoutMs: 0,
+              bypassCache: true,
+            },
+            fetchImpl: async (_url, opts) => {
+              observedSignalAborted = opts?.signal?.aborted ?? null;
+              return { ok: true, status: 200, json: async () => ({ answers: { v_0: { score: 3 } } }) };
+            },
+          });
+        } finally {
+          globalThis.setTimeout = origSetTimeout;
+        }
+        assert.strictEqual(observedSignalAborted, false, 'timeoutMs=0 decision fetch must stay un-aborted');
+        assert(!scheduledDelays.includes(8000), 'timeoutMs=0 must not schedule an 8000ms fallback timer');
+      }
+
+      // 12b) Compact Skill scan card (description + entities only) & two-stage crossfire rescoring across batches.
+      {
+        const v2Entry = {
+          id: 'v2_char',
+          uid: 'v2_char',
+          title: '夏安',
+          keys: ['夏安'],
+          content: '很长的人物正文',
+          skillMeta: {
+            version: 2,
+            knowledgeType: 'character',
+            description: '喜欢摄影并随身携带相机的温和少女。',
+            triggerWhen: '当提及夏安时触发。',
+            entities: ['夏安', 'M200'],
+            implicitTriggers: ['喜欢拍照的姑娘'],
+            excludeWhen: ['纯战斗指令'],
+          },
+        };
+        const compactCard = buildScanCardText(v2Entry, { compactSkill: true });
+        assert(compactCard.includes('摘要:喜欢摄影并随身携带相机的温和少女。'), 'compactSkill must keep description');
+        assert(compactCard.includes('实体:夏安、M200'), 'compactSkill must keep entities');
+        assert(!compactCard.includes('触发时机:') && !compactCard.includes('隐含线索:') && !compactCard.includes('反例:'), 'compactSkill must omit triggerWhen/implicitTriggers/excludeWhen');
+
+        // Build 20 entries (>16 single batch -> 2 batches) to verify Stage-2 crossfire suppresses batch-isolated impostor.
+        const multiEntries = Array.from({ length: 20 }, (_, i) => ({
+          id: `e${i}`,
+          uid: `e${i}`,
+          title: i === 1 ? '真目标' : i === 18 ? '孤批伪正例' : `路人${i}`,
+          keys: [`设定词${i}`],
+          content: `设定正文 ${i}`,
+          skillMeta: { version: 2, description: `概述 ${i}`, entities: [`实体${i}`], triggerWhen: '旧触发', excludeWhen: ['旧反例'] },
+        }));
+        const seenPayloads = [];
+        const cfRes = await runSemanticWorldbookSearch({
+          entries: multiEntries,
+          chatMessages: [userMsg('找真目标')],
+          config: {
+            mode: 'decision',
+            decisionBase: 'https://example.invalid/v1/systemone',
+            decisionKeys: 'dummy-key',
+            decisionModel: 'subq-test',
+            decisionV2: true,
+            singleQuestion: 'graded',
+            decisionThreshold: 0.55,
+            crossfire: true,
+            compactSkill: true,
+            bypassCache: true,
+          },
+          fetchImpl: async (_url, init) => {
+            const body = JSON.parse(init.body);
+            seenPayloads.push(body);
+            const state = String(body.state || '');
+            assert(!state.includes('触发时机:') && !state.includes('反例:'), 'univr2_graded compactSkill must not send triggerWhen/excludeWhen');
+            const answers = {};
+            const qs = Object.keys(body.questions || {});
+            const isStage2 = qs.length === 2;
+            for (const qk of qs) {
+              const idx = Number(qk.slice(2));
+              const line = state.split('\n').find((l) => l.startsWith(`[E${idx}]`)) || '';
+              if (line.includes('id=e1)')) answers[qk] = { score: isStage2 ? 2.7 : 2.55 }; // 0.90 / 0.85
+              else if (line.includes('id=e18)')) answers[qk] = { score: isStage2 ? 0.9 : 1.86 }; // Stage1 0.62 -> Stage2 0.30!
+              else answers[qk] = { score: 0.3 }; // 0.10
+            }
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+          },
+        });
+        assert.strictEqual(seenPayloads.length, 3, '20 entries must run 2 Stage-1 batches + 1 Stage-2 crossfire batch');
+        assert.strictEqual(cfRes.trace.crossfireRan, true, 'trace must record crossfireRan=true');
+        assert.strictEqual(cfRes.trace.crossfirePoolSize, 2, 'trace must record crossfirePoolSize=2');
+        assert.deepStrictEqual(cfRes.selected.map((c) => c.id), ['e1'], 'Stage-2 crossfire must suppress batch-isolated impostor e18 and keep true target e1');
+        assert.strictEqual(cfRes.selected[0].stage1Score, 0.85, 'selected entry must preserve stage1Score');
+
+        // Single-batch (<=16 entries) must skip Stage-2 automatically
+        let singleBatchCalls = 0;
+        const sbRes = await runSemanticWorldbookSearch({
+          entries: multiEntries.slice(0, 4),
+          chatMessages: [userMsg('找真目标')],
+          config: {
+            mode: 'decision',
+            decisionBase: 'https://example.invalid/v1/systemone',
+            decisionKeys: 'dummy-key',
+            decisionModel: 'subq-test',
+            decisionV2: true,
+            singleQuestion: 'graded',
+            decisionThreshold: 0.55,
+            crossfire: true,
+            bypassCache: true,
+          },
+          fetchImpl: async (_url, init) => {
+            singleBatchCalls++;
+            const body = JSON.parse(init.body);
+            const answers = {};
+            for (const qk of Object.keys(body.questions || {})) answers[qk] = { score: 2.4 };
+            return { ok: true, status: 200, json: async () => ({ answers }) };
+          },
+        });
+        assert.strictEqual(singleBatchCalls, 1, 'single-batch catalog must skip Stage-2 crossfire');
+        assert.strictEqual(sbRes.trace.crossfireRan, false, 'single-batch trace must report crossfireRan=false');
+      }
 
       // 13) Spoiler-gate tri-state handoff: null -> undefined (follow corpus default), 0 -> 0 (explicit off), positive -> number.
       settings.maxOrder = null;

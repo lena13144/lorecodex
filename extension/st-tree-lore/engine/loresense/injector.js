@@ -3,8 +3,8 @@
  *
  * Hard rules:
  * 1. NEVER truncate any individual worldbook entry's body text.
- * 2. No artificial small entry count cap; pack whole entries up to a generous safety ceiling
- *    (default 16,000 chars; 0 = unlimited).
+ * 2. No artificial small entry count cap or silent char ceiling; pack whole entries
+ *    (default maxTotalChars = 0 = unlimited; optional positive ceiling honored verbatim).
  * 3. Default injection at Depth 3 (IN_CHAT) to protect main LLM Prompt Cache (KV Cache).
  */
 
@@ -14,7 +14,7 @@
 export function packWorldbookEntries({
     pinned = [],
     selected = [],
-    maxTotalChars = 16000,
+    maxTotalChars = 0,
     maxEntries = 0,
     includeConstantInInjection = false,
 } = {}) {

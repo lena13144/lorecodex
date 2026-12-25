@@ -7,7 +7,7 @@ import { fetchWithStCorsProxyFallback, isPayloadLimitMessage, isSplittableLimitE
  *    EVERY active green-dot entry is evaluated semantically. Keywords act as boost & explicit floor, never gatekeeper.
  * 2. Never truncate individual entry bodies; no artificial small entry count cap.
  * 3. Decision / Rerank / Chat full-catalog gating + zero-dependency local fallback (keyword / sticky / 2-hop / BM25F).
- * 4. Hard timeout circuit breaker (default 8000ms) -> ordered fallback; 0ms Swipe cache.
+ * 4. Optional timeout circuit breaker (default 0 = unlimited; positive ms honored verbatim) -> ordered fallback; 0ms Swipe cache.
  */
 
 import { requestSceneRerank, retrievalFailureReason } from '../retrieval.js';
@@ -142,7 +142,7 @@ async function runWithAutoSplit(items, runSingleBatch, signal = null, depth = 0,
         throw err;
     }
 }
-const DEFAULT_TIMEOUT_MS = 8000;
+const DEFAULT_TIMEOUT_MS = 0;
 const DEFAULT_SWIPE_CACHE_TTL_MS = 120000;
 const MAX_SWIPE_CACHE_ENTRIES = 32;
 const DEFAULT_VIBE_FLOOR = 0.25;
@@ -162,6 +162,7 @@ const DECISION_NEED_CRITERIA = {
 export const RETRIEVAL_REVISION = 'UnivR2';
 const DEFAULT_V2_GRADED_BATCH_SIZE = 16;
 const DEFAULT_V2_GRADED_THRESHOLD = 0.50;
+const DEFAULT_CROSSFIRE_FLOOR = 0.40;
 
 const UNIV_R2_RULES =
     '为下一轮正文续写评估每条候选世界书的「实用价值」。原则：宁可给真正会用到设定依据的条目足够分数，也不要把在场或被牵动的核心对象漏掉。\n' +
@@ -669,7 +670,10 @@ export async function runSemanticWorldbookSearch({
     const sceneNote = String(context.sceneNote || '');
     const aliases = config.aliases || context.aliases || {};
     const lim = config.retrievalLimits && typeof config.retrievalLimits === 'object' ? config.retrievalLimits : {};
-    const timeoutMs = Math.max(200, Number(config.timeoutMs) || DEFAULT_TIMEOUT_MS);
+    const rawTimeout = config.timeoutMs;
+    const timeoutMs = rawTimeout === undefined || rawTimeout === null || rawTimeout === ''
+        ? DEFAULT_TIMEOUT_MS
+        : (Number.isFinite(Number(rawTimeout)) && Number(rawTimeout) > 0 ? Math.floor(Number(rawTimeout)) : 0);
     const resolveUnitThreshold = (val, fallback) => {
         if (val === '' || val === null || val === undefined) return fallback;
         const n = Number(val);
@@ -764,6 +768,9 @@ export async function runSemanticWorldbookSearch({
         config.decisionV2 === true, config.singleQuestion || '',
         config.vibeFloor ?? '',
         config.decisionThreshold ?? '',
+        config.crossfire !== false,
+        config.compactSkill !== false,
+        config.crossfireFloor ?? '',
         Number(config.scanDepth) || DEFAULT_SCAN_DEPTH,
         config.maxHops ?? '',
         config.enableLinkExpansion !== false,
@@ -933,6 +940,9 @@ export async function runSemanticWorldbookSearch({
     // Stage 3: share the relevance gate across all semantic tiers.
     let evaluated = Array.from(candidateMap.values());
     const dropped = [];
+    let crossfireRan = false;
+    let crossfirePoolSize = 0;
+    let crossfireMs = 0;
 
     while (modeUsed !== 'local' && evaluated.length > 0) {
         const decisionCfg = {
@@ -963,18 +973,20 @@ export async function runSemanticWorldbookSearch({
             ? (useV2 ? (graded && single ? 'univr2_graded' : single ? 'v2_single' : 'v2_multi') : (isChatDecision ? 'decision_chat_fallback' : 'classic_3q'))
             : tier;
         const singleThreshold = resolveUnitThreshold(config.decisionThreshold, DEFAULT_V2_GRADED_THRESHOLD);
+        const useCompactSkill = useV2 && graded && single && config.compactSkill !== false;
+        const enableCrossfire = useV2 && graded && single && config.crossfire !== false;
+        const crossfireFloor = resolveUnitThreshold(config.crossfireFloor, DEFAULT_CROSSFIRE_FLOOR);
         // Batch size driven by decisionBatchSize; graded single-question defaults to 16 entries/batch when unset
         const batchEntryCap = Number.isFinite(decisionMaxQuestions)
             ? Math.max(1, Math.floor(decisionMaxQuestions / (single ? 1 : 3)))
             : (graded && single ? DEFAULT_V2_GRADED_BATCH_SIZE : Infinity);
-        const batches = [];
-        if (!Number.isFinite(batchEntryCap) || evaluated.length <= batchEntryCap) {
-            batches.push(evaluated);
-        } else {
-            for (let i = 0; i < evaluated.length; i += batchEntryCap) {
-                batches.push(evaluated.slice(i, i + batchEntryCap));
-            }
-        }
+        const sliceIntoBatches = (list) => {
+            if (!Number.isFinite(batchEntryCap) || list.length <= batchEntryCap) return list.length ? [list] : [];
+            const out = [];
+            for (let i = 0; i < list.length; i += batchEntryCap) out.push(list.slice(i, i + batchEntryCap));
+            return out;
+        };
+        const batches = sliceIntoBatches(evaluated);
 
         const droppedBeforeDecision = dropped.length;
         // Per-round AbortController cancels all in-flight/queued batches immediately on fallback.
@@ -986,15 +998,15 @@ export async function runSemanticWorldbookSearch({
         }
         const batchConcurrency = Math.max(1, Math.floor(Number(config.maxConcurrency) || DEFAULT_HTTP_CONCURRENCY));
         const pooledFetch = createPooledFetch(fetchImpl, batchConcurrency, roundCtrl.signal);
-        try {
-            const nestedResponses = new Array(batches.length);
-            let nextBatchIdx = 0;
-            const runBatchWorker = async () => {
+        const runBatchList = async (batchList) => {
+            const nested = new Array(batchList.length);
+            let nextIdx = 0;
+            const worker = async () => {
                 while (!roundCtrl.signal.aborted) {
-                    const idx = nextBatchIdx++;
-                    if (idx >= batches.length) break;
-                    nestedResponses[idx] = await runWithAutoSplit(
-                        batches[idx],
+                    const idx = nextIdx++;
+                    if (idx >= batchList.length) break;
+                    nested[idx] = await runWithAutoSplit(
+                        batchList[idx],
                         async (subBatch) => {
                             if (tier === 'rerank') {
                                 const docs = subBatch.map(c => buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars }));
@@ -1017,7 +1029,7 @@ export async function runSemanticWorldbookSearch({
                                 ];
                             const qs = {};
                             subBatch.forEach((c, i) => {
-                                const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars });
+                                const card = buildScanCardText(c.entry, { charName, userName, maxChars: scanCardMaxChars, compactSkill: useCompactSkill });
                                 const prov = c.provenance ? ` | [${c.provenance}]` : '';
                                 lines.push(`[E${i}] (id=${c.id}) ${card}${prov}`);
                                 if (useV2) return addV2Questions(qs, i, single, graded, c.title);
@@ -1050,9 +1062,42 @@ export async function runSemanticWorldbookSearch({
                     );
                 }
             };
-            await Promise.all(Array.from({ length: Math.min(batchConcurrency, batches.length) }, runBatchWorker));
-            const batchResponses = nestedResponses.flat();
+            await Promise.all(Array.from({ length: Math.min(batchConcurrency, batchList.length) }, worker));
+            return nested.flat();
+        };
+        try {
+            const batchResponses = await runBatchList(batches);
             if (signal?.aborted) throw signal.reason || new Error('Aborted');
+
+            // Stage 3b: Two-stage cross-batch crossfire rescoring (eliminates isolated-batch false-positive inflation).
+            const crossfireScoreMap = new Map();
+            if (enableCrossfire && batches.length > 1) {
+                const s1Candidates = [];
+                for (const { batch, parsed } of batchResponses) {
+                    if (!parsed) throw new Error('Decision 响应格式无法解析');
+                    batch.forEach((c, i) => {
+                        const act = parsed[i]?.vibe ?? 0;
+                        if (act >= crossfireFloor) s1Candidates.push({ c, act });
+                    });
+                }
+                if (s1Candidates.length > 1) {
+                    s1Candidates.sort((a, b) => b.act - a.act);
+                    const pool = s1Candidates.map((x) => x.c);
+                    crossfirePoolSize = pool.length;
+                    const cfT0 = Date.now();
+                    onProgress?.({ stage: 'engine', ms: cfT0 - t0, summary: '世界书精筛 · 同场交火' });
+                    const cfResponses = await runBatchList(sliceIntoBatches(pool));
+                    if (signal?.aborted) throw signal.reason || new Error('Aborted');
+                    for (const { batch, parsed } of cfResponses) {
+                        if (!parsed) throw new Error('Decision 二阶段响应格式无法解析');
+                        batch.forEach((c, i) => {
+                            crossfireScoreMap.set(c.id, parsed[i].vibe);
+                        });
+                    }
+                    crossfireRan = true;
+                    crossfireMs = Date.now() - cfT0;
+                }
+            }
 
             const kept = [];
             for (const { batch, parsed } of batchResponses) {
@@ -1061,12 +1106,14 @@ export async function runSemanticWorldbookSearch({
                     const d = parsed[i];
                     if (useV2) {
                         // The v slot carries semantic activation in V2, never a mood veto.
-                        const activation = d.vibe;
+                        const stage1Act = d.vibe;
+                        const activation = crossfireScoreMap.has(c.id) ? crossfireScoreMap.get(c.id) : stage1Act;
                         if (single) {
                             c.score = Number(activation.toFixed(3));
+                            if (crossfireScoreMap.has(c.id)) c.stage1Score = Number(stage1Act.toFixed(3));
                             c.scores = { activation: c.score, trigger: c.score };
                             const pass = c.isSticky || activation >= singleThreshold;
-                            c.reason = c.isSticky ? '延续条目' : pass ? '语义触发' : `触发分未过阈值 (${activation.toFixed(2)} < ${singleThreshold.toFixed(2)})`;
+                            c.reason = c.isSticky ? '延续条目' : pass ? (crossfireScoreMap.has(c.id) ? '同场交火确认' : '语义触发') : `触发分未过阈值 (${activation.toFixed(2)} < ${singleThreshold.toFixed(2)})`;
                             (pass ? kept : dropped).push(c);
                             return;
                         }
@@ -1257,6 +1304,9 @@ export async function runSemanticWorldbookSearch({
             skippedExternalCount,
             excludedCount: excludedIds.size,
             fallbackNote,
+            crossfireRan,
+            crossfirePoolSize,
+            crossfireMs,
             query: queryBundle,
         },
     };

@@ -618,7 +618,7 @@ export function resolveOptionalLimit(val, fallback) {
     return Number.isFinite(n) && n > 0 ? Math.floor(n) : fallback;
 }
 
-export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 30000, fetchImpl = fetch } = {}) {
+export async function requestSceneRerank(query, documents, rerankCfg = {}, { signal = null, timeoutMs = 0, fetchImpl = fetch } = {}) {
     const q = String(query || '').trim();
     const docCap = resolveOptionalLimit(rerankCfg?.retrievalLimits?.rerankDocMaxChars ?? rerankCfg?.rerankDocMaxChars, 2000);
     const docs = Array.isArray(documents)
@@ -660,7 +660,8 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
     const onAbort = () => controller.abort();
     if (signal?.aborted) throw new Error('检索请求已中止');
     signal?.addEventListener?.('abort', onAbort, { once: true });
-    const timer = setTimeout(() => controller.abort(), Math.max(200, Number(timeoutMs) || 30000));
+    const effTimeoutMs = Number.isFinite(Number(timeoutMs)) && Number(timeoutMs) > 0 ? Math.floor(Number(timeoutMs)) : 0;
+    const timer = effTimeoutMs > 0 ? setTimeout(() => controller.abort(), effTimeoutMs) : null;
     try {
         const res = await fetchWithStCorsProxyFallback(fetchImpl, endpoint, {
             method: 'POST',
@@ -702,7 +703,7 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
         }
         return out;
     } finally {
-        clearTimeout(timer);
+        if (timer !== null) clearTimeout(timer);
         signal?.removeEventListener?.('abort', onAbort);
     }
 }
