@@ -29,7 +29,7 @@ export function openCommandPalette() {
     items.push({
       kind: '书库',
       label: `切换到书库：${c.name} (${Number(c.stats?.arcs) || 0}卷)`,
-      run: () => actions.switchCorpus?.(c.id),
+      run: () => actions.switchCorpus?.(c.id, { notifyParent: true }),
     });
   }
   for (const a of state.index?.arcs || []) {
@@ -220,10 +220,13 @@ export async function openWorkshopModal() {
               }
             }
             if (finalJob?.status === 'error') throw new Error(finalJob.error || '导入失败');
+            if (finalJob && finalJob.status !== 'done') {
+              throw new Error('安装任务仍在后台运行（轮询超时），请稍后刷新书库列表查看');
+            }
             showToast(`《${target.title}》一键安装入库成功！`, 'ok');
             const listRes = await fetchCorpora();
             state.corpora = listRes.corpora || [];
-            await actions.switchCorpus?.(cid);
+            await actions.switchCorpus?.(cid, { notifyParent: true });
             if (seq === getModalSeq()) closeModal();
           } catch (err) {
             showToast('一键安装失败: ' + err.message, 'err');
@@ -277,7 +280,7 @@ export async function openWorkshopModal() {
       showToast(`《${packMeta.title}》缝合入库成功！${rateStr}`, 'ok');
       const listRes = await fetchCorpora();
       state.corpora = listRes.corpora || [];
-      await actions.switchCorpus?.(cid);
+      await actions.switchCorpus?.(cid, { notifyParent: true });
       if (seq === getModalSeq()) closeModal();
     } catch (err) {
       showToast('工坊安装失败: ' + err.message, 'err');

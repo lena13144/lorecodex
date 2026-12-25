@@ -640,7 +640,7 @@ export async function openLibraryModal() {
 
       $('#modalDialog').querySelectorAll('[data-lib-open]').forEach((btn) => {
         btn.addEventListener('click', async () => {
-          await actions.switchCorpus?.(btn.dataset.libOpen);
+          await actions.switchCorpus?.(btn.dataset.libOpen, { notifyParent: true });
           closeModal();
         });
       });
@@ -648,7 +648,7 @@ export async function openLibraryModal() {
         btn.addEventListener('click', async () => {
           const cid = btn.dataset.libUpgrade;
           if (state.corpusId !== cid) {
-            await actions.switchCorpus?.(cid);
+            await actions.switchCorpus?.(cid, { notifyParent: true });
           }
           openCorpusModal('upgrade');
         });
@@ -1048,10 +1048,13 @@ export async function openCorpusModal(initialTab = 'basic') {
       listEl.querySelectorAll('.cc-mem-lock').forEach((btn) => {
         btn.addEventListener('click', async () => {
           try {
-            const res = await updateLibrarianMemory(c.id, { action: 'toggle_lock', id: btn.dataset.id });
+            const mo = state.maxOrder > 0 ? state.maxOrder : null;
+            const res = await updateLibrarianMemory(c.id, { action: 'toggle_lock', id: btn.dataset.id }, mo);
+            if (seq !== getModalSeq()) return;
             memNotes = res.notes || [];
             renderMemoryList();
           } catch (e) {
+            if (seq !== getModalSeq()) return;
             showToast('更新锁定状态失败: ' + e.message, 'err');
           }
         });
@@ -1059,11 +1062,14 @@ export async function openCorpusModal(initialTab = 'basic') {
       listEl.querySelectorAll('.cc-mem-del').forEach((btn) => {
         btn.addEventListener('click', async () => {
           try {
-            const res = await updateLibrarianMemory(c.id, { action: 'delete', id: btn.dataset.id });
+            const mo = state.maxOrder > 0 ? state.maxOrder : null;
+            const res = await updateLibrarianMemory(c.id, { action: 'delete', id: btn.dataset.id }, mo);
+            if (seq !== getModalSeq()) return;
             memNotes = res.notes || [];
             renderMemoryList();
             showToast('已从司书手账删除该条记录', 'ok');
           } catch (e) {
+            if (seq !== getModalSeq()) return;
             showToast('删除失败: ' + e.message, 'err');
           }
         });
@@ -1073,11 +1079,14 @@ export async function openCorpusModal(initialTab = 'basic') {
     const loadMemoryIfNeeded = async () => {
       if (memLoaded) return;
       try {
-        const res = await fetchLibrarianMemory(c.id);
+        const mo = state.maxOrder > 0 ? state.maxOrder : null;
+        const res = await fetchLibrarianMemory(c.id, mo);
+        if (seq !== getModalSeq()) return;
         memNotes = Array.isArray(res?.notes) ? res.notes : [];
         memLoaded = true;
         renderMemoryList();
       } catch (e) {
+        if (seq !== getModalSeq()) return;
         if ($('#ccMemStats')) $('#ccMemStats').textContent = '加载失败: ' + e.message;
       }
     };
@@ -1086,11 +1095,14 @@ export async function openCorpusModal(initialTab = 'basic') {
     $('#ccMemClearBtn')?.addEventListener('click', async () => {
       if (!window.confirm('确认清空司书手账中所有未锁定的记录？（已锁定记录会保留）')) return;
       try {
-        const res = await updateLibrarianMemory(c.id, { action: 'clear', includeLocked: false });
+        const mo = state.maxOrder > 0 ? state.maxOrder : null;
+        const res = await updateLibrarianMemory(c.id, { action: 'clear', includeLocked: false }, mo);
+        if (seq !== getModalSeq()) return;
         memNotes = res.notes || [];
         renderMemoryList();
         showToast(`已清空 ${res.changed || 0} 条未锁定笔记`, 'ok');
       } catch (e) {
+        if (seq !== getModalSeq()) return;
         showToast('清空失败: ' + e.message, 'err');
       }
     });
@@ -1268,12 +1280,20 @@ export async function openCorpusModal(initialTab = 'basic') {
           tone_routing_hints: $('#ccToneHints').value.trim(),
           user_identity_guard: { enabled: true, note: $('#ccUserGuard').value.trim() },
           spoiler_gate: {
+            ...(c.spoiler_gate || {}),
             enabled: $('#ccSpoilerEnabled').checked,
             order_label: $('#ccOrderLabel').value.trim() || '章节进度',
           },
-          hierarchy: { auto_series_threshold: Math.max(20, Number($('#ccThreshold').value) || 250) },
-          grep: { english_exclude_terms: splitComma($('#ccEnExcl').value) },
+          hierarchy: {
+            ...(c.hierarchy || {}),
+            auto_series_threshold: Math.max(20, Number($('#ccThreshold').value) || 250),
+          },
+          grep: {
+            ...(c.grep || {}),
+            english_exclude_terms: splitComma($('#ccEnExcl').value),
+          },
           prompt_framing: {
+            ...(c.prompt_framing || {}),
             xml_tag: $('#ccXmlTag').value.trim(),
             header: $('#ccHeader').value.trim(),
             priority_rule: $('#ccPriority').value.trim(),
@@ -1314,10 +1334,18 @@ export async function openStSettingsModal() {
     const st = reply.settings || {};
     const arcs = state.index?.arcs || [];
     const maxAvail = Number(state.index?.stats?.max_order || state.corpusMeta?.stats?.max_order) || 0;
-    const curOrder = Math.max(0, Math.floor(Number(st.maxOrder) || 0));
+    const hasExplicitOrder = st.maxOrder !== null && st.maxOrder !== undefined && st.maxOrder !== '';
+    const curOrder = hasExplicitOrder ? Math.max(0, Math.floor(Number(st.maxOrder) || 0)) : null;
+    const curOrderVal = curOrder === null ? '' : String(curOrder);
 
     // Build human-readable spoiler gate options (per-arc if <=60 arcs, else per-series ceiling)
-    const orderOptions = [{ value: 0, label: '全库开放（关闭防剧透）' }];
+    const sgMeta = state.corpusMeta?.spoiler_gate || state.index?.corpus?.spoiler_gate || {};
+    const defaultOrderHint =
+      sgMeta.enabled && sgMeta.default_max_order ? `（当前默认：序 ≤ ${Number(sgMeta.default_max_order)}）` : '';
+    const orderOptions = [
+      { value: '', label: `跟随书库默认${defaultOrderHint}` },
+      { value: '0', label: '全库开放（显式关闭防剧透）' },
+    ];
     const orderedArcs = arcs
       .filter((a) => Number(a.order) > 0)
       .sort((a, b) => Number(a.order) - Number(b.order));
@@ -1329,7 +1357,7 @@ export async function openStSettingsModal() {
         seen.add(ord);
         const seriesPrefix = a.series && a.series !== a.title ? `${a.series} · ` : '';
         orderOptions.push({
-          value: ord,
+          value: String(ord),
           label: `序 ≤ ${ord} · ${seriesPrefix}${a.title || a.arc_id}`,
         });
       }
@@ -1345,15 +1373,15 @@ export async function openStSettingsModal() {
       const entries = [...seriesMax.entries()].sort((a, b) => a[1].ord - b[1].ord);
       for (const [sk, info] of entries) {
         orderOptions.push({
-          value: info.ord,
+          value: String(info.ord),
           label: `至「${sk}」完结（序 ≤ ${info.ord}）`,
         });
       }
     }
-    const hasExactOpt = orderOptions.some((o) => o.value === curOrder);
+    const hasExactOpt = orderOptions.some((o) => o.value === curOrderVal);
     const selectOptsHtml = orderOptions
-      .map((o) => `<option value="${o.value}" ${o.value === curOrder ? 'selected' : ''}>${esc(o.label)}</option>`)
-      .join('') + (!hasExactOpt ? `<option value="${curOrder}" selected>自定义序数（序 ≤ ${curOrder}）</option>` : '');
+      .map((o) => `<option value="${o.value}" ${o.value === curOrderVal ? 'selected' : ''}>${esc(o.label)}</option>`)
+      .join('') + (!hasExactOpt ? `<option value="${curOrderVal}" selected>自定义序数（序 ≤ ${curOrder}）</option>` : '');
 
     $('#modalDialog').innerHTML = `
       <div class="modal-head">
@@ -1365,7 +1393,7 @@ export async function openStSettingsModal() {
           <label class="fld">防剧透进度上限（仅检索该进度之前的剧情${maxAvail ? `，全书共 ${maxAvail} 序` : ''}）</label>
           <div style="display:flex;gap:8px;align-items:center;">
             <select id="stMaxOrderSelect" class="fld-sel" style="flex:1;min-width:0;">${selectOptsHtml}</select>
-            <input id="stMaxOrder" type="number" min="0" value="${curOrder}" title="精确章节序上限（0=全库开放）" style="width:82px;flex-shrink:0;" />
+            <input id="stMaxOrder" type="number" min="0" value="${curOrderVal}" placeholder="默认" title="留空=跟随书库默认，0=显式全库开放" style="width:82px;flex-shrink:0;" />
           </div>
         </div>
         <div class="fld-group">
@@ -1468,7 +1496,8 @@ export async function openStSettingsModal() {
         orderInp.value = orderSel.value;
       });
       orderInp.addEventListener('input', () => {
-        const v = String(Math.max(0, Math.floor(Number(orderInp.value) || 0)));
+        const raw = String(orderInp.value).trim();
+        const v = raw === '' ? '' : String(Math.max(0, Math.floor(Number(raw) || 0)));
         const match = [...orderSel.options].some((o) => o.value === v);
         if (match) orderSel.value = v;
       });
@@ -1481,8 +1510,10 @@ export async function openStSettingsModal() {
       try {
         const prevStorageMode = st.storageMode === 'st-files' ? 'st-files' : 'idb';
         const nextStorageMode = $('#stStorageMode')?.value === 'st-files' ? 'st-files' : 'idb';
+        const rawMaxOrder = String($('#stMaxOrder').value ?? '').trim();
+        const parsedMaxOrder = rawMaxOrder === '' ? null : Math.max(0, Math.floor(Number(rawMaxOrder) || 0));
         const patch = {
-          maxOrder: Math.max(0, Math.floor(Number($('#stMaxOrder').value) || 0)),
+          maxOrder: parsedMaxOrder,
           pov: $('#stPov').value.trim(),
           recentTurns: Math.max(1, Math.floor(Number($('#stRecentTurns').value) || 5)),
           maxScenes: Math.max(0, Math.floor(Number($('#stMaxScenes').value) || 0)),
@@ -1509,9 +1540,19 @@ export async function openStSettingsModal() {
           state.corpora = listRes.corpora || [];
           const nextId = listRes.defaultCorpus || state.corpora[0]?.id || '';
           if (nextId && state.corpora.some((x) => x.id === nextId)) {
-            await actions.switchCorpus?.(nextId);
+            await actions.switchCorpus?.(nextId, { notifyParent: true, initialMaxOrder: patch.maxOrder });
           } else {
             actions.renderEmptyLibraryState?.();
+          }
+        } else {
+          const resolvedOrder =
+            patch.maxOrder === null
+              ? sgMeta.enabled && sgMeta.default_max_order
+                ? Math.max(0, Math.floor(Number(sgMeta.default_max_order) || 0))
+                : 0
+              : patch.maxOrder;
+          if (resolvedOrder !== state.maxOrder) {
+            await actions.setMaxOrder?.(patch.maxOrder);
           }
         }
         showToast('已同步保存到酒馆扩展', 'ok');

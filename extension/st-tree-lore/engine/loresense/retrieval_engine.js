@@ -670,8 +670,13 @@ export async function runSemanticWorldbookSearch({
     const aliases = config.aliases || context.aliases || {};
     const lim = config.retrievalLimits && typeof config.retrievalLimits === 'object' ? config.retrievalLimits : {};
     const timeoutMs = Math.max(200, Number(config.timeoutMs) || DEFAULT_TIMEOUT_MS);
-    const vibeFloor = Number.isFinite(Number(config.vibeFloor)) ? Math.max(0, Math.min(1, Number(config.vibeFloor))) : DEFAULT_VIBE_FLOOR;
-    const decisionThreshold = Number.isFinite(Number(config.decisionThreshold)) ? Math.max(0, Math.min(1, Number(config.decisionThreshold))) : DEFAULT_DECISION_THRESHOLD;
+    const resolveUnitThreshold = (val, fallback) => {
+        if (val === '' || val === null || val === undefined) return fallback;
+        const n = Number(val);
+        return Number.isFinite(n) ? Math.max(0, Math.min(1, n)) : fallback;
+    };
+    const vibeFloor = resolveUnitThreshold(config.vibeFloor, DEFAULT_VIBE_FLOOR);
+    const decisionThreshold = resolveUnitThreshold(config.decisionThreshold, DEFAULT_DECISION_THRESHOLD);
     const scanCardMaxChars = resolveOptionalLimit(lim.scanCardMaxChars ?? config.scanCardMaxChars, 2000);
     const turnMaxChars = resolveOptionalLimit(lim.turnMaxChars ?? config.turnMaxChars, Infinity);
     const decisionMaxQuestions = resolveOptionalLimit(lim.decisionBatchSize ?? config.decisionBatchSize, Infinity);
@@ -759,10 +764,18 @@ export async function runSemanticWorldbookSearch({
         config.decisionV2 === true, config.singleQuestion || '',
         config.vibeFloor ?? '',
         config.decisionThreshold ?? '',
+        Number(config.scanDepth) || DEFAULT_SCAN_DEPTH,
+        config.maxHops ?? '',
+        config.enableLinkExpansion !== false,
+        config.includeExternalIndexed === true,
+        Number.isFinite(scanCardMaxChars) ? scanCardMaxChars : 0,
+        Number.isFinite(decisionMaxQuestions) ? decisionMaxQuestions : 0,
+        stickyTitles.join(','),
     ].join('|');
     // Editing or rebuilding a Skill does not change the number of entries.
     const catalogRevision = config.bypassCache ? '' : fnv1a64Hex(JSON.stringify(entries.map(e =>
-        [e?.id, e?.title, e?.content, e?.keys, e?.secondaryKeys, e?.selectiveLogic, e?.disabled, e?.constant, e?.skillMeta])));
+        [e?.id, e?.title, e?.content, e?.keys, e?.secondaryKeys, e?.selectiveLogic, e?.disabled, e?.constant, e?.skillMeta,
+            e?.delay, e?.sticky, e?.cooldown, e?.probability, e?.group])));
     const fullCacheKey = `${String(context.chatId || '')}|${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${catalogRevision}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
@@ -949,9 +962,7 @@ export async function runSemanticWorldbookSearch({
         strategyUsed = tier === 'decision'
             ? (useV2 ? (graded && single ? 'univr2_graded' : single ? 'v2_single' : 'v2_multi') : (isChatDecision ? 'decision_chat_fallback' : 'classic_3q'))
             : tier;
-        const singleThreshold = Number.isFinite(Number(config.decisionThreshold))
-            ? Math.max(0, Math.min(1, Number(config.decisionThreshold)))
-            : DEFAULT_V2_GRADED_THRESHOLD;
+        const singleThreshold = resolveUnitThreshold(config.decisionThreshold, DEFAULT_V2_GRADED_THRESHOLD);
         // Batch size driven by decisionBatchSize; graded single-question defaults to 16 entries/batch when unset
         const batchEntryCap = Number.isFinite(decisionMaxQuestions)
             ? Math.max(1, Math.floor(decisionMaxQuestions / (single ? 1 : 3)))

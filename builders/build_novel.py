@@ -2238,7 +2238,7 @@ def main():
                         leaf_fail += 1
                         last_leaf_err = err
                         print(f"[build_novel] warn leaf {sc['node_id']} fallback ({err})")
-                        fb = heuristic_scene_meta(a["title"], sc_idx, len(a["scenes"]), texts_map[sc["node_id"]]["text"], cast_pool)
+                        fb = heuristic_scene_meta(a["title"], sc_idx, len(a["scenes"]), _get_leaf_text(sc["node_id"]), cast_pool)
                         if not str(sc.get("title") or "").strip():
                             sc["title"] = fb["title"]
                         if not str(sc.get("summary") or "").strip():
@@ -2250,7 +2250,7 @@ def main():
                         leaf_fail += 1
                         last_leaf_err = err
                         print(f"[build_novel] warn leaf {sc['node_id']} fallback ({err})")
-                        fb = heuristic_scene_meta(a["title"], sc_idx, len(a["scenes"]), texts_map[sc["node_id"]]["text"], cast_pool)
+                        fb = heuristic_scene_meta(a["title"], sc_idx, len(a["scenes"]), _get_leaf_text(sc["node_id"]), cast_pool)
                         if not str(sc.get("title") or "").strip():
                             sc["title"] = fb["title"]
                         if not str(sc.get("summary") or "").strip():
@@ -2449,6 +2449,16 @@ def main():
     else:
         llm_scenes_count, llm_arcs_count = _count_llm_done(arcs)
 
+    max_order = 0
+    for a in arcs:
+        ao = a.get("order")
+        if isinstance(ao, (int, float)) and not isinstance(ao, bool) and int(ao) > max_order:
+            max_order = int(ao)
+        for sc in a.get("scenes") or []:
+            so = sc.get("order")
+            if isinstance(so, (int, float)) and not isinstance(so, bool) and int(so) > max_order:
+                max_order = int(so)
+
     index_doc = dict(existing_index) if isinstance(existing_index, dict) else {}
     index_doc["version"] = 2
     index_doc["source"] = source_name
@@ -2459,6 +2469,7 @@ def main():
         "groups": total_scenes,
         "scenes": total_scenes,
         "total_chars": total_chars,
+        "max_order": max_order,
         "llm_scenes": llm_scenes_count,
         "llm_arcs": llm_arcs_count,
     }

@@ -231,6 +231,9 @@ function retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, wikiRevision) {
         cfg.customHeader || '',
         cfg.customPriorityRule || '',
         cfg.stripTags || '',
+        cfg.retrievalLimits && typeof cfg.retrievalLimits === 'object'
+            ? Object.keys(cfg.retrievalLimits).sort().map(k => [k, cfg.retrievalLimits[k]])
+            : null,
     ]);
 }
 
@@ -1256,17 +1259,30 @@ async function executeTreeSearchRequest(cfg, payload, { onProgress = null, signa
     if (resp.headers?.get('content-type')?.includes('application/x-ndjson')) {
         const reader = resp.body.pipeThrough(new TextDecoderStream()).getReader();
         let pending = '';
+        const processLine = (rawLine) => {
+            const trimmed = rawLine.trim();
+            if (!trimmed) return null;
+            const event = JSON.parse(trimmed);
+            if (event.error) throw new Error(event.error);
+            if (event.result) return event.result;
+            if (event.step) onProgress?.(event.step);
+            return null;
+        };
         try {
             while (true) {
                 const { done, value } = await reader.read();
-                if (done) throw new Error('检索连接提前结束');
+                if (done) {
+                    if (pending.trim()) {
+                        const finalRes = processLine(pending);
+                        if (finalRes) return finalRes;
+                    }
+                    throw new Error('检索连接提前结束');
+                }
                 const lines = (pending + value).split('\n');
                 pending = lines.pop();
                 for (const line of lines) {
-                    const event = JSON.parse(line);
-                    if (event.error) throw new Error(event.error);
-                    if (event.result) return event.result;
-                    if (event.step) onProgress?.(event.step);
+                    const res = processLine(line);
+                    if (res) return res;
                 }
             }
         } finally {
@@ -1413,7 +1429,6 @@ async function commitTurnResult({
         if (!cacheHit && cacheKey && !dataFallbackNote) {
             lastRetrievalCache = {
                 key: cacheKey,
-                skip: !base.baseHasContent,
                 snapshot: base.snapshot,
                 base,
             };
@@ -1495,7 +1510,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
             if (timer.phases.book == null) timer.mark('remote');
         } catch (err) {
-            if (signal.aborted) return false;
+            if (signal.aborted) return true;
             searchFailed = true;
             timer.mark('failed');
             const errMsg = err?.message || String(err);
@@ -1564,7 +1579,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         const { key, stored, state } = memory;
         const currentChat = getContext()?.chat || [];
         const live = sessionState(currentChat, stored);
-        if (live.through !== state.through || live.hash !== state.hash) { clear(); return; }
+        if (live.through !== state.through || live.hash !== state.hash) { clear(); return true; }
         const update = sessionUpdate(data.session_update, state, currentChat, s => cleanMessage(s, cfg.stripTags), limit);
         const existing = state.priorItems.some(e => e.section === update?.section);
         const granted = reader.grants.get(sessionPageId);
@@ -1572,7 +1587,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             const saved = await idbSetMeta(key, {
                 enabled: true, revision: stored.revision + 1, history: [...state.history, update].slice(-100),
             }, { expectedRevision: stored.revision });
-            if (signal.aborted || getContext()?.chatId !== chatIdAtStart || currentWikiKey(getContext(), cfg) !== wikiKey) return;
+            if (signal.aborted || getContext()?.chatId !== chatIdAtStart || currentWikiKey(getContext(), cfg) !== wikiKey) return true;
             wikiInfo.memoryStatus = saved ? '本局已更新「' + update.section + '」· 第 ' + update.floor + ' 条消息' : '本局记忆保存失败或已在别处更新';
         }
     }
@@ -1583,9 +1598,9 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         // Zero explicitly disables the default cutoff. The engine still enforces its hard cap.
         const gate = limit ?? maxOrder;
         const reads = await Promise.allSettled(carry.map(id => readOriginalScene(corpusId, id, gate, local, server, signal)));
-        if (signal.aborted || currentChatId !== getContext()?.chatId) return;
+        if (signal.aborted || currentChatId !== getContext()?.chatId) return true;
         if (carryScope !== carryKey(cfg) || normalizeMaxOrder(cfg.maxOrder) !== maxOrder ||
-            wikiCorpus(cfg) !== corpusId || !cfg.enabled) { clear(); return false; }
+            wikiCorpus(cfg) !== corpusId || !cfg.enabled) { clear(); return true; }
         const terms = cfg.pov ? createEntityResolver(getActiveCorpusAliases(cfg)).expand(cfg.pov) : [];
         for (const [i, result] of reads.entries()) {
             const sc = result.value;
@@ -1595,7 +1610,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
             extra.push({ ...sc, present: terms.some(t => text.includes(t.toLowerCase())) });
         }
         if (carry.some(id => carriedNodes.has(id) && !extra.some(s => s.node_id === id))) {
-            toastr.warning('部分原幕无法读取或超出当前进度，已跳过。');
+            if (typeof toastr !== 'undefined') toastr.warning('部分原幕无法读取或超出当前进度，已跳过。');
         }
         if (extra.length) {
             traceSteps.push({ stage: 'tool', ms: data.took_ms || 0, summary: '手选携带 · ' + extra.map(s => s.node_id).join('、') });
@@ -1862,27 +1877,18 @@ async function runLoreRetrieval(chat, signal, { fastRecallBundle = null, preload
             dataVersionAtStart: dataVersion,
         };
         const cacheKey = carry.length ? '' : retrievalCacheKey(cfg, ctx, msgs, recentChat, wikiKey, [wiki?.revision, wiki?.adaptationRevision, archive?.contentRevision ?? wiki?.canonRevision, memory?.state.hash, wiki?.session, externalRecall, fastWbSig]);
-        if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey) {
-            if (lastRetrievalCache.base) {
-                console.log('[LoreCodex] Reused the previous retrieval (same user message)');
-                return await commitTurnResult({
-                    base: lastRetrievalCache.base,
-                    cfg,
-                    turnCtx,
-                    cacheHit: true,
-                    cacheKey,
-                    dataFallbackNote: false,
-                    carry: [],
-                    clear,
-                });
-            }
-            if (lastRetrievalCache.skip) {
-                lastInjectionSnapshot = { ...lastRetrievalCache.snapshot, reused: true, timing: null, processorReports: [] };
-                clearLoreSenseInjection();
-                clear();
-                console.log('[LoreCodex] Reused the previous retrieval (same user message)');
-                return true;
-            }
+        if (cfg.reuseOnReroll !== false && cacheKey && lastRetrievalCache?.key === cacheKey && lastRetrievalCache.base) {
+            console.log('[LoreCodex] Reused the previous retrieval (same user message)');
+            return await commitTurnResult({
+                base: lastRetrievalCache.base,
+                cfg,
+                turnCtx,
+                cacheHit: true,
+                cacheKey,
+                dataFallbackNote: false,
+                carry: [],
+                clear,
+            });
         }
         lastRetrievalCache = null;
         if (!retrievalProgress.el) startRetrievalProgress(cfg);
@@ -2408,6 +2414,11 @@ async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
 
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') {
+        const cfg = getSettings();
+        if (!cfg.enabled) {
+            clearInjection(cfg);
+            return;
+        }
         const pending = pendingQuietPrompt;
         if (pending) {
             pendingQuietPrompt = null;
@@ -2480,15 +2491,22 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
 
         // Graceful fallback: if Tree Agent failed/skipped due to empty query or network error while LoreSense succeeded, inject worldbook fallback.
         if (!agentOk && !ctrl.signal.aborted && fastRecallBundle?.formattedFallback?.text) {
-            loreSenseHadInjection = true;
-            setExtensionPrompt(
-                LORESENSE_PROMPT_TAG,
-                fastRecallBundle.formattedFallback.text,
-                extension_prompt_types.IN_CHAT,
-                fastRecallBundle.formattedFallback.depth,
-                false,
-                extension_prompt_roles.SYSTEM,
-            );
+            const liveCfg = getSettings();
+            const liveChatId = getContext()?.chatId ?? '';
+            if (liveCfg.enabled
+                && liveChatId === chatIdAtStart
+                && wikiCorpus(liveCfg) === turnCtx.corpusAtStart
+                && normalizeMaxOrder(liveCfg.maxOrder) === turnCtx.maxOrderAtStart) {
+                loreSenseHadInjection = true;
+                setExtensionPrompt(
+                    LORESENSE_PROMPT_TAG,
+                    fastRecallBundle.formattedFallback.text,
+                    extension_prompt_types.IN_CHAT,
+                    fastRecallBundle.formattedFallback.depth,
+                    false,
+                    extension_prompt_roles.SYSTEM,
+                );
+            }
         }
 
         if (!ctrl.signal.aborted && wikiState.archive?.enabled &&
@@ -2752,6 +2770,14 @@ jQuery(async () => {
         updateBindingButton();
     };
 
+    const syncActiveCharBindingFields = ({ maxOrder = false, pov = false } = {}) => {
+        const charKey = getActiveCharKey();
+        const b = charKey ? cfg.charBindings?.[charKey] : null;
+        if (!b || b.corpus !== cfg.corpus) return;
+        if (maxOrder) b.maxOrder = normalizeMaxOrder(cfg.maxOrder);
+        if (pov) b.pov = cfg.pov || '';
+    };
+
     let unboundBaseline = null;
     const applyActiveCharBinding = ({ persist = true } = {}) => {
         const charKey = getActiveCharKey();
@@ -2811,6 +2837,7 @@ jQuery(async () => {
             if (v === 'on' || v === '1' || v === 'true') cfg.enabled = true;
             else if (v === 'off' || v === '0' || v === 'false') cfg.enabled = false;
             else cfg.enabled = !cfg.enabled;
+            if (!cfg.enabled) clearInjection(cfg);
             saveSettingsDebounced();
             $('#lorecodex_enabled').prop('checked', cfg.enabled);
             toastr.info(`LoreCodex 树检索：${cfg.enabled ? '已开启' : '已关闭'}`);
@@ -2851,6 +2878,7 @@ jQuery(async () => {
             cfg.maxOrder = raw === 'default' || raw === 'auto'
                 ? null
                 : (raw === 'off' || raw === 'none' || raw === '0' ? 0 : normalizeMaxOrder(raw));
+            syncActiveCharBindingFields({ maxOrder: true });
             saveSettingsDebounced();
             syncUiFromCfg();
             const label = cfg.maxOrder > 0 ? '序 <= ' + cfg.maxOrder : (cfg.maxOrder === 0 ? '已关闭（全库开放）' : '跟随书库默认');
@@ -2865,6 +2893,7 @@ jQuery(async () => {
         returns: '检索视角角色名',
         callback: (_args, value) => {
             cfg.pov = String(value || '').trim();
+            syncActiveCharBindingFields({ pov: true });
             saveSettingsDebounced();
             syncUiFromCfg();
             toastr.info(`LoreCodex 检索视角：${escHtml(cfg.pov || '（无）')}`);
@@ -3196,7 +3225,7 @@ jQuery(async () => {
                     if (isCurrent()) invalidate();
                 },
             });
-        } catch (e) { toastr.error(e.message); }
+        } catch (e) { if (typeof toastr !== 'undefined') toastr.error(escHtml(e?.message || String(e))); }
     });
     applyActiveCharBinding({ persist: false });
     renderConnStatus(initialOk);
@@ -3324,6 +3353,7 @@ jQuery(async () => {
 
     $('#lorecodex_enabled').on('change', function () {
         cfg.enabled = $(this).prop('checked');
+        if (!cfg.enabled) clearInjection(cfg);
         renderCarry(cfg);
         saveSettingsDebounced();
     });
@@ -3531,6 +3561,7 @@ jQuery(async () => {
         const cur = cfg.charBindings?.[charKey];
         if (cur && cur.corpus === cfg.corpus) {
             delete cfg.charBindings[charKey];
+            unboundBaseline = null;
             saveSettingsDebounced();
             updateBindingButton();
             if (typeof toastr !== 'undefined') toastr.info(`已解除「${escHtml(charKey)}」的专属书库绑定`);
@@ -3600,15 +3631,22 @@ jQuery(async () => {
     window.addEventListener('message', async (ev) => {
         const iframe = document.getElementById('lorecodex_wb_iframe');
         if (!iframe || ev.source !== iframe.contentWindow) return;
+        if (!iframe.src || iframe.src === 'about:blank') return;
+        let expectedOrigin = '';
+        try {
+            expectedOrigin = new URL(iframe.src, window.location?.href || window.location?.origin).origin;
+        } catch {
+            return;
+        }
+        if (!expectedOrigin || expectedOrigin === 'null' || ev.origin !== expectedOrigin) return;
         const msg = ev.data;
         if (!msg || typeof msg !== 'object') return;
-        const targetOrigin = ev.origin && ev.origin !== 'null' ? ev.origin : window.location.origin;
+        const targetOrigin = expectedOrigin;
 
         if (msg.type === 'lorecodex:carry') {
-            if (ev.origin !== new URL(iframe.src).origin) return;
             ev.source.postMessage({ type: 'lorecodex:carry-state', ...updateCarry(cfg, msg) }, targetOrigin);
         } else if (msg.type === 'lorecodex:open-canon') {
-            if (ev.origin !== new URL(iframe.src).origin || msg.corpusId !== wikiCorpus(cfg) ||
+            if (msg.corpusId !== wikiCorpus(cfg) ||
                 typeof msg.name !== 'string' || !msg.name.trim() || msg.name.length > 48) return;
             $('#lorecodex_canon_open').trigger('click', [msg.name]);
         } else if (msg.type === 'lorecodex:st-get-settings') {
@@ -3618,7 +3656,10 @@ jQuery(async () => {
             const prevLocalMode = cfg.localMode;
             const prevStorageMode = normalizeStorageMode(cfg.storageMode);
             const prevServer = cfg.ragServer;
-            if (p.enabled !== undefined) cfg.enabled = Boolean(p.enabled);
+            if (p.enabled !== undefined) {
+                cfg.enabled = Boolean(p.enabled);
+                if (!cfg.enabled) clearInjection(cfg);
+            }
             if (p.localMode !== undefined) cfg.localMode = Boolean(p.localMode);
             if (p.storageMode !== undefined) cfg.storageMode = normalizeStorageMode(p.storageMode);
             applySharedApiConfig(cfg, p, {
@@ -3633,6 +3674,9 @@ jQuery(async () => {
             if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 5);
             if (p.depth !== undefined) cfg.depth = Math.max(0, Number(p.depth) || 0);
             if (p.pov !== undefined) cfg.pov = String(p.pov || '').trim();
+            if (p.maxOrder !== undefined || p.pov !== undefined) {
+                syncActiveCharBindingFields({ maxOrder: p.maxOrder !== undefined, pov: p.pov !== undefined });
+            }
             if (p.reuseOnReroll !== undefined) cfg.reuseOnReroll = Boolean(p.reuseOnReroll);
             if (p.customXmlTag !== undefined) cfg.customXmlTag = String(p.customXmlTag || '');
             if (p.customHeader !== undefined) cfg.customHeader = String(p.customHeader || '');

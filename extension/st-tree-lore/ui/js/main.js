@@ -24,6 +24,7 @@ import {
   renderStage,
 } from './reader.js';
 import { renderPresets, renderTrace, renderRunsList, pollRuns, executeSearch } from './trace.js';
+import { requestStParent } from './modal_core.js';
 import {
   closeModal,
   openSettingsModal,
@@ -178,7 +179,13 @@ async function loadCorpusIndex(cid) {
 }
 
 async function setMaxOrder(val, { reloadIndex = true } = {}) {
-  const n = Math.max(0, Math.floor(Number(val) || 0));
+  let n;
+  if (val === null || val === undefined || val === '') {
+    const sg = state.corpusMeta?.spoiler_gate || state.index?.corpus?.spoiler_gate || {};
+    n = sg.enabled && sg.default_max_order ? Math.max(0, Math.floor(Number(sg.default_max_order) || 0)) : 0;
+  } else {
+    n = Math.max(0, Math.floor(Number(val) || 0));
+  }
   state.maxOrder = n;
   state.sceneCache.clear();
   $('#tocMaxOrder').value = n;
@@ -189,7 +196,7 @@ async function setMaxOrder(val, { reloadIndex = true } = {}) {
   }
 }
 
-async function switchCorpus(cid, { keepRun = false, notifyParent = false } = {}) {
+async function switchCorpus(cid, { keepRun = false, notifyParent = false, initialMaxOrder = undefined } = {}) {
   const seq = ++switchSeq;
   if (cid !== state.corpusId) state.lastRead = null;
   state.corpusId = cid;
@@ -209,8 +216,31 @@ async function switchCorpus(cid, { keepRun = false, notifyParent = false } = {})
     state.activeRunData = null;
   }
 
+  const isEmbedParent = document.body.classList.contains('embed-mode') && window.parent !== window;
+  renderCorpusSelect();
+  if (notifyParent && isEmbedParent && cid) {
+    try {
+      window.parent.postMessage({ type: 'lorecodex:st-corpus-changed', corpusId: cid }, getExpectedParentOrigin());
+    } catch (_) {}
+  }
+
+  let effectiveInitialOrder = initialMaxOrder;
+  if (effectiveInitialOrder === undefined && isEmbedParent) {
+    const stReply = await requestStParent('lorecodex:st-get-settings', {}, 'lorecodex:st-settings', 1500).catch(() => null);
+    if (seq !== switchSeq) return;
+    if (stReply?.settings) {
+      const rawStOrder = stReply.settings.maxOrder;
+      effectiveInitialOrder = rawStOrder !== null && rawStOrder !== undefined && rawStOrder !== '' ? rawStOrder : null;
+    }
+  }
+
   const sg = state.corpusMeta?.spoiler_gate || {};
-  const defOrder = sg.enabled && sg.default_max_order ? Number(sg.default_max_order) : 0;
+  const defOrder =
+    effectiveInitialOrder !== null && effectiveInitialOrder !== undefined && effectiveInitialOrder !== ''
+      ? Math.max(0, Math.floor(Number(effectiveInitialOrder) || 0))
+      : sg.enabled && sg.default_max_order
+        ? Number(sg.default_max_order)
+        : 0;
   state.maxOrder = defOrder;
   $('#tocMaxOrder').value = defOrder;
   $('#qMaxOrder').value = defOrder;
@@ -218,12 +248,6 @@ async function switchCorpus(cid, { keepRun = false, notifyParent = false } = {})
   $('#qUser').value = state.corpusMeta?.ui?.default_user ?? '旅人';
   $('#qMaxScenes').value = 0;
 
-  renderCorpusSelect();
-  if (notifyParent && document.body.classList.contains('embed-mode') && window.parent !== window && cid) {
-    try {
-      window.parent.postMessage({ type: 'lorecodex:st-corpus-changed', corpusId: cid }, getExpectedParentOrigin());
-    } catch (_) {}
-  }
   await loadCorpusIndex(cid);
   if (seq !== switchSeq) return;
   renderPresets();
@@ -459,7 +483,7 @@ function wireEvents() {
       const next = state.corpora.some((c) => c.id === state.corpusId)
         ? state.corpusId
         : j.defaultCorpus || state.corpora[0]?.id || '';
-      if (next) await switchCorpus(next);
+      if (next) await switchCorpus(next, { notifyParent: true });
       else renderEmptyLibraryState();
     } catch (e) {
       $('#statMeta').textContent = '重新加载失败：' + e.message;
@@ -560,7 +584,14 @@ async function init() {
       reqCorpus && state.corpora.some((x) => x.id === reqCorpus)
         ? reqCorpus
         : c.defaultCorpus || state.corpora[0]?.id || '';
-    if (target) await switchCorpus(target);
+    let initialMaxOrder = null;
+    if (isEmbed && window.parent !== window) {
+      const stReply = await requestStParent('lorecodex:st-get-settings', {}, 'lorecodex:st-settings', 1500).catch(() => null);
+      if (stReply?.settings?.maxOrder !== null && stReply?.settings?.maxOrder !== undefined) {
+        initialMaxOrder = stReply.settings.maxOrder;
+      }
+    }
+    if (target) await switchCorpus(target, { initialMaxOrder });
     else renderEmptyLibraryState();
     await pollRuns({ autoSelectNewest: Boolean(hashRunId), preferHashRunId: hashRunId });
 

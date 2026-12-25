@@ -362,7 +362,7 @@ function getStCrossOriginProxyOrigin(url) {
     }
 }
 
-async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
+async function getStProxyCsrfToken(runnerFetch, forceRefresh = false, signal = undefined) {
     if (!forceRefresh) {
         try {
             const h = globalThis?.SillyTavern?.getContext?.()?.getRequestHeaders?.();
@@ -379,7 +379,7 @@ async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
         if (cachedStProxyCsrf) return cachedStProxyCsrf;
     }
     try {
-        const r = await runnerFetch('/csrf-token', { cache: 'no-store' });
+        const r = await runnerFetch('/csrf-token', { cache: 'no-store', ...(signal ? { signal } : {}) });
         if (r?.ok) {
             const j = await r.json().catch(() => null);
             if (j && typeof j.token === 'string' && j.token) {
@@ -387,14 +387,16 @@ async function getStProxyCsrfToken(runnerFetch, forceRefresh = false) {
                 return cachedStProxyCsrf;
             }
         }
-    } catch (_) {}
+    } catch (err) {
+        if (signal?.aborted) throw err;
+    }
     return '';
 }
 
 async function fetchViaStCorsProxy(runnerFetch, url, init) {
     const proxyUrl = `/proxy/${encodeURIComponent(url)}`;
     const send = async (forceRefreshCsrf) => {
-        const csrf = await getStProxyCsrfToken(runnerFetch, forceRefreshCsrf);
+        const csrf = await getStProxyCsrfToken(runnerFetch, forceRefreshCsrf, init?.signal);
         const headers = { ...(init?.headers || {}) };
         if (csrf && !headers['X-CSRF-Token'] && !headers['x-csrf-token']) {
             headers['X-CSRF-Token'] = csrf;

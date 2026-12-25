@@ -1581,8 +1581,8 @@ export function createTreeAgentCore(pack, adapters = {}) {
             const fastGrepMap = new Map();
             const fastTerms = signals.grepQueries?.length ? signals.grepQueries.slice(0, 3) : [q];
             for (const gq of fastTerms) {
-                const g = timedGrep(timing, gq?.query || gq, { maxOrder, limit: 15, sortBy: 'relevance' });
-                if (gq?.cooccur && !g.all_matched) continue;
+                const g = timedGrep(timing, gq?.query || gq, { maxOrder, limit: 15, sort_by: gq?.sort_by || 'relevance' });
+                if (gq?.kind === 'cooccur' && !g.all_matched) continue;
                 for (const h of g.hits || []) {
                     if (!obiById.has(h.node_id) || fastGrepMap.has(h.node_id)) continue;
                     fastGrepMap.set(h.node_id, h);
@@ -1602,6 +1602,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         bm25Hits: fastBm25Hits,
                         extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
+                        maxConcurrency: apiCfg.maxConcurrency,
                         skipArcPrefilter: isArcScoped || obiPool.length <= 500,
                         limit: cap,
                         signal,
@@ -1634,6 +1635,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         bm25Hits: fastBm25Hits,
                         extraSceneIds,
                         retrievalLimits: apiCfg.retrievalLimits,
+                        maxConcurrency: apiCfg.maxConcurrency,
                         limit: cap,
                         signal,
                     });
@@ -2188,11 +2190,15 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     text:
                         shown
                             .map(({ arc, scenes }) => {
-                                const castStr = (arc.characters || []).length ? ` | 人物:${arc.characters.join('、')}` : '';
-                                const items = Array.isArray(arc.key_items) ? arc.key_items.filter(Boolean) : [];
+                                const isPartial = maxOrder !== null && scenes.length < (arc.scenes || []).length;
+                                const visibleCast = isPartial
+                                    ? [...new Set(scenes.flatMap((s) => Array.isArray(s.characters) ? s.characters : []).filter(Boolean))]
+                                    : (arc.characters || []);
+                                const castStr = visibleCast.length ? ` | 人物:${visibleCast.join('、')}` : '';
+                                const items = isPartial ? [] : (Array.isArray(arc.key_items) ? arc.key_items.filter(Boolean) : []);
                                 const detailStr = items.length
                                     ? ` | 锚点:${items.join('、')}`
-                                    : (arc.description ? `: ${arc.description}` : '');
+                                    : (!isPartial && arc.description ? `: ${arc.description}` : '');
                                 return `- [${arc.arc_id}] (${arc.series || arc.category}${arc.order != null ? '·序' + arc.order : ''}) 《${arc.title}》 (${scenes.length}幕${castStr})${detailStr}`;
                             })
                             .join('\n') || '无匹配篇章',
@@ -2214,8 +2220,12 @@ export function createTreeAgentCore(pack, adapters = {}) {
                         hitArcs.push(aid);
                         expandedArcsSet.add(aid);
                         for (const s of found.scenes) hitNodes.push(s.node_id);
-                        const castStr = (found.arc.characters || []).length ? ` | 人物: ${found.arc.characters.join('、')}` : '';
-                        const descStr = found.arc.description ? `\n  简介: ${found.arc.description}` : '';
+                        const isPartial = maxOrder !== null && found.scenes.length < (found.arc.scenes || []).length;
+                        const visibleCast = isPartial
+                            ? [...new Set(found.scenes.flatMap((s) => Array.isArray(s.characters) ? s.characters : []).filter(Boolean))]
+                            : (found.arc.characters || []);
+                        const castStr = visibleCast.length ? ` | 人物: ${visibleCast.join('、')}` : '';
+                        const descStr = !isPartial && found.arc.description ? `\n  简介: ${found.arc.description}` : '';
                         return `[${aid}] 《${found.arc.title}》(${found.scenes.length}幕${castStr}):${descStr}\n` + found.scenes.map((s) => `  * [${s.node_id}] 《${s.title}》(${s.chars}字): ${s.summary}`).join('\n');
                     })
                     .join('\n\n');

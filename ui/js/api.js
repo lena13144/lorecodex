@@ -284,7 +284,17 @@ export async function saveCorpusConfig(id, patch) {
   // Always re-read latest pack before patching config so stale UI cache cannot overwrite remote indexData.
   const pack = await be.idbGetCorpus(id);
   if (!pack) throw new Error(`找不到书库: ${id}`);
-  const mergedConfig = { ...(pack.config || {}), ...(patch || {}), id: pack.id };
+  const baseCfg = pack.config || {};
+  const patchObj = patch || {};
+  const mergedConfig = { ...baseCfg, ...patchObj, id: pack.id };
+  for (const key of ['spoiler_gate', 'hierarchy', 'grep', 'prompt_framing', 'user_identity_guard', 'ui']) {
+    if (patchObj[key] && typeof patchObj[key] === 'object' && !Array.isArray(patchObj[key])) {
+      mergedConfig[key] = {
+        ...(baseCfg[key] && typeof baseCfg[key] === 'object' && !Array.isArray(baseCfg[key]) ? baseCfg[key] : {}),
+        ...patchObj[key],
+      };
+    }
+  }
   const normalized = be.normalizeCorpusConfig(mergedConfig, pack.id);
   const lockedAliases = Array.isArray(mergedConfig.locked_aliases)
     ? mergedConfig.locked_aliases.map((x) => String(x || '').trim()).filter(Boolean)

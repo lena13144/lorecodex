@@ -1287,8 +1287,8 @@ const server = http.createServer(async (req, res) => {
       }
       const effCfg = mergeCfg(payload.apiConfig || {});
       const stream = req.headers.accept === 'application/x-ndjson' && !payload.canonResearch;
-      const controller = stream || payload.canonResearch ? new AbortController() : null;
-      if (controller) res.once('close', () => { if (!res.writableEnded) controller.abort(); });
+      const controller = new AbortController();
+      res.once('close', () => { if (!res.writableEnded) controller.abort(); });
       const onProgress = stream ? step => {
         if (!res.headersSent) res.writeHead(200, { ...getCorsHeaders(req), 'Content-Type': 'application/x-ndjson; charset=utf-8' });
         res.write(JSON.stringify({ step }) + '\n');

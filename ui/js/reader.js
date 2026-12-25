@@ -184,6 +184,7 @@ export function navigateSceneDelta(delta) {
 
 export async function renderStage() {
   const seq = ++stageRenderSeq;
+  unbindCarry();
   const sheet = $('#bookSheet');
   if (state.stageMode === 'dossier') {
     $('#stageStatus').textContent = '检索结果';
@@ -617,35 +618,54 @@ async function renderContinuousArcSheet(sheet, arc, seq = ++stageRenderSeq) {
 }
 
 let carryListener;
+let carrySyncSeq = 0;
+
+function unbindCarry() {
+  carrySyncSeq++;
+  if (carryListener) {
+    window.removeEventListener('message', carryListener);
+    carryListener = null;
+  }
+}
+
 function bindCarry(sheet, corpusId) {
-  if (carryListener) window.removeEventListener('message', carryListener);
+  unbindCarry();
   const panel = sheet.querySelector('#carryPanel');
   if (!panel) return;
   const boxes = sheet.querySelectorAll('.dos-carry');
   const label = panel.querySelector('span');
   const clear = panel.querySelector('button');
   const sync = async (patch = {}) => {
-    boxes.forEach(box => { box.disabled = true; });
+    const reqSeq = ++carrySyncSeq;
+    boxes.forEach((box) => { box.disabled = true; });
     clear.disabled = true;
     try {
       const reply = await requestStParent('lorecodex:carry', { corpusId, ...patch }, 'lorecodex:carry-state');
+      if (reqSeq !== carrySyncSeq || !panel.isConnected) return;
       if (reply.error) throw new Error(reply.error);
       const ids = new Set(reply.ids);
-      boxes.forEach(box => {
+      boxes.forEach((box) => {
         box.checked = ids.has(box.value);
         box.disabled = false;
       });
       label.textContent = ids.size ? '下轮携带 ' + ids.size + ' 幕 · ' + [...ids].join('、') : '勾选下方原幕，可跨记录挑选。';
       clear.disabled = !ids.size;
     } catch (err) {
+      if (reqSeq !== carrySyncSeq || !panel.isConnected) return;
       label.textContent = '未能同步选择，请重新打开卷宗。' + err.message;
     }
   };
-  boxes.forEach(box => box.addEventListener('change', () => sync({ nodeId: box.value, title: box.dataset.title, selected: box.checked })));
+  boxes.forEach((box) => box.addEventListener('change', () => sync({ nodeId: box.value, title: box.dataset.title, selected: box.checked })));
   clear.addEventListener('click', () => sync({ clear: true }));
-  carryListener = ev => {
-    if (ev.source === window.parent && ev.origin === getExpectedParentOrigin() &&
-        ev.data?.type === 'lorecodex:carry-consumed' && panel.isConnected) sync();
+  carryListener = (ev) => {
+    if (
+      ev.source === window.parent &&
+      ev.origin === getExpectedParentOrigin() &&
+      ev.data?.type === 'lorecodex:carry-consumed' &&
+      panel.isConnected
+    ) {
+      sync();
+    }
   };
   window.addEventListener('message', carryListener);
   sync();

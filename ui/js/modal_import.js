@@ -642,7 +642,7 @@ export function openImportModal() {
           startBtn.disabled = false;
           switchBtn.style.display = 'inline-flex';
           switchBtn.onclick = async () => {
-            await actions.switchCorpus?.(targetId);
+            await actions.switchCorpus?.(targetId, { notifyParent: true });
             closeModal();
           };
           if (startLlmBtn && canManualLlm) {
@@ -677,7 +677,7 @@ export function openImportModal() {
           const swBtn = $('#impDoneSwitchBtn');
           swBtn.style.display = 'inline-flex';
           swBtn.onclick = async () => {
-            await actions.switchCorpus?.(targetId);
+            await actions.switchCorpus?.(targetId, { notifyParent: true });
             closeModal();
           };
           startBtn.disabled = false;

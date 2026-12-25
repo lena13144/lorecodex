@@ -114,7 +114,7 @@ def load_lore_entries(input_path, filter_stats=False, include_disabled=False, se
                     "bucket": str(obj.get("bucket") or obj.get("group") or "设定档案"),
                     "title": title,
                     "keys": keys,
-                    "order": obj.get("order"),
+                    "order": _parse_order(obj.get("lore_order") if obj.get("lore_order") is not None else obj.get("order")),
                     "text": txt,
                 })
         return entries
@@ -172,10 +172,20 @@ def load_lore_entries(input_path, filter_stats=False, include_disabled=False, se
             "bucket": str(item.get("group") or ext.get("group") or default_book_bucket),
             "title": title,
             "keys": keys,
-            "order": item.get("lore_order") if item.get("lore_order") is not None else None,
+            "order": _parse_order(item.get("lore_order")),
             "text": txt,
         })
     return entries
+
+
+def _parse_order(val):
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        n = int(val)
+        return n if n > 0 else None
+    except (TypeError, ValueError):
+        return None
 
 
 def pack_entries_to_scenes(entries, target_chars=3200, max_chars=4600, max_scenes_per_arc=30):
@@ -201,13 +211,15 @@ def pack_entries_to_scenes(entries, target_chars=3200, max_chars=4600, max_scene
                 keys_acc.extend(x["keys"])
             text = "\n\n---\n\n".join(blocks)
             top_titles = [x["title"] for x in buf]
+            orders = [o for o in (_parse_order(x.get("order")) for x in buf) if o is not None]
+            scene_order = max(orders) if orders else None
             scenes.append({
                 "title": " / ".join(top_titles[:3])[:26],
                 "summary": "；".join(f"{x['title']}：{x['text'][:55].replace(chr(10), ' ')}" for x in buf)[:180],
                 "characters": list(dict.fromkeys(keys_acc))[:8],
                 "text": text,
                 "chars": len(text),
-                "order": None,
+                "order": scene_order,
                 "tone_tags": ["设定/档案"],
             })
             buf = []
@@ -368,12 +380,14 @@ def main():
                 if ch not in arc_chars_set:
                     arc_chars_set.append(ch)
 
+        arc_orders = [o for o in (_parse_order(s.get("order")) for s in leaf_nodes) if o is not None]
+        arc_order = max(arc_orders) if arc_orders else None
         new_arcs.append({
             "arc_id": arc_id,
             "arc_key": arc_key,
             "series": args.series,
             "category": args.category,
-            "order": None,
+            "order": arc_order,
             "title": pa["title"],
             "description": f"收录《{pa['bucket']}》相关世界观、技术设定与背景词条（共 {len(leaf_nodes)} 幕）。",
             "characters": arc_chars_set[:10],
@@ -414,6 +428,16 @@ def main():
         llm_scenes = min(int(old_stats.get("llm_scenes") or 0), total_scenes)
         llm_arcs = min(int(old_stats.get("llm_arcs") or 0), len(all_arcs))
 
+    max_order = 0
+    for a in all_arcs:
+        ao = _parse_order(a.get("order"))
+        if ao is not None and ao > max_order:
+            max_order = ao
+        for sc in a.get("scenes") or []:
+            so = _parse_order(sc.get("order"))
+            if so is not None and so > max_order:
+                max_order = so
+
     out_idx = dict(old_idx)
     out_idx["version"] = 2
     out_idx["source"] = old_idx.get("source") or os.path.basename(os.path.normpath(args.input))
@@ -424,6 +448,7 @@ def main():
         "groups": total_scenes,
         "scenes": total_scenes,
         "total_chars": total_chars,
+        "max_order": max_order,
         "llm_scenes": llm_scenes,
         "llm_arcs": llm_arcs,
     }

@@ -35,7 +35,7 @@ export async function loadWorldInfo(name) {
 }
 `;
 const STUB_SLASH = 'export class SlashCommand { static fromProps(p) { return p; } }';
-const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject() {} }';
+const STUB_PARSER = 'export class SlashCommandParser { static addCommandObject(c) { (globalThis.__lc.commands ||= {})[c.name] = c; } }';
 const STUB_ENGINE = `
 const noop = () => {};
 export const idbListCorpora = async () => globalThis.__lc.packs;
@@ -137,15 +137,24 @@ function installGlobals() {
     html() { return this; },
     text() { return this; },
     on() { return this; },
+    off() { return this; },
     val() { return ''; },
     prop() { return this; },
     toggle() { return this; },
     show() { return this; },
     hide() { return this; },
     find() { return this; },
+    append() { return this; },
+    empty() { return this; },
+    addClass() { return this; },
+    removeClass() { return this; },
+    attr() { return this; },
+    css() { return this; },
+    data() { return this; },
+    trigger() { return this; },
   };
   globalThis.$ = () => empty;
-  globalThis.jQuery = () => {}; // never run the UI bootstrap
+  globalThis.jQuery = (fn) => { if (typeof fn === 'function') lc.uiBoot = fn; };
   globalThis.toastr = { warning() {}, info() {}, success() {}, error() {} };
   return lc;
 }
@@ -341,7 +350,7 @@ async function testRetrievalLadder() {
     const result = await sense({ ...all, decisionKeys: 'test-' + mode });
     assert.equal(result.modeUsed, mode);
     assert.match(result.trace.fallbackNote, /429.*Rerank/);
-    assert.deepEqual(calls.splice(0), ['decision', 'rerank', 'llm'].slice(0, failRank ? 3 : 2));
+    assert.deepEqual(calls.splice(0), failRank ? ['decision', 'rerank', 'rerank', 'llm'] : ['decision', 'rerank']);
   }
   const scenes = [{ node_id: 'n1', title: query, order: 1 }, { node_id: 'n2', title: query + '禁区', order: 2 }];
   const agent = createTreeAgentCore({ id: 'test', config: { name: 'test' },
@@ -1134,6 +1143,198 @@ export async function testStExtension() {
       assert.strictEqual(lc.payloads.length, 1);
       assert.strictEqual(lc.payloads[0].maxOrder, 5, 'positive maxOrder must pass through intact');
       settings.maxOrder = null;
+
+      // 14) Updating maxOrder/pov while a character is bound must keep charBindings in sync across CHAT_CHANGED,
+      //     plus regressions for P1 #3 (postMessage origin), P1 #6 (disable/quiet clear), P1 #8 (charBinding corpus & unbind baseline).
+      const prevWindow = globalThis.window;
+      const prevDoc = globalThis.document;
+      const prevDollar = globalThis.$;
+      const winListeners = {};
+      const posted = [];
+      const fakeIframeWin = { postMessage(msg, targetOrigin) { posted.push({ msg, targetOrigin }); } };
+      let iframeSrc = 'http://127.0.0.1:8000/ui/';
+      globalThis.window = {
+        location: { origin: 'http://127.0.0.1:8000' },
+        addEventListener(ev, fn) { (winListeners[ev] ||= []).push(fn); },
+      };
+      globalThis.document = {
+        getElementById: (id) => (id === 'lorecodex_wb_iframe' ? { contentWindow: fakeIframeWin, src: iframeSrc } : null),
+      };
+      const uiHandlers = {};
+      const uiProps = {};
+      globalThis.$ = (sel) => {
+        if (typeof sel === 'string' && (sel === '#lorecodex_enabled' || sel === '#lorecodex_bind_toggle')) {
+          const base = prevDollar(sel);
+          return {
+            ...base,
+            on(ev, fn) { (uiHandlers[`${sel}:${ev}`] ||= []).push(fn); return this; },
+            prop(k, v) {
+              if (arguments.length >= 2) { uiProps[`${sel}:${k}`] = v; return this; }
+              return uiProps[`${sel}:${k}`];
+            },
+          };
+        }
+        return prevDollar(sel);
+      };
+      const prevName2 = lc.context.name2;
+      try {
+        await lc.uiBoot();
+        lc.context.name2 = 'BoundChar';
+        settings.corpus = 'demo';
+        settings.maxOrder = 0;
+        settings.pov = '';
+        settings.charBindings.BoundChar = { corpus: 'demo', maxOrder: 0, pov: '' };
+        lc.commands.loreorder.callback({}, '6');
+        lc.commands.lorepov.callback({}, '主角A');
+        assert.strictEqual(settings.maxOrder, 6, '/loreorder must update cfg.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 6, '/loreorder must sync active charBinding.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角A', '/lorepov must sync active charBinding.pov');
+        const dispatchMsg = async (ev) => {
+          for (const fn of winListeners.message || []) await fn(ev);
+        };
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-save-settings', patch: { maxOrder: 9, pov: '主角B' } } });
+        assert.strictEqual(settings.maxOrder, 9, 'st-save-settings must update cfg.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 9, 'st-save-settings must sync active charBinding.maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角B', 'st-save-settings must sync active charBinding.pov');
+        lc.context.name2 = 'UnboundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        lc.context.name2 = 'BoundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.strictEqual(settings.maxOrder, 9, 'switching back to bound char must preserve updated maxOrder');
+        assert.strictEqual(settings.pov, '主角B', 'switching back to bound char must preserve updated pov');
+
+        // 15) P1 #3: postMessage must reject mismatched origin, null origin, and about:blank iframe, and reply with expectedOrigin.
+        posted.length = 0;
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-get-settings' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-save-settings', patch: { maxOrder: 99 } } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'https://evil.example', data: { type: 'lorecodex:st-corpus-changed', corpusId: 'hijacked' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'null', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 0, 'untrusted origins must not receive postMessage replies');
+        assert.strictEqual(settings.maxOrder, 9, 'untrusted origin must not mutate maxOrder');
+        assert.strictEqual(settings.corpus, 'demo', 'untrusted origin must not mutate corpus');
+        iframeSrc = 'about:blank';
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-get-settings' } });
+        await dispatchMsg({ source: fakeIframeWin, origin: 'null', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 0, 'about:blank iframe must not be trusted');
+        iframeSrc = 'http://127.0.0.1:8000/ui/';
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-get-settings' } });
+        assert.strictEqual(posted.length, 1, 'trusted origin must receive st-settings reply');
+        assert.strictEqual(posted[0].targetOrigin, 'http://127.0.0.1:8000', 'reply targetOrigin must be pinned to expectedOrigin');
+
+        // 16) P1 #8: syncActiveCharBindingFields must not overwrite binding when cfg.corpus differs,
+        //     and unbinding must clear unboundBaseline so CHAT_CHANGED does not roll back settings.
+        settings.corpus = 'other-corpus';
+        lc.commands.loreorder.callback({}, '3');
+        lc.commands.lorepov.callback({}, '临时视角');
+        assert.strictEqual(settings.charBindings.BoundChar.maxOrder, 9, 'different corpus must not overwrite bound maxOrder');
+        assert.strictEqual(settings.charBindings.BoundChar.pov, '主角B', 'different corpus must not overwrite bound pov');
+        settings.corpus = 'demo';
+        settings.maxOrder = 4;
+        settings.pov = '解绑保留视角';
+        for (const fn of uiHandlers['#lorecodex_bind_toggle:click'] || []) fn();
+        assert.strictEqual(settings.charBindings.BoundChar, undefined, 'clicking bind toggle on bound corpus must unbind');
+        lc.context.name2 = 'UnboundChar';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.strictEqual(settings.corpus, 'demo', 'unbind must clear unboundBaseline so corpus is not rolled back');
+        assert.strictEqual(settings.maxOrder, 4, 'unbind must clear unboundBaseline so maxOrder is not rolled back');
+        assert.strictEqual(settings.pov, '解绑保留视角', 'unbind must clear unboundBaseline so pov is not rolled back');
+
+        // 17) P1 #6: disabling cfg.enabled via /lorecodex off, UI switch, or st-save-settings must clear PROMPT_TAG immediately,
+        //     and quiet generation while disabled must clear injection without injecting stale prompt.
+        const hasClearedMainPrompt = () => lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text === '');
+        settings.enabled = true;
+        await run([userMsg('关闭前先注入一次')]);
+        assert.ok(lc.prompts.some((p) => p.tag === 'lorecodex_context' && p.text), 'baseline injection must be present');
+        lc.prompts.length = 0;
+        lc.commands.lorecodex.callback({}, 'off');
+        assert.strictEqual(settings.enabled, false, '/lorecodex off must disable');
+        assert.ok(hasClearedMainPrompt(), '/lorecodex off must immediately clear PROMPT_TAG');
+
+        settings.enabled = true;
+        await run([userMsg('UI开关关闭前注入')]);
+        lc.prompts.length = 0;
+        uiProps['#lorecodex_enabled:checked'] = false;
+        for (const fn of uiHandlers['#lorecodex_enabled:change'] || []) fn.call('#lorecodex_enabled');
+        assert.strictEqual(settings.enabled, false, 'UI switch must disable');
+        assert.ok(hasClearedMainPrompt(), 'UI switch off must immediately clear PROMPT_TAG');
+
+        settings.enabled = true;
+        await run([userMsg('st-save-settings关闭前注入')]);
+        lc.prompts.length = 0;
+        await dispatchMsg({ source: fakeIframeWin, origin: 'http://127.0.0.1:8000', data: { type: 'lorecodex:st-save-settings', patch: { enabled: false } } });
+        assert.strictEqual(settings.enabled, false, 'st-save-settings must disable');
+        assert.ok(hasClearedMainPrompt(), 'st-save-settings enabled=false must immediately clear PROMPT_TAG');
+
+        await run([userMsg('禁用态 quiet 测试')], 'quiet');
+        assert.strictEqual(lc.payloads.length, 0, 'disabled quiet must not search');
+        assert.ok(hasClearedMainPrompt(), 'disabled quiet must clear PROMPT_TAG');
+        settings.enabled = true;
+
+        // 18) P1 #7: stale/aborted guard in runTreeRetrieval and LORESENSE_PROMPT_TAG fallback re-validation.
+        const prevWb = lc.worldbooks;
+        const prevSearchResult = lc.searchResult;
+        lc.worldbooks = { demo_wb: { entries: { 0: { uid: 0, key: ['霜鸣刃'], comment: '霜鸣刃', content: '霜鸣刃是冰系武器。', disable: false } } } };
+        settings.loreSenseEnabled = true;
+        try {
+          // 18a) Real search failure while maxOrder changes mid-flight must NOT inject stale LORESENSE_PROMPT_TAG fallback.
+          let releaseGate;
+          lc.searchGate = new Promise((r) => { releaseGate = r; });
+          lc.searchResult = () => { throw new Error('boom mid-flight'); };
+          const pFail = run([userMsg('拔出霜鸣刃测试竞态回退')]);
+          await new Promise((r) => setTimeout(r, 15));
+          settings.maxOrder = 2;
+          releaseGate();
+          await pFail;
+          lc.searchGate = null;
+          assert.ok(
+            !lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text),
+            'LORESENSE_PROMPT_TAG fallback must not inject when maxOrder changed mid-flight',
+          );
+
+          // 18b) Stale carry guard inside runTreeRetrieval must return true (not trigger LoreSense fallback).
+          settings.maxOrder = null;
+          lc.searchResult = prevSearchResult;
+          globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', selected: true });
+          lc.searchGate = new Promise((r) => { releaseGate = r; });
+          const pStaleCarry = run([userMsg('拔出霜鸣刃测试手选过期守卫')]);
+          await new Promise((r) => setTimeout(r, 15));
+          settings.maxOrder = 1;
+          releaseGate();
+          await pStaleCarry;
+          lc.searchGate = null;
+          assert.ok(
+            !lc.prompts.some((p) => p.tag === 'loresense_worldbook' && p.text),
+            'stale carry guard in runTreeRetrieval must return true and suppress LoreSense fallback',
+          );
+          globalThis.__loreCodexTestHooks.updateCarry({ corpusId: 'demo', nodeId: '0001', selected: false });
+        } finally {
+          lc.searchGate = null;
+          lc.searchResult = prevSearchResult;
+          lc.worldbooks = prevWb;
+          settings.loreSenseEnabled = false;
+          settings.maxOrder = null;
+        }
+
+        // 19) P2 #20: retrievalLimits changes must invalidate retrieval cache key.
+        settings.retrievalLimits = { maxScenes: 4 };
+        await run([userMsg('缓存键限额测试')]);
+        assert.strictEqual(lc.payloads.length, 1);
+        settings.retrievalLimits = { maxScenes: 8 };
+        await run([userMsg('缓存键限额测试')]);
+        assert.strictEqual(lc.payloads.length, 1, 'changing retrievalLimits must miss reroll cache');
+        settings.retrievalLimits = {};
+
+        delete settings.charBindings.BoundChar;
+        lc.context.name2 = prevName2;
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        settings.maxOrder = null;
+        settings.pov = '';
+      } finally {
+        globalThis.window = prevWindow;
+        globalThis.document = prevDoc;
+        globalThis.$ = prevDollar;
+        lc.context.name2 = prevName2;
+      }
     }
 
     const { wikiStorageKey, cardWikiSources, createWikiReader } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'role_wiki.js')).href);

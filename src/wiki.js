@@ -250,13 +250,44 @@ function readWiki(args, state) {
   return { page, history, stale };
 }
 
+const STALE_LOCK_MS = 60_000;
+
+function acquireWikiLock(lockPath) {
+  try {
+    fs.mkdirSync(lockPath);
+    return;
+  } catch (err) {
+    if (err.code !== 'EEXIST') throw err;
+  }
+  let stale = false;
+  try {
+    const stat = fs.statSync(lockPath);
+    if (Date.now() - stat.mtimeMs > STALE_LOCK_MS) stale = true;
+  } catch (statErr) {
+    if (statErr.code === 'ENOENT') stale = true;
+    else throw statErr;
+  }
+  if (stale) {
+    try {
+      fs.rmdirSync(lockPath);
+    } catch (rmErr) {
+      if (rmErr.code !== 'ENOENT') throw rmErr;
+    }
+    fs.mkdirSync(lockPath);
+    return;
+  }
+  const busyErr = new Error('Wiki is locked by another write operation.');
+  busyErr.code = 'EEXIST';
+  throw busyErr;
+}
+
 function runWikiTool(root, name, args) {
   const dir = path.join(root, '.wikis', checkId(args.wiki_id));
   const writing = name === 'lorecodex_wiki_edit' || (name === 'lorecodex_wiki_import' && args.import_token !== undefined);
   const lock = path.join(dir, '.lock');
   if (writing) {
     fs.mkdirSync(dir, { recursive: true });
-    fs.mkdirSync(lock);
+    acquireWikiLock(lock);
   }
   try {
     let state = readState(dir);
@@ -277,7 +308,9 @@ function runWikiTool(root, name, args) {
     }
     return JSON.stringify({ wiki_id: args.wiki_id, revision: state.revision, ...result });
   } finally {
-    if (writing) fs.rmdirSync(lock);
+    if (writing) {
+      try { fs.rmdirSync(lock); } catch (_) {}
+    }
   }
 }
 

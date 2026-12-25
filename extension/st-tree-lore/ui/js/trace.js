@@ -264,7 +264,11 @@ export async function selectRun(rid, { switchTab = true } = {}) {
   if (switchTab) actions.setStageTab?.('dossier');
 }
 
+let pollRunsInFlight = false;
+
 export async function pollRuns({ autoSelectNewest = true, preferHashRunId = '' } = {}) {
+  if (pollRunsInFlight) return;
+  pollRunsInFlight = true;
   try {
     const j = await fetchRuns();
     const list = j.runs || [];
@@ -282,7 +286,10 @@ export async function pollRuns({ autoSelectNewest = true, preferHashRunId = '' }
     if (autoSelectNewest && hasNewTop) {
       await selectRun(topId, { switchTab: !prefs.traceCollapsed });
     }
-  } catch (_) {}
+  } catch (_) {
+  } finally {
+    pollRunsInFlight = false;
+  }
 }
 
 export async function executeSearch() {

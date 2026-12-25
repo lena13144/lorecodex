@@ -676,7 +676,9 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
         });
         const rawText = await res.text();
         if (!res.ok) {
-            throw new Error(`Rerank API ${res.status}: ${rawText.slice(0, 180)}`);
+            const err = new Error(`Rerank API ${res.status}: ${rawText.slice(0, 180)}`);
+            err.status = res.status;
+            throw err;
         }
         const payload = JSON.parse(rawText);
         const rawList = Array.isArray(payload?.results)
@@ -708,6 +710,34 @@ export async function requestSceneRerank(query, documents, rerankCfg = {}, { sig
 // ---- Zero-Vector High-Concurrency Engines: Gemini Decisions (3-Pool) & Chunked Rerank ----
 
 const DEFAULT_DECISION_ENDPOINT = 'https://generativelanguage.googleapis.com/v1beta/decisions';
+const DEFAULT_BATCH_CONCURRENCY = 4;
+
+async function mapWithConcurrency(items, concurrency, fn, signal = null) {
+    if (!Array.isArray(items) || !items.length) return [];
+    const limit = Number.isFinite(concurrency) && concurrency > 0
+        ? Math.min(Math.floor(concurrency), items.length)
+        : items.length;
+    const results = new Array(items.length);
+    let nextIdx = 0;
+    let firstErr = null;
+    const worker = async () => {
+        while (!firstErr) {
+            if (signal?.aborted) {
+                throw signal.reason || Object.assign(new Error('检索请求已中止'), { name: 'AbortError' });
+            }
+            const idx = nextIdx++;
+            if (idx >= items.length) break;
+            try {
+                results[idx] = await fn(items[idx], idx);
+            } catch (err) {
+                if (!firstErr) firstErr = err;
+                throw err;
+            }
+        }
+    };
+    await Promise.all(Array.from({ length: limit }, () => worker()));
+    return results;
+}
 const DEFAULT_SYSTEMONE_ENDPOINT = 'https://api.subq.ai/v1/systemone';
 const DEFAULT_DECISION_MODEL = 'gemini-decision-1';
 const DEFAULT_SYSTEMONE_MODEL = 'subq-snap-1.3';
@@ -1117,6 +1147,7 @@ export async function runDecisionPoolSearch(
         bm25Hits = [],
         extraSceneIds = [],
         retrievalLimits = null,
+        maxConcurrency = undefined,
         skipArcPrefilter = false,
         limit = 10,
         maxPerArc = 4,
@@ -1132,6 +1163,7 @@ export async function runDecisionPoolSearch(
     }
 
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveConcurrency = resolveOptionalLimit(lim.maxConcurrency ?? maxConcurrency, DEFAULT_BATCH_CONCURRENCY);
     const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
         ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
         : maxPerArc;
@@ -1165,12 +1197,14 @@ export async function runDecisionPoolSearch(
 
     const directFullScene = Boolean(skipArcPrefilter);
 
-    // Shot 1: parallel noul across pools (skipped when caller scoped arc_ids or small catalog on SystemOne)
+    // Shot 1: bounded-concurrency noul across pools (skipped when caller scoped arc_ids or small catalog on SystemOne)
     let splitRot = 0;
     const poolResults = directFullScene
         ? []
-        : await Promise.all(
-        pools.map(async (pool, idx) => {
+        : await mapWithConcurrency(
+        pools,
+        effectiveConcurrency,
+        async (pool, idx) => {
             const subResults = await runWithAutoSplit(
                 pool.entries,
                 async (entries) => {
@@ -1212,7 +1246,8 @@ export async function runDecisionPoolSearch(
             const mergedAnswers = {};
             for (const d of subResults) Object.assign(mergedAnswers, d?.answers || {});
             return { pool, data: { answers: mergedAnswers } };
-        })
+        },
+        signal
     );
 
     const arcEntryMap = new Map(visibleArcs.map((v) => [String(v.arc.arc_id), v]));
@@ -1385,8 +1420,10 @@ export async function runDecisionPoolSearch(
         shot2Batches.push(candidates);
     }
     let shot2SplitRot = 0;
-    const shot2Nested = await Promise.all(
-        shot2Batches.map((batch, bIdx) =>
+    const shot2Nested = await mapWithConcurrency(
+        shot2Batches,
+        effectiveConcurrency,
+        (batch, bIdx) =>
             runWithAutoSplit(
                 batch,
                 async (subBatch) => {
@@ -1416,8 +1453,8 @@ export async function runDecisionPoolSearch(
                     return { batch: subBatch, ans: r2.answers };
                 },
                 signal
-            )
-        )
+            ),
+        signal
     );
     const shot2Results = shot2Nested.flat();
 
@@ -1472,6 +1509,7 @@ export async function runChunkedRerankSearch(
         bm25Hits = [],
         extraSceneIds = [],
         retrievalLimits = null,
+        maxConcurrency = undefined,
         chunkSize = 30,
         limit = 10,
         maxPerArc = 4,
@@ -1487,6 +1525,7 @@ export async function runChunkedRerankSearch(
     }
 
     const lim = retrievalLimits && typeof retrievalLimits === 'object' ? retrievalLimits : {};
+    const effectiveConcurrency = resolveOptionalLimit(lim.maxConcurrency ?? maxConcurrency, DEFAULT_BATCH_CONCURRENCY);
     const effectiveMaxPerArc = lim.maxPerArc !== undefined && lim.maxPerArc !== '' && lim.maxPerArc !== null
         ? resolveOptionalLimit(lim.maxPerArc, maxPerArc)
         : maxPerArc;
@@ -1502,8 +1541,10 @@ export async function runChunkedRerankSearch(
         for (let i = 0; i < items.length; i += step) {
             chunks.push(items.slice(i, i + step));
         }
-        const results = await Promise.all(
-            chunks.map(async (slice) => {
+        const results = await mapWithConcurrency(
+            chunks,
+            effectiveConcurrency,
+            async (slice) => {
                 const docs = slice.map(textFn);
                 const r = await requestSceneRerank(enrichedQuery, docs, rrOpts, { signal });
                 return (r || [])
@@ -1511,7 +1552,8 @@ export async function runChunkedRerankSearch(
                     .filter((x) => x.item)
                     .sort((a, b) => b.score - a.score)
                     .slice(0, Math.min(topPerChunk, docs.length));
-            })
+            },
+            signal
         );
         return results.flat().sort((a, b) => b.score - a.score);
     }
