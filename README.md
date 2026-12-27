@@ -1,3 +1,5 @@
+[English](./README.en.md) | **简体中文**
+
 # LoreCodex (`st-tree-lore`)
 
 [![CI](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml/badge.svg)](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml)
@@ -9,7 +11,7 @@
 
 **LoreCodex 是为同人创作与角色扮演而生的 AI 司书。** 给它一部小说、一套游戏剧情或一本剧本，它会顺着你们的话题翻阅原作，把选中的场景和导读交给写回复的模型。你也可以跟着它一起读。
 
-[安装与试用](#start) · [下载酒馆插件](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) · [从历史里挑选原幕](#history) · [性能实测](#performance) · [其他发行包](#packages) · [English](./README.en.md)
+[安装与试用](#start) · [下载酒馆插件](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) · [从历史里挑选原幕](#history) · [性能实测](#performance) · [其他发行包](#packages)
 
 支持 SillyTavern 和 TauriTavern。酒馆扩展无需另开后台，无需向量数据库。检索模型需自行配置。
 
