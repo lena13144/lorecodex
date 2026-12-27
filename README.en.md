@@ -1,3 +1,5 @@
+**English** | [简体中文](./README.md)
+
 # LoreCodex (`st-tree-lore`)
 
 [![CI](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml/badge.svg)](https://github.com/lena13144/lorecodex/actions/workflows/ci.yml)
@@ -23,7 +25,7 @@ Import a novel or a script. Talk to a character, or try writing the scene where 
 
 You can follow the Librarian’s trail and read the pages it opened. It might be looking for the day those two parted. You might stop along the way and spend a rainy afternoon in their company.
 
-[Get started](#start) · [Download v4.3.0](https://github.com/lena13144/lorecodex/releases/tag/v4.3.0) · [Reuse a scene](#history) · [简体中文](./README.md)
+[Get started](#start) · [Download v4.3.0](https://github.com/lena13144/lorecodex/releases/tag/v4.3.0) · [Reuse a scene](#history)
 
 ### Which mode should I use?
 
