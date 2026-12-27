@@ -786,6 +786,7 @@ export async function runSemanticWorldbookSearch({
     const fullCacheKey = `${String(context.chatId || '')}|${queryBundle.cacheKey}|${requestedMode}|${cfgSig}|${catalogRevision}|${[...mutedSet].sort().join(',')}`;
 
     // 0ms Swipe Cache check
+    if (config.refreshCache) swipeCache.delete(fullCacheKey);
     if (!config.bypassCache && swipeCache.has(fullCacheKey)) {
         const cached = swipeCache.get(fullCacheKey);
         if (Date.now() - cached.ts <= DEFAULT_SWIPE_CACHE_TTL_MS) {

@@ -179,6 +179,7 @@ node examples/result_processor_offline_demo.mjs
   - 所有酒馆宏（`{{...}}`）与伪造闭合标签（`</...>`）均会被转义。
   - 追加文本作为低优先级的「第三方表演参考」合并在 LoreCodex 原有 XML 标签内部，不能更改注入角色、深度或优先级。
 - **缓存与重生成**：`lastRetrievalCache` 仅保存基础结果与只读基础快照，**绝不缓存第三方追加文本**。重生成命中缓存时复用 `retrievalId`，分配新 `requestId`，刷新 `generationType`、`userFloor`、`targetFloor`、`swipeId` 与 `cacheHit: true`，重新运行已授权处理器且不累积旧输出。
+- **手动复用**可跨楼层。「下次复用」只生效一次，「持续复用」对开启期间的每次回复生效。复用时 `cacheHit` 为 `true`，`retrievalId`、场景和人物沿用上次检索，`query` 和楼层信息来自当前对话。处理器仍按本次请求运行。关闭持续复用后，下一次回复重新检索。
 - **取消与失效**：监听 `CHAT_CHANGED`、`GENERATION_STOPPED`、新一轮生成抢占，以及运行中注销/撤销授权。旧请求被取消或会话/角色卡/书库/进度/资料版本变化后，立即丢弃结果，绝不覆盖新提示词、旧缓存或错误消费手选原幕。
 
 ---

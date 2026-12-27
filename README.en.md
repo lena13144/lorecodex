@@ -102,6 +102,10 @@ Keep the top **启用** toggle on in the sidebar, select your corpus, and set yo
 
 You can pick scenes **previously selected** in this corpus. They use context space and clear after injection. Pick them again before regenerating. Reloading or switching chats or corpora also clears your picks.
 
+**Still in the same scene?** Turn on **持续复用** or type `/lorereuse hold` to keep the same guide and sources across messages, continuations, and rerolls. Switching it off or typing `/lorereuse off` forces a fresh search on the next reply, even on a reroll.
+
+For one reply, click **下次复用** or type `/lorereuse`. Click **取消复用** to cancel. Both modes skip worldbook and corpus searches, even with automatic reroll reuse off. Reloading, switching chats or corpora, or changing spoiler limits clears the request. Hand-picked scenes take priority and stay single-use.
+
 **Inspect timing.** Open **上次检索 → 耗时明细** for the stages before writing starts. **检索耗时明细** in a saved run shows individual requests and retry delays. Cache usage appears when the provider reports it.
 
 > **Known issues in v4.3.0**　Simultaneous saves in chat and the workbench can overwrite a history entry. Let one finish before starting the other. Opening a whole chapter for the first time may take longer.
@@ -164,6 +168,7 @@ For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, t
 ### 4. Slash Commands
 - `/loreui` — Open the embedded workbench
 - `/lorecodex [on|off]` — Toggle LoreCodex retrieval
+- `/lorereuse` — Reuse once. Use `/lorereuse hold` for ongoing reuse and `/lorereuse off` to stop.
 - `/lorecorpus <corpus_id>` — Switch active corpus
 - `/loreorder <n|off>` — Set or clear the spoiler chapter limit
 - `/lorepov <character>` — Set active POV (scenes where the POV character is absent are marked as background/hearsay)
