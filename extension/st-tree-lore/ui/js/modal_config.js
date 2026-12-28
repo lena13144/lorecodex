@@ -1441,7 +1441,7 @@ export async function openStSettingsModal() {
             <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;">
               <div class="fld-group">
                 <label class="fld">对话轮数</label>
-                <input id="stRecentTurns" type="number" min="1" max="15" value="${Number(st.recentTurns) || 5}" />
+                <input id="stRecentTurns" type="number" min="1" max="15" value="${Number(st.recentTurns) || 2}" />
               </div>
               <div class="fld-group">
                 <label class="fld">最大幕数 (0=自决)</label>
@@ -1515,7 +1515,7 @@ export async function openStSettingsModal() {
         const patch = {
           maxOrder: parsedMaxOrder,
           pov: $('#stPov').value.trim(),
-          recentTurns: Math.max(1, Math.floor(Number($('#stRecentTurns').value) || 5)),
+          recentTurns: Math.max(1, Math.floor(Number($('#stRecentTurns').value) || 2)),
           maxScenes: Math.max(0, Math.floor(Number($('#stMaxScenes').value) || 0)),
           maxTurns: Math.min(12, Math.max(2, Math.floor(Number($('#stMaxTurns').value) || 8))),
           depth: Math.max(0, Math.floor(Number($('#stDepth').value) || 0)),

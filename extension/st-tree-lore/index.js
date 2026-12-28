@@ -79,7 +79,7 @@ const defaultSettings = {
     ragServer: 'http://127.0.0.1:5240',
     corpus: '',
     maxOrder: null,
-    recentTurns: 5,
+    recentTurns: 2,
     maxScenes: 0,
     maxTurns: 8,
     pov: '',
@@ -219,7 +219,7 @@ function retrievalCacheKey(cfg, msgs, recentChat, scope, revisions) {
 function retrievalScope(cfg, ctx) {
     return JSON.stringify([
         ctx?.chatId, ctx?.groupId, ctx?.characterId, ctx?.name1, ctx?.name2, currentWikiKey(ctx, cfg),
-        isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg), historyLimit(cfg),
+        isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg), historyLimit(cfg), chatTimeline(cfg),
         cfg.loreSenseEnabled ? [worldInfoMod?.selected_world_info, ctx?.characters?.[ctx.characterId]?.data?.extensions?.world,
             cfg.loreSenseMode, cfg.loreSenseMaxChars, cfg.loreSenseMaxEntries, cfg.loreSenseThreshold, cfg.loreSenseCrossfire] : null,
         isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : resolveActiveCorpusId(cfg),
@@ -235,7 +235,7 @@ function retrievalScope(cfg, ctx) {
         normalizeMaxOrder(cfg.maxOrder),
         normalizeMaxScenes(cfg.maxScenes),
         normalizeMaxTurns(cfg.maxTurns),
-        Math.max(1, Number(cfg.recentTurns) || 5),
+        Math.max(1, Number(cfg.recentTurns) || 2),
         cfg.pov || '',
         cfg.customXmlTag || '',
         cfg.customHeader || '',
@@ -513,7 +513,7 @@ function extractSessionRecall(mes) {
 }
 
 function collectRecentChat(chat, maxTurns, stripTags = '') {
-    const turns = Math.max(1, Number(maxTurns) || 5);
+    const turns = Math.max(1, Number(maxTurns) || 2);
     return (chat || [])
         .filter(m => m && !m.is_system && m.mes && !String(m.mes).startsWith('[Pi 工作流]'))
         .slice(-(turns * 2))
@@ -522,7 +522,7 @@ function collectRecentChat(chat, maxTurns, stripTags = '') {
             return {
                 role: m.is_user ? 'user' : 'assistant',
                 name: m.name || '',
-                text: t.length <= 3500 ? t : (t.slice(0, 1200) + '\n…\n' + t.slice(-2300)),
+                text: t,
             };
         })
         .filter(m => m.text);
@@ -1007,7 +1007,24 @@ function carryKey(cfg) {
         isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg)]);
 }
 
+function chatTimeline(cfg) {
+    return cfg.timelineByChat?.[carryKey(cfg)];
+}
+
+function renderTimeline(cfg) {
+    const range = chatTimeline(cfg);
+    const available = Boolean(getContext()?.chatId && wikiCorpus(cfg));
+    const end = historyLimit(cfg);
+    $('#lorecodex_timeline_from').val(range?.from ?? '');
+    $('#lorecodex_timeline_to').val(range?.to ?? '');
+    $('#lorecodex_timeline_apply').prop('disabled', !available);
+    $('#lorecodex_timeline_clear').prop('disabled', !range);
+    $('#lorecodex_timeline_status').text(!available ? '请先打开聊天并选择书库' : !range ? '未限定'
+        : end < range.from ? '起点超过防剧透上限' : `序 ${range.from}–${end}${end < range.to ? '（受防剧透限制）' : ''}`);
+}
+
 function renderCarry(cfg) {
+    renderTimeline(cfg);
     if (carryScope !== carryKey(cfg)) carriedNodes.clear();
     renderReuse(cfg);
     const box = $('#lorecodex_carry');
@@ -1026,15 +1043,17 @@ function renderCarry(cfg) {
 function historyLimit(cfg) {
     const gate = corporaMap.get(wikiCorpus(cfg))?.spoiler_gate;
     const requested = normalizeMaxOrder(cfg.maxOrder) ?? (gate?.enabled ? gate.default_max_order : 0);
-    return Math.min(requested > 0 ? requested : Infinity, gate?.hard_cap > 0 ? gate.hard_cap : Infinity);
+    return Math.min(requested > 0 ? requested : Infinity, gate?.hard_cap > 0 ? gate.hard_cap : Infinity,
+        chatTimeline(cfg)?.to ?? Infinity);
 }
 
-function historyOptions(runs, corpus, limit) {
+function historyOptions(runs, corpus, limit, from) {
     return runs.filter(r => r.corpus_id === corpus && !r.output?.skip && Array.isArray(r.output?.scenes))
         .map(r => ({
             time: new Date(r.ts || r.at).toLocaleString('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit' }),
             query: String(r.input?.query || r.input?.onDemand || '根据对话找到的原文').slice(0, 80),
             scenes: r.output.scenes.filter(s => s?.node_id && s.text &&
+                (!from || s.order >= from) &&
                 (!Number.isFinite(limit) || s.order == null || (s.order > 0 && s.order <= limit))),
         })).filter(r => r.scenes.length);
 }
@@ -1059,7 +1078,7 @@ async function showHistory(picker, cfg) {
             runs = (await response.json()).runs;
         }
         if (!picker.open || scope !== carryKey(cfg) || limit !== historyLimit(cfg)) return;
-        const options = historyOptions(runs, corpus, limit);
+        const options = historyOptions(runs, corpus, limit, chatTimeline(cfg)?.from);
         if (!options.length) {
             list.textContent = '当前书库和进度下还没有可选的原文。聊天中找到并保存原文后，就能在这里选。开启本局记忆便签的对话不会保存检索记录。';
             return;
@@ -1524,6 +1543,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
     const corpusId = resolveActiveCorpusId(cfg);
     const corpusMeta = corpusId ? (corporaMap.get(corpusId) || null) : null;
     const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const timeline = chatTimeline(cfg);
     const fastRecall = fastRecallBundle?.fastRecall || null;
     const rawFastWorldbookEntries = Array.isArray(fastRecallBundle?.worldbookEntries) ? fastRecallBundle.worldbookEntries : [];
     const noCorpusPassThrough = isNoCorpusConfigured(cfg) && !wiki;
@@ -1559,12 +1579,17 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
                 maxScenes: normalizeMaxScenes(cfg.maxScenes),
                 maxTurns: normalizeMaxTurns(cfg.maxTurns),
                 maxOrder: maxOrder === null ? undefined : maxOrder,
+                timeline,
                 pov: cfg.pov || '',
                 apiConfig: buildApiConfig(cfg),
                 ...(fastRecall ? { fastRecall } : {}),
                 ...(wiki ? { roleWiki: { pages: wiki.pages, allowDraft: wiki.allowDraft, session: wiki.session, canon: wiki.canon } } : {}),
                 ...(sessionRecall?.length ? { disableMemoryWrite: true } : {}),
             }, { onProgress: (d) => { if (!signal.aborted) updateRetrievalProgress({ ...d, ms: (d.ms || 0) + (fastRecallBundle?.senseMs || 0) }); }, signal, timer });
+            if (signal.aborted) return true;
+            if (timeline && (data.min_order !== timeline.from || !(data.max_order <= timeline.to && data.max_order >= timeline.from))) {
+                throw new Error('检索服务未确认手动时间线，请同步更新 LoreCodex 服务端');
+            }
             if (timer.phases.book == null) timer.mark('remote');
         } catch (err) {
             if (signal.aborted) return true;
@@ -1653,7 +1678,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         const local = isUsingLocalEngine(cfg);
         const server = getServerBase(cfg);
         // Zero explicitly disables the default cutoff. The engine still enforces its hard cap.
-        const gate = limit ?? maxOrder;
+        const gate = timeline ? Math.min(historyLimit(cfg), limit || Infinity) : limit ?? maxOrder;
         const reads = await Promise.allSettled(carry.map(id => readOriginalScene(corpusId, id, gate, local, server, signal)));
         if (signal.aborted || currentChatId !== getContext()?.chatId) return true;
         if (carryScope !== carryKey(cfg) || normalizeMaxOrder(cfg.maxOrder) !== maxOrder ||
@@ -1662,6 +1687,7 @@ async function runTreeRetrieval(cfg, ctx, recentChat, { query, onDemand, session
         for (const [i, result] of reads.entries()) {
             const sc = result.value;
             if (!carriedNodes.has(carry[i]) || !sc?.text || sc.blocked || sc.node_id !== carry[i] ||
+                (timeline && !(sc.order >= timeline.from)) ||
                 (gate > 0 && sc.order != null && !(sc.order > 0 && sc.order <= gate))) continue;
             const text = [sc.text, ...(sc.characters || [])].join('\n').toLowerCase();
             extra.push({ ...sc, present: terms.some(t => text.includes(t.toLowerCase())) });
@@ -1841,7 +1867,7 @@ async function loadTurnWikiState(cfg, ctx, msgs, chatIdAtStart, externalRecall) 
     ]);
     const memory = session?.enabled ? { key: sessionKey, stored: session, state: sessionState(msgs, session) } : null;
     const cardWiki = stored?.enabled && (stored.pages?.length || stored.allowDraft) ? stored : null;
-    const maxOrder = normalizeMaxOrder(cfg.maxOrder);
+    const maxOrder = chatTimeline(cfg) ? historyLimit(cfg) : normalizeMaxOrder(cfg.maxOrder);
     const roles = activeCardRoles(adapted, maxOrder);
     // People handed to the native lorebook must not be injected a second time from the shared original.
     const handed = new Set((adapted?.roles || []).filter(p => p.native).map(p => p.name));
@@ -2546,7 +2572,7 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
         const fastRecallBundle = manualReuse ? null : await runLoreSenseWorldbook(chat, type, ctrl.signal, {
             forceFresh: lastRetrievalCache?.forceFresh,
             wiki: wikiState.wiki,
-            maxOrder: normalizeMaxOrder(cfg.maxOrder),
+            maxOrder: chatTimeline(cfg) ? historyLimit(cfg) : normalizeMaxOrder(cfg.maxOrder),
             aliases: getActiveCorpusAliases(cfg),
             deferInjection: true,
         });
@@ -2652,7 +2678,7 @@ jQuery(async () => {
             maxOrder: normalizeMaxOrder(cfg.maxOrder),
             maxScenes: normalizeMaxScenes(cfg.maxScenes),
             maxTurns: normalizeMaxTurns(cfg.maxTurns),
-            recentTurns: Math.max(1, Number(cfg.recentTurns) || 5),
+            recentTurns: Math.max(1, Number(cfg.recentTurns) || 2),
             depth: normalizeDepth(cfg.depth),
             pov: cfg.pov || '',
             reuseOnReroll: cfg.reuseOnReroll !== false,
@@ -2841,6 +2867,7 @@ jQuery(async () => {
     };
 
     const renderCorpusDropdown = () => {
+        renderTimeline(cfg);
         const sel = $('#lorecodex_corpus').empty();
         const entries = [...corporaMap.values()];
         if (!entries.length) {
@@ -3100,6 +3127,17 @@ jQuery(async () => {
                     </div>
 
                     <div id="lorecodex_active_badges" class="lorecodex-row" style="gap:5px;display:none;"></div>
+                    <details class="lorecodex-resources lorecodex-adv">
+                        <summary><strong>手动时间线</strong> · <span id="lorecodex_timeline_status" role="status"></span></summary>
+                        <div class="lorecodex-muted">仅对这段聊天和当前书库生效。按目录序数查找原文，包含两端，仍遵守防剧透上限。</div>
+                        <div class="lorecodex-row">
+                            <input class="text_pole" id="lorecodex_timeline_from" aria-label="起始序数" type="number" min="1" placeholder="起始序" style="flex:1;min-width:0;">
+                            <span>至</span>
+                            <input class="text_pole" id="lorecodex_timeline_to" aria-label="结束序数" type="number" min="1" placeholder="结束序" style="flex:1;min-width:0;">
+                            <button type="button" id="lorecodex_timeline_apply" class="lorecodex-ghost-btn sm">应用</button>
+                            <button type="button" id="lorecodex_timeline_clear" class="lorecodex-ghost-btn sm">解除</button>
+                        </div>
+                    </details>
                 </div>
 
                 <div id="lorecodex_llm_box" class="lorecodex-sec">
@@ -3688,6 +3726,34 @@ jQuery(async () => {
             .attr('title', cfg.uiTheme === 'paper' ? '切换到墨灯深色模式' : '切换到素笺浅色模式');
     });
 
+    const setTimeline = (range) => {
+        if (!getContext()?.chatId || !wikiCorpus(cfg)) return;
+        const key = carryKey(cfg);
+        if (range) (cfg.timelineByChat ??= {})[key] = range;
+        else delete cfg.timelineByChat?.[key];
+        saveSettingsDebounced();
+        dataVersion++;
+        activeRetrievalAbort?.abort();
+        clearInjection(cfg);
+        clearLoreSenseInjection();
+        clearLoreSenseSwipeCache?.();
+        lastRetrievalCache = lastInjectionSnapshot = lastLoreSenseSnapshot = null;
+        carriedNodes.clear();
+        $('#lorecodex_history').prop('open', false);
+        renderCarry(cfg);
+        renderLastPreview(cfg);
+        renderLoreSensePreview();
+    };
+    $('#lorecodex_timeline_apply').on('click', () => {
+        const from = Number($('#lorecodex_timeline_from').val());
+        const to = Number($('#lorecodex_timeline_to').val());
+        if (!Number.isSafeInteger(from) || !Number.isSafeInteger(to) || from < 1 || to < from) {
+            return toastr.warning('请输入正整数，起始序不能大于结束序');
+        }
+        setTimeline({ from, to });
+    });
+    $('#lorecodex_timeline_clear').on('click', () => setTimeline(null));
+
     $('#lorecodex_corpus').on('change', function () {
         cfg.corpus = $(this).val();
         renderCarry(cfg);
@@ -3817,7 +3883,7 @@ jQuery(async () => {
             if (p.maxOrder !== undefined) cfg.maxOrder = normalizeMaxOrder(p.maxOrder);
             if (p.maxScenes !== undefined) cfg.maxScenes = normalizeMaxScenes(p.maxScenes);
             if (p.maxTurns !== undefined) cfg.maxTurns = normalizeMaxTurns(p.maxTurns);
-            if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 5);
+            if (p.recentTurns !== undefined) cfg.recentTurns = Math.max(1, Number(p.recentTurns) || 2);
             if (p.depth !== undefined) cfg.depth = Math.max(0, Number(p.depth) || 0);
             if (p.pov !== undefined) cfg.pov = String(p.pov || '').trim();
             if (p.maxOrder !== undefined || p.pov !== undefined) {
