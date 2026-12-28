@@ -366,7 +366,7 @@ async function testRetrievalLadder() {
     failRank = false;
     const chat = { chatBase: llm.llmBase, chatKey: llm.llmKey, llmStream: false };
     for (const [cfg, engine] of [[{}, 'local-direct'], [rr, 'rerank-direct'], [{ ...dec, ...rr }, 'rerank-direct'],
-      [chat, 'local-direct'], [{ ...chat, ...rr, retrievalMode: 'low-cost' }, 'rerank-direct']]) {
+      [chat, 'local-direct']]) {
       const steps = [];
       const out = await agent.search(payload, cfg, { onProgress: d => steps.push(d) });
       assert.equal(out.engine, engine, out.fallback_note);
@@ -1307,11 +1307,12 @@ export async function testStExtension() {
       const uiHandlers = {};
       const uiProps = {};
       globalThis.$ = (sel) => {
-        if (['#lorecodex_enabled', '#lorecodex_bind_toggle', '#lorecodex_reuse', '#lorecodex_reuse_hold'].includes(sel)) {
+        if (String(sel).startsWith('#lorecodex_timeline_') || ['#lorecodex_enabled', '#lorecodex_bind_toggle', '#lorecodex_reuse', '#lorecodex_reuse_hold'].includes(sel)) {
           const base = prevDollar(sel);
           return {
             ...base,
             on(ev, fn) { (uiHandlers[`${sel}:${ev}`] ||= []).push(fn); return this; },
+            val(v) { if (arguments.length) uiProps[sel] = v; return uiProps[sel]; },
             prop(k, v) {
               if (arguments.length >= 2) { uiProps[`${sel}:${k}`] = v; return this; }
               return uiProps[`${sel}:${k}`];
@@ -1346,6 +1347,29 @@ export async function testStExtension() {
         for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
         assert.strictEqual(settings.maxOrder, 9, 'switching back to bound char must preserve updated maxOrder');
         assert.strictEqual(settings.pov, '主角B', 'switching back to bound char must preserve updated pov');
+
+        const originalSearch = lc.searchResult;
+        lc.searchResult = p => ({ ...originalSearch(p), min_order: p.timeline?.from, max_order: p.timeline?.to });
+        lc.context.chatId = 'parallel';
+        const same = [userMsg('平行线继续')];
+        await run(same);
+        $('#lorecodex_timeline_from').val('1');
+        $('#lorecodex_timeline_to').val('3');
+        uiHandlers['#lorecodex_timeline_apply:click'][0]();
+        await run(same);
+        assert.deepEqual(lc.payloads[0].timeline, { from: 1, to: 3 });
+        assert.equal(lc.payloads[0].maxOrder, 9);
+        lc.context.chatId = 'canon';
+        await run(same);
+        assert.equal(lc.payloads[0].timeline, undefined);
+        lc.context.chatId = 'parallel';
+        for (const fn of lc.listeners.CHAT_CHANGED || []) fn();
+        assert.equal($('#lorecodex_timeline_to').val(), 3);
+        uiHandlers['#lorecodex_timeline_clear:click'][0]();
+        await run(same);
+        assert.equal(lc.payloads[0].timeline, undefined);
+        delete lc.context.chatId;
+        lc.searchResult = originalSearch;
 
         // 15) P1 #3: postMessage must reject mismatched origin, null origin, and about:blank iframe, and reply with expectedOrigin.
         posted.length = 0;

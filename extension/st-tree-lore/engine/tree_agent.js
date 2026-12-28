@@ -1,7 +1,7 @@
 import { stripMarkup, formatCharCount, normalizeOrder, isOrderAllowed, extractJsonObject, normalizeCorpusConfig } from './core_utils.js';
 import { postChatCompletion } from './llm_stream.js';
 import { normalizeLibrarianMemoryInBrowser, matchLibrarianNotesInBrowser, formatLibrarianHintsInBrowser, deriveLibrarianNoteInBrowser, recordLibrarianNoteInBrowser, applyLibrarianMemoryActionInBrowser } from './librarian_memory.js';
-import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, filterArcsByCharacters, rrfFuseLists, requestSceneRerank, retrievalFailureReason, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
+import { buildCharacterTimeline, buildSceneObiText, createBm25fIndex, filterArcsByCharacters, parseDecisionKeys, rrfFuseLists, requestSceneRerank, retrievalFailureReason, resolveFastEngine, runDecisionPoolSearch, runChunkedRerankSearch } from './retrieval.js';
 import { buildAgentTools, buildAgentSystemPrompt, buildLowCostSystemPrompt } from './prompts.js';
 import { createWikiReader, verifyCanonFacts, visibleCanonFacts, canonReady, canonAliases, canonPage, textMentionsAny, mentionOffset, reportedSpeech } from './role_wiki.js';
 import { researchStep } from './canon_research.js';
@@ -933,6 +933,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
     }
 
     async function searchLowCost(payload, apiCfg, { timing, onProgress = null, signal = null, t0, maxOrder, maxScenes, pov, visibleArcs, allowedIds }) {
+        if (!parseDecisionKeys(apiCfg?.decisionKeys || apiCfg?.decisionKey).length) {
+            throw Object.assign(new Error('低成本决策二跳需要配置 Decision API Key，已禁止 BM25/Chat 降级'), { configurationError: true });
+        }
         const query = String(payload.query || '').trim();
         const recentChat = Array.isArray(payload.recentChat) ? payload.recentChat : [];
         const sessionRecall = Array.isArray(payload.sessionRecall) ? payload.sessionRecall : [];
@@ -1116,6 +1119,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     }
                 } catch (e) {
                     if (signal?.aborted) throw e;
+                    if (apiCfg?.retrievalMode === 'low-cost') throw e;
                     console.warn('[LoreCodex] Decision fallback:', e?.message || e);
                     rerankStatus = `fallback:${String(e?.message || 'decision_429').slice(0, 60)}`;
                     onProgress({ stage: 'fallback', summary: 'Decision' + retrievalFailureReason(e) + ' → ' + (hasChunked ? 'Rerank' : '本地预筛') });
@@ -1153,6 +1157,9 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     rerankStatus = `fallback:${String(e?.message || 'chunked_err').slice(0, 60)}`;
                 }
             }
+        }
+        if (apiCfg?.retrievalMode === 'low-cost' && fastEngine !== 'decision') {
+            throw Object.assign(new Error('低成本决策二跳需要可用的 Decision 引擎'), { configurationError: true });
         }
         if (!rankedFused.length && fastEngine === 'legacy' && hasRerankCfg && fused.length > 4) {
             try {
