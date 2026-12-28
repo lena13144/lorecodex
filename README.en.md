@@ -66,6 +66,16 @@ LoreCodex bundles a pure-frontend engine (`browser_engine.js`) and workbench UI.
 
 Enable only one of these two installation methods. Running the original extension and the Tavern Helper version together will perform duplicate retrieval and injection.
 
+### For character-card authors
+
+To bundle LoreCodex with a character card, avoid putting the full 1.5 MB script in the card. Add this line as the Tavern Helper script content:
+
+```js
+await import('https://cdn.jsdelivr.net/gh/lena13144/lorecodex@main/examples/lorecodex-tavern-helper-loader.js');
+```
+
+The stable loader downloads the versioned main script from GitHub Releases and hands it to the Tavern page. Card authors only need to embed this line, so a new LoreCodex release does not require republishing the character card. See [`docs/TAVERN-HELPER-CARD-AUTHOR.md`](./docs/TAVERN-HELPER-CARD-AUTHOR.md) for the full guide.
+
 ### 2. Configure the Retrieval Model
 1. Click **去配置** in the sidebar, or **模型** in the top-right corner of the workbench;
 2. Enter any OpenAI-compatible **API Base URL** and **API Key** (DeepSeek, Gemini, OpenRouter, SiliconFlow, etc.), click **拉取模型** to fetch the model list, and save (leave `Max Tokens` blank to use the model's native limit).
@@ -193,6 +203,7 @@ For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, t
 | Package | Target Use Case | Contents |
 | :--- | :--- | :--- |
 | [`LoreCodex-v4.4.0-tavern-helper.json`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json) | Players who already use Tavern Helper | One global script containing the retrieval engine, settings panel, workbench, and local corpus support |
+| [`lorecodex-tavern-helper-v4.4.0.js`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/lorecodex-tavern-helper-v4.4.0.js) | Character-card authors embedding the script remotely | Versioned main script downloaded by the stable card loader and executed by the Tavern page |
 | [`lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) | SillyTavern & TauriTavern users (no backend) | `st-tree-lore` extension, `IndexedDB` / `st-files` frontend engine, embedded workbench UI, in-browser builders & sample corpus |
 | [`lorecodex-cloud-builder-kit-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-cloud-builder-kit-v4.3.0.zip) | Build corpora with cloud web AIs (Gemini / Claude / Grok, etc.) | Zero-dependency Python split/pack scripts & `AGENT_INSTRUCTIONS.md` to generate `.lorepack.json` without an external API key |
 | [`lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip) | AI Agents (DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity) | Cordis (`dsh`) plugin, MCP stdio server, Agent Skill & core tree engine |

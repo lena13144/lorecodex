@@ -23,11 +23,15 @@
   "engines": {
     "node": ">=18.0.0"
   },
+  "devDependencies": {
+    "esbuild": "0.27.7"
+  },
   "scripts": {
     "start": "node src/server.js --tree-only",
     "mcp": "node src/mcp_server.js",
     "test": "node scripts/verify.mjs --offline",
     "build:demo": "node scripts/create_demo_corpus.mjs",
+    "build:helper": "node scripts/build_tavern_helper.mjs && node scripts/verify_tavern_helper.mjs",
     "build:releases": "node scripts/build_releases.mjs",
     "sync:ui": "node scripts/sync_ui.mjs",
     "verify": "node scripts/verify.mjs"
