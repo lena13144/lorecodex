@@ -203,6 +203,10 @@ export function buildAgentTools({
     return tools;
 }
 
+function timelineRule(from, to) {
+    return `【手动时间线 · 序 ${from}–${to}】平行线或原创事件本身无需在原作出现。结合近期对话和上一回合，先查这一阶段可参考的人物关系、认知、称呼、地点与处境。不要仅因原创而跳过，也不要把原作事件当成本局既成事实。只选能具体帮助本轮的资料，不凑数；核对后没有相关依据再 skip。`;
+}
+
 export function buildAgentSystemPrompt({
     hasWiki = false,
     allowWikiDraft = false,
@@ -215,6 +219,7 @@ export function buildAgentSystemPrompt({
     categories = [],
     toneTags = [],
     onDemand = '',
+    minOrder = null,
     maxScenes = 10,
     maxChars = null,
     maxOrder = null,
@@ -236,7 +241,7 @@ export function buildAgentSystemPrompt({
     const ocHint = Array.isArray(corpusConfig.oc_examples) && corpusConfig.oc_examples.length
         ? `（如“${corpusConfig.oc_examples.join('”“')}”）`
         : '';
-    const gateRule = onDemand
+    const gateRule = minOrder ? '1. ' + timelineRule(minOrder, maxOrder) : onDemand
         ? '1. 跳过判定：本次为显式检索请求，必须查证并给出核实后的场景或设定节点。'
         : `1. 跳过与隐式承接：仅当对话属于【${corpusConfig.skip_criteria || '纯日常琐事、无关闲聊且无怀旧/设定需求'}】或未收录原创/外部设定${ocHint}时，直接输出 {"skip":true,"reason":"简述原因"}；涉及【${corpusConfig.active_recall_triggers || '过往经历、人物旧事、世界观设定或台词细节'}】时主动检索。若本轮输入极短（如“继续”“嗯”或顺承动作）但近期对话正涉及原作剧情或伏笔，须从近期对话提取焦点检索，不得因本轮字短误跳过。`;
 
@@ -311,6 +316,7 @@ export function buildLowCostSystemPrompt({
     canonicalEntities = [],
     maxScenes = 5,
     maxOrder = null,
+    minOrder = null,
     pov = '',
     fastEngine = 'legacy',
     fullText = false,
@@ -350,7 +356,8 @@ export function buildLowCostSystemPrompt({
         `请通览全部候选内容，结合近期对话消解指代（若本轮输入极短如“继续”，以近期对话正在推进的原作剧情焦点为准），只做一次判断并按「短 JSON + <guide> 标签」输出（skip=true 时省略 <guide>）：\n` +
         `{"skip":boolean,"reason":"简短理由","scene_node_ids":["最核心的代表性原文node_id"],"outline_node_ids":["其余关键阶段仅作脉络大纲的node_id"]}\n<guide>\n${guideRule}\n</guide>\n` +
         `规则：\n` +
-        `1) 仅当对话属于纯日常闲聊或原作未载的同人/原创设定时，设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n` +
+        (minOrder ? '1) ' + timelineRule(minOrder, maxOrder) + '\n' :
+            `1) 仅当对话属于纯日常闲聊或原作未载的同人/原创设定时，设 skip=true、scene_node_ids=[]、outline_node_ids=[]。\n`) +
         `2) 优先采信多路交叉命中（如[决策+正文]、[精排+正文]、[词法+正文]）或附带精确「正文线索」的幕；scene_node_ids 精选最多 ${Math.max(1, Number(maxScenes) || 5)} 幕（将注入完整原文）；若是跨章节/全景问题，把其他重要阶段放入 outline_node_ids（只注入精炼脉络大纲不塞原文）。\n` +
         `3) 所有 node_id 必须来自下方候选列表，严禁编造。\n` +
         (pov ? `4) 当前检索视角角色：${pov}。\n` : '') +

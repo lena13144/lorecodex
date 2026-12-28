@@ -223,7 +223,10 @@ function retrievalScope(cfg, ctx) {
         ctx?.chatId, ctx?.groupId, ctx?.characterId, ctx?.name1, ctx?.name2, currentWikiKey(ctx, cfg),
         isUsingLocalEngine(cfg) ? cfg.storageMode : getServerBase(cfg), historyLimit(cfg), chatTimeline(cfg),
         cfg.loreSenseEnabled ? [worldInfoMod?.selected_world_info, ctx?.characters?.[ctx.characterId]?.data?.extensions?.world,
-            cfg.loreSenseMode, cfg.loreSenseMaxChars, cfg.loreSenseMaxEntries, cfg.loreSenseThreshold, cfg.loreSenseCrossfire] : null,
+            cfg.loreSenseMode, cfg.loreSenseMaxChars, cfg.loreSenseMaxEntries, cfg.loreSenseThreshold, cfg.loreSenseCrossfire,
+            cfg.loreSenseWorldbookSelection && typeof cfg.loreSenseWorldbookSelection === 'object'
+                ? Object.keys(cfg.loreSenseWorldbookSelection).sort().map((k) => [k, cfg.loreSenseWorldbookSelection[k]])
+                : null] : null,
         isExplicitNoCorpus(cfg) ? NO_CORPUS_ID : resolveActiveCorpusId(cfg),
         Boolean(cfg.localMode),
         cfg.retrievalMode === 'low-cost' ? 'low-cost' : 'agent',
@@ -2167,16 +2170,28 @@ function renderLoreSensePreview() {
 }
 
 let loreSenseShelfOpen = false;
+let loreSenseShelfRenderSeq = 0;
 
 async function renderLoreSenseShelf() {
     const box = $('#lorecodex_loresense_shelf');
     if (!box || !box.length) return;
+    const seq = ++loreSenseShelfRenderSeq;
     if (!loreSenseShelfOpen) {
         box.empty().attr('hidden', true).hide();
         return;
     }
-    box.removeAttr('hidden').html('<div class="lorecodex-muted">正在读取当前启用的世界书…</div>').show();
+    const prevScroll = box[0]?.scrollTop || 0;
+    const prevOpen = new Map();
+    box.find('details.lorecodex-ls-book[data-ls-book-id]').each(function () {
+        prevOpen.set(this.dataset.lsBookId, this.open);
+    });
+    if (!box.children().length) {
+        box.removeAttr('hidden').html('<div class="lorecodex-muted">正在读取当前启用的世界书…</div>').show();
+    } else {
+        box.removeAttr('hidden').show();
+    }
     const books = await loadActiveStWorldbookBooks(getContext());
+    if (seq !== loreSenseShelfRenderSeq || !loreSenseShelfOpen) return;
     if (!books.length) {
         box.html('<div class="lorecodex-muted">当前没有启用的世界书。</div>');
         return;
@@ -2192,6 +2207,7 @@ async function renderLoreSenseShelf() {
         const selectable = all.filter(isLoreSenseSelectableEntry);
         const selected = book.selectedUids || new Set();
         const bookLabel = `${book.name || book.bookId} · 已选 ${selected.size}/${selectable.length}`;
+        const isOpen = prevOpen.has(book.bookId) ? prevOpen.get(book.bookId) : true;
         const rows = all.map((entry) => {
             const uid = String(entry.uid ?? entry.id ?? '');
             const reason = unavailableReason(entry);
@@ -2201,8 +2217,9 @@ async function renderLoreSenseShelf() {
                 <span><strong>${escHtml(entry.title || entry.comment || uid)}</strong><small>${escHtml(reason || (entry.keys || []).slice(0, 4).join('、') || '无关键词')}</small></span>
             </label>`;
         }).join('');
-        return `<details class="lorecodex-ls-book" open><summary>${escHtml(bookLabel)} <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="select">全选</button> <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="clear">清空</button></summary><div class="lorecodex-ls-book-entries">${rows || '<div class="lorecodex-muted">没有可供 LoreSense 选择的条目。</div>'}</div></details>`;
+        return `<details class="lorecodex-ls-book" data-ls-book-id="${escHtml(book.bookId)}"${isOpen ? ' open' : ''}><summary>${escHtml(bookLabel)} <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="select">全选</button> <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="clear">清空</button></summary><div class="lorecodex-ls-book-entries">${rows || '<div class="lorecodex-muted">没有可供 LoreSense 选择的条目。</div>'}</div></details>`;
     }).join(''));
+    if (box[0]) box[0].scrollTop = prevScroll;
     box.find('button[data-ls-book-action]').on('click', function (event) {
         event.preventDefault();
         event.stopPropagation();
@@ -2217,6 +2234,7 @@ async function renderLoreSenseShelf() {
                 : [],
         };
         saveSettingsDebounced();
+        lastRetrievalCache = null;
         clearLoreSenseSwipeCache?.();
         renderLoreSenseShelf();
         renderLoreSensePreview();
@@ -2233,6 +2251,7 @@ async function renderLoreSenseShelf() {
             book.allEntries,
         );
         saveSettingsDebounced();
+        lastRetrievalCache = null;
         clearLoreSenseSwipeCache?.();
         renderLoreSenseShelf();
         renderLoreSensePreview();

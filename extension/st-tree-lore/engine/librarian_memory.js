@@ -155,8 +155,11 @@ export function filterLibrarianNotesInBrowser(notes, maxOrder) {
     return out;
 }
 
-export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases = null, maxOrder = null, limit = 5 } = {}) {
-    const list = Array.isArray(notes) ? notes : [];
+export function matchLibrarianNotesInBrowser(notes, queryText, { expandAliases = null, maxOrder = null, allowedIds, limit = 5 } = {}) {
+    let list = Array.isArray(notes) ? notes : [];
+    // A mixed note's summary can reveal facts from any of its sources.
+    if (allowedIds) list = list.filter(note => note.refs?.every(r => allowedIds.has(r.node_id))
+        && !note.arc_refs?.length);
     const rawQuery = String(queryText || '').trim();
     if (!list.length || !rawQuery) return [];
     const lowQuery = rawQuery.toLowerCase();

@@ -331,6 +331,7 @@ function createGrepEngine(searchableScenes, corpusConfig) {
     const activeRegexes = groups.filter((g) => g.kind === 'regex').map((g) => g.re);
 
     const eligible = searchableScenes.filter((sc) => {
+      if (opts.allowedIds && !opts.allowedIds.has(sc.node_id)) return false;
       if (!isOrderAllowed(sc.order, maxOrder)) return false;
       if (categoryFilter && sc.category !== categoryFilter) return false;
       if (toneFilter && !(sc.tone_tags || []).some((t) => String(t).toLowerCase().includes(toneFilter))) {

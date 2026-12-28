@@ -82,6 +82,67 @@ try {
     assert.match(receipts[0], /据目击者说，青鸟看见了极光。/);
     assert.doesNotMatch(receipts[0], /客串/);
     assert.match(receipts[1], /strict.*零命中/);
+
+    const scoped = { query: '青鸟', timeline: { from: 2, to: 3 }, maxOrder: 0, disableMemoryWrite: true };
+    const api = { chatBase: 'https://mock.invalid/v1', chatKey: 'mock', llmStream: false };
+    const local = await search({ ...scoped, query: '继续', recentChat: [{ text: '青鸟' }] }, {});
+    assert.deepEqual(local.scenes.map(s => s.node_id), ['2'], 'use previous turn inside manual timeline');
+    assert.equal((await search({ ...scoped, maxOrder: 2 }, {})).max_order, 2);
+    assert.equal((await search({ ...scoped, timeline: { from: 1, to: 105 } }, {})).max_order, 4);
+    await assert.rejects(search({ ...scoped, maxOrder: 1 }, {}), /防剧透/);
+    await assert.rejects(search({ ...scoped, timeline: { from: 4, to: 3 } }, {}), /时间线/);
+    await assert.rejects(search({ ...scoped, retrievalMode: 'low-cost' }, {}), /Decision API Key/);
+    await assert.rejects(search({ ...scoped, retrievalMode: 'low-cost' }, api), /Decision API Key/);
+    let selected = ['0', '2', '3', '4'];
+    globalThis.fetch = async (_, init) => {
+      const body = JSON.parse(init.body);
+      if (body.questions) {
+        assert.doesNotMatch(init.body, /前来|隐藏词|星尘证言/);
+        const qs = body.questions;
+        const shot = Object.values(qs)[0]?.type;
+        const answers = {};
+        if (shot === 'noul') {
+          for (const k of Object.keys(qs)) answers[k] = { noul: 0.95 };
+        } else {
+          const state = String(body.state || body.input || '');
+          for (const [k, qDef] of Object.entries(qs)) {
+            const idx = String(qDef?.instructions || '');
+            const line = state.split('\n').find((l) => l.startsWith(idx + ' ')) || '';
+            answers[k] = { score: /青鸟独行/.test(line) ? 3 : 0 };
+          }
+        }
+        return Response.json({ answers, usage: { input_tokens: 10 } });
+      }
+      const { messages, tools, tool_choice } = body;
+      assert.match(messages[0].content, /手动时间线 · 序 2–3/);
+      assert.doesNotMatch(init.body, /前来|隐藏词|星尘证言/);
+      const results = messages.filter(m => m.role === 'tool');
+      if (tools && !results.length) assert.equal(tool_choice, 'required');
+      if (results.length) {
+        assert.match(results[0].content, /青鸟独行/);
+        assert.match(results[1].content, /blocked/);
+      }
+      const message = tools && !results.length ? {
+        role: 'assistant', tool_calls: [['grep_scenes', { query: '青鸟' }], ['read_scene', { scene_node_ids: ['0', '2', '3'] }]]
+          .map(([name, args], i) => ({ id: String(i), type: 'function', function: { name, arguments: JSON.stringify(args) } })),
+      } : { role: 'assistant', content: JSON.stringify({ skip: false, selected_nodes: selected, scene_node_ids: selected, guide: '' }) };
+      return Response.json({ choices: [{ message }] });
+    };
+    const agentRes = await search({ ...scoped, retrievalMode: 'agent' }, api);
+    assert.equal(agentRes.min_order, 2);
+    assert.equal(agentRes.max_order, 3);
+    assert.deepEqual(agentRes.scenes.map(s => s.node_id), ['2']);
+    assert.ok(agentRes.turns > 0);
+    const lowCostRes = await search({ ...scoped, retrievalMode: 'low-cost' }, { decisionKeys: 'mock', decisionBase: 'https://mock.invalid/decision', decisionModel: 'drex-max-v2' });
+    assert.equal(lowCostRes.min_order, 2);
+    assert.equal(lowCostRes.max_order, 3);
+    assert.deepEqual(lowCostRes.scenes.map(s => s.node_id), ['2']);
+    assert.equal(lowCostRes.turns, 2);
+    selected = [];
+    const empty = await search(scoped, api);
+    assert.equal(empty.skip, true);
+    assert.deepEqual(empty.scenes, []);
+    assert.deepEqual(empty.outlines, []);
   }
   const french = node.grepScenes('法语 极光');
   assert.equal(french.total, 1);

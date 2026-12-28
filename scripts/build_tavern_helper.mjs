@@ -64,8 +64,48 @@ js = js.replaceAll('SlashCommandParser.addCommandObject(', 'registerCommand(');
 const code = await bundle('helper.js', js + '\n' + read('../../scripts/tavern_helper_runtime.js'));
 assert(!code.includes('import.meta.url'));
 const jsOut = path.resolve(root, `../../dist/${releaseJsName}`);
+mkdirSync(path.dirname(jsOut), { recursive: true });
 writeFileSync(jsOut, code);
-const loader = `// LoreCodex Tavern Helper card loader. Keep this URL stable in cards.\n(async () => {\n  const host = window.parent;\n  if (!host || host === window) throw new Error('LoreCodex loader must run inside Tavern Helper');\n  if (host.__lcHelper || host.loreCodexGenerateInterceptor) {\n    host.toastr?.warning?.('请先停用其他 LoreCodex 实例并刷新酒馆');\n    return;\n  }\n  const life = host.__lcHelper = new host.AbortController();\n  const source = await fetch(${JSON.stringify(releaseJsUrl)}, { cache: 'no-store' }).then(r => {\n    if (!r.ok) throw new Error('LoreCodex 下载失败：HTTP ' + r.status);\n    return r.text();\n  });\n  if (life.signal.aborted) return;\n  const script = host.document.createElement('script');\n  script.type = 'module';\n  script.src = host.URL.createObjectURL(new host.Blob([source], { type: 'text/javascript' }));\n  script.onerror = () => { host.toastr?.error?.('LoreCodex 加载失败，请查看控制台'); };\n  host.document.head.append(script);\n})();\n`;
+const loader = `// LoreCodex Tavern Helper card loader. Keep this URL stable in cards.
+(async () => {
+  const host = window.parent;
+  if (!host || host === window) throw new Error('LoreCodex loader must run inside Tavern Helper');
+  if (host.__lcHelper || host.loreCodexGenerateInterceptor) {
+    host.toastr?.warning?.('请先停用其他 LoreCodex 实例并刷新酒馆');
+    return;
+  }
+  const life = host.__lcHelper = new host.AbortController();
+  let script = null;
+  let blobUrl = '';
+  function stop() {
+    life.abort();
+    if (host.__lcHelper === life) delete host.__lcHelper;
+    if (blobUrl) { host.URL.revokeObjectURL(blobUrl); blobUrl = ''; }
+    script?.remove();
+    script = null;
+  }
+  window.addEventListener('pagehide', stop, { once: true });
+  try {
+    const source = await fetch(${JSON.stringify(releaseJsUrl)}, { cache: 'no-store', signal: life.signal }).then(r => {
+      if (!r.ok) throw new Error('LoreCodex 下载失败：HTTP ' + r.status);
+      return r.text();
+    });
+    if (life.signal.aborted) return;
+    script = host.document.createElement('script');
+    script.type = 'module';
+    blobUrl = host.URL.createObjectURL(new host.Blob([source], { type: 'text/javascript' }));
+    script.src = blobUrl;
+    script.onerror = () => { stop(); host.toastr?.error?.('LoreCodex 加载失败，请查看控制台'); };
+    host.document.head.append(script);
+  } catch (err) {
+    stop();
+    if (err?.name !== 'AbortError') {
+      host.toastr?.error?.('LoreCodex 远程加载失败，请检查网络或跨域限制');
+      throw err;
+    }
+  }
+})();
+`;
 writeFileSync(path.resolve(root, '../../examples/lorecodex-tavern-helper-loader.js'), loader);
 const content = `(() => {
     const host = window.parent;

@@ -1119,11 +1119,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                     }
                 } catch (e) {
                     if (signal?.aborted) throw e;
-                    if (apiCfg?.retrievalMode === 'low-cost') throw e;
-                    console.warn('[LoreCodex] Decision fallback:', e?.message || e);
-                    rerankStatus = `fallback:${String(e?.message || 'decision_429').slice(0, 60)}`;
-                    onProgress({ stage: 'fallback', summary: 'Decision' + retrievalFailureReason(e) + ' → ' + (hasChunked ? 'Rerank' : '本地预筛') });
-                    if (hasChunked) tryChunked = true;
+                    throw e;
                 }
             }
             if (!rankedFused.length && tryChunked && hasChunked) {
@@ -1158,7 +1154,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
                 }
             }
         }
-        if (apiCfg?.retrievalMode === 'low-cost' && fastEngine !== 'decision') {
+        if (fastEngine !== 'decision') {
             throw Object.assign(new Error('低成本决策二跳需要可用的 Decision 引擎'), { configurationError: true });
         }
         if (!rankedFused.length && fastEngine === 'legacy' && hasRerankCfg && fused.length > 4) {
@@ -1293,126 +1289,38 @@ export function createTreeAgentCore(pack, adapters = {}) {
             };
         }
 
-        // Single-round lightweight LLM final decision (NO tools -> guaranteed 1 turn)
+        // Strict Decision two-hop: never fall back to a third Chat call (including on zero hits).
         if (typeof onProgress === 'function') {
             onProgress({ turn: 1, kind: 'content', toolNames: [] });
         }
-        const feedFullText = Boolean(apiCfg?.retrievalLimits?.lowCostFullText);
-        const sourceLabelMap = { bm25: '词法', grep: '正文', memory: '手账', neighbor: '邻幕脉络', rerank: '精排', decision: '决策' };
-        const candBlock = candidates
-            .map((c, idx) => {
-                const tags = (c._rrf?.sources || []).map((s) => (s === 'rerank' && typeof c._rrf?.rerankScore === 'number' ? `精排${c._rrf.rerankScore.toFixed(2)}` : (sourceLabelMap[s] || s)));
-                if (c._grep?.cameo) tags.push('客串');
-                const tagStr = tags.length ? `[${tags.join('+')}]` : '';
-                const head = `${idx + 1}. [${c.node_id}]${c.order ? `(序${c.order})` : ''}${tagStr} ${c.text}`;
-                if (feedFullText) {
-                    const rawEntry = textsData[c.node_id];
-                    const body = stripMarkup(typeof rawEntry === 'string' ? rawEntry : String(rawEntry?.text || '')).trim();
-                    return body ? `${head}\n${body}` : head;
-                }
-                const snip = c._grep?.snippet ? `\n   ↳ 正文线索: ${c._grep.snippet.slice(0, 120)}` : '';
-                return head + snip;
-            })
-            .join(feedFullText ? '\n\n' : '\n');
-        const recentBlock = recentChat
-            .slice(-5)
-            .map((m) => {
-                const txt = cleanRecentMessageText(m?.text || m?.mes || m?.content || '').slice(0, 240);
-                return txt ? `${m.role === 'user' ? '用户' : (m.name || '角色')}: ${txt}` : '';
-            })
-            .filter(Boolean)
-            .join('\n');
-        const librarianHints = formatLibrarianHintsInBrowser(matchedNotes);
-        const normRecall = normalizeSessionRecall(sessionRecall);
-        const sysPrompt = buildLowCostSystemPrompt({
-            corpusConfig,
-            queryContext,
-            canonicalEntities: signals.canonicalEntities || [],
-            minOrder: payload.timeline?.from,
-            maxScenes,
-            maxOrder,
-            pov,
-            fastEngine,
-            fullText: feedFullText,
-            customRetrievalPrompt: apiCfg.customRetrievalPrompt || payload.customRetrievalPrompt || '',
-        });
-        const userPrompt =
-            (normRecall.length ? `【本局记忆召回】（本局已发生的事，不是原作内容；只用于理解指代）\n${normRecall.join('\n')}\n\n` : '') +
-            (librarianHints ? `${librarianHints}\n\n` : '') +
-            (recentBlock ? `【近期对话】（仅用于理解上下文指代，不要把前几轮旧话题当成检索目标）\n${recentBlock}\n\n` : '') +
-            `【本轮用户输入】\n${query || onDemand}\n\n` +
-            `【${feedFullText ? '候选完整原文' : '候选目录书腰'}（仅可从中挑选 node_id）】\n${candBlock}`;
-
-        const decisionTwoHop = fastEngine === 'decision' && rankedFused.length > 0;
-        let rawAnswer = '';
-        let reasoning = '';
-        let promptTokens = 0;
-        let completionTokens = 0;
-        let reqMs = 0;
-        let parsed = {};
-        if (decisionTwoHop) {
-            // Decision already performed the two-hop catalog scan and scene scoring.
-            // Do not send the same broad candidate list to a third Chat call.
-            const ranked = candidates
+        const sysPrompt = '';
+        const userPrompt = '';
+        const ranked = rankedFused.length
+            ? candidates
                 .map((c) => ({ c, score: Number(c._rrf?.rerankScore ?? c._rrf?.score ?? 0) }))
-                .sort((a, b) => b.score - a.score);
-            const selected = ranked.filter((x) => x.score >= 2).slice(0, maxScenes);
-            const fallback = selected.length ? selected : ranked.filter((x) => x.score > 0).slice(0, Math.min(1, maxScenes));
-            parsed = {
-                skip: fallback.length === 0,
-                scene_node_ids: fallback.map((x) => x.c.node_id),
-                outline_node_ids: [],
-                guide: fallback.length ? `Decision 二跳命中 ${fallback.length} 幕。` : '',
-                reason: fallback.length ? '' : 'Decision 二跳未找到足够相关原文',
-            };
-            rawAnswer = JSON.stringify(parsed);
-            steps.push({
-                turn: 1,
-                kind: 'decision',
-                llm_ms: 0,
-                tool_ms: 0,
-                usage: { prompt: 0, completion: 0 },
-                reasoning: '',
-                calls: [],
-            });
-        } else {
-            const tReq = Date.now();
-            const res = await callChat({
-                timing,
-                base: apiCfg.chatBase,
-                key: apiCfg.chatKey,
-                model: apiCfg.chatModel || 'deepseek-chat',
-                messages: [
-                    { role: 'system', content: sysPrompt },
-                    { role: 'user', content: userPrompt },
-                ],
-                tools: null,
-                maxTokens: apiCfg.maxTokens,
-                temperature: apiCfg.temperature,
-                reasoningEffort: apiCfg.reasoningEffort ?? apiCfg.reasoning_effort,
-                stream: apiCfg.llmStream !== false,
-                customHeaders: apiCfg.customHeaders,
-                onDelta: typeof onProgress === 'function' ? (d) => onProgress({ turn: 1, ...d }) : null,
-                signal,
-            });
-            reqMs = Date.now() - tReq;
-            const msg = res?.choices?.[0]?.message || res?.message;
-            if (!msg?.content) throw Object.assign(new Error('模型返回为空'), { chatFailure: true });
-            rawAnswer = String(msg.content || '').trim();
-            reasoning = String(msg.reasoning_content || msg.reasoning || '').trim();
-            promptTokens = Number(res?.usage?.prompt_tokens) || 0;
-            completionTokens = Number(res?.usage?.completion_tokens) || 0;
-            parsed = extractJsonObject(rawAnswer) || {};
-            steps.push({
-                turn: 1,
-                kind: 'final',
-                llm_ms: reqMs,
-                tool_ms: 0,
-                usage: { prompt: promptTokens, completion: completionTokens },
-                reasoning,
-                calls: [],
-            });
-        }
+                .sort((a, b) => b.score - a.score)
+            : [];
+        const selected = ranked.filter((x) => x.score >= 2).slice(0, maxScenes);
+        const fallback = selected.length ? selected : ranked.filter((x) => x.score > 0).slice(0, Math.min(1, maxScenes));
+        const parsed = {
+            skip: fallback.length === 0,
+            scene_node_ids: fallback.map((x) => x.c.node_id),
+            outline_node_ids: [],
+            guide: fallback.length ? `Decision 二跳命中 ${fallback.length} 幕。` : '',
+            reason: fallback.length ? '' : 'Decision 二跳未找到足够相关原文',
+        };
+        const rawAnswer = JSON.stringify(parsed);
+        const promptTokens = 0;
+        const completionTokens = 0;
+        steps.push({
+            turn: 1,
+            kind: 'decision',
+            llm_ms: 0,
+            tool_ms: 0,
+            usage: { prompt: 0, completion: 0 },
+            reasoning: '',
+            calls: [],
+        });
         const candidateIds = new Set(candidates.map((c) => c.node_id));
         const pickedIds = Array.isArray(parsed.scene_node_ids)
             ? [...new Set(parsed.scene_node_ids.map((x) => String(x || '').trim()).filter((id) => candidateIds.has(id)))].slice(0, maxScenes)
@@ -1490,7 +1398,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
             skip: !finalScenes.length && !finalOutlines.length && !guide,
             reason: !finalScenes.length && !finalOutlines.length && !guide ? (reason || '无命中片段') : '',
             took_ms: Date.now() - t0,
-            turns: decisionTwoHop ? 2 : 1,
+            turns: 2,
             trace,
             steps,
             traversal: {
@@ -1950,10 +1858,10 @@ export function createTreeAgentCore(pack, adapters = {}) {
         };
         let result;
         let failure;
-        if (hasChat) {
+        if (lowCost || hasChat) {
             const fast = resolveFastEngine(apiCfg);
             const prefix = fast === 'decision' ? 'Decision' : fast === 'chunked-rerank' ? 'Rerank' : 'BM25F + Grep';
-            emit('engine', '使用 ' + prefix + (lowCost ? ' + 低成本单轮' : ' + 多轮推理'));
+            emit('engine', '使用 ' + prefix + (lowCost ? ' + 低成本决策二跳' : ' + 多轮推理'));
             try {
                 const opts = { timing, onProgress, signal, t0, maxOrder, maxScenes, pov, visibleArcs, allowedIds,
                     wiki, canonEnabled, canon, query, onDemand, recentChat, maxTurns, maxChars };
@@ -2823,7 +2731,7 @@ export function createTreeAgentCore(pack, adapters = {}) {
         const hydrateScene = (id) => {
             const sm = sceneMetaMap.get(id);
             const raw = textsData[id];
-            if (!sm || !raw || (allowedIds && !excerpts.has(id)) || !isOrderAllowed(sm.effective_order, maxOrder)) return null;
+            if (!sm || !raw || (allowedIds && !allowedIds.has(id)) || !isOrderAllowed(sm.effective_order, maxOrder)) return null;
             const cleanText = stripMarkup(raw.text);
             return {
                 node_id: id,

@@ -3069,6 +3069,21 @@ async function testMcpAndBrowserEngine() {
             }),
           };
         }
+        if (u.includes('/decision')) {
+          const body = JSON.parse(opts.body);
+          const qs = body.questions || {};
+          const shot = Object.values(qs)[0]?.type;
+          const state = String(body.state || body.input || '');
+          const answers = nextChatReply({ shot, qs, state, body });
+          const respObj = { answers, usage: { input_tokens: 40 } };
+          return {
+            ok: true,
+            status: 200,
+            headers: new Headers({ 'content-type': 'application/json' }),
+            text: async () => JSON.stringify(respObj),
+            json: async () => respObj,
+          };
+        }
         if (u.endsWith('/chat/completions')) {
           chatCalls += 1;
           const body = JSON.parse(opts.body);
@@ -3134,39 +3149,79 @@ async function testMcpAndBrowserEngine() {
           chatBase: 'https://mock.local/v1',
           chatKey: 'sk-test',
           chatModel: 'mock-chat',
+          decisionKeys: 'sk-decision-mock',
+          decisionBase: 'https://mock.local/decision',
+          decisionModel: 'drex-max-v2',
           retrievalMode: 'low-cost',
           llmStream: false,
         };
 
-        // 5b) Zero-vector low-cost retrieval -> 1 turn, injects full scene 0002
+        // 5a) Strict low-cost Decision mode must refuse to degrade when Decision API Key is missing
+        await assert.rejects(
+          agent.search({ query: '风雪中送干粮照顾我的那幕', maxOrder: 2 }, { ...apiCfg, decisionKeys: '' }),
+          /Decision API Key/
+        );
+
+        // 5b) Zero-vector low-cost Decision two-hop -> injects full scene 0002 with 0 chat & 0 embed calls
         chatCalls = 0;
+        nextChatReply = ({ shot, qs, state }) => {
+          const answers = {};
+          if (shot === 'noul') {
+            assert(!state.includes('终章背叛'), 'spoiler arc a5 (order=5) must be hidden from Decision Shot 1 at maxOrder=2');
+            for (const k of Object.keys(qs)) answers[k] = { noul: 0.95 };
+          } else {
+            assert(!state.includes('终章背叛'), 'spoiler scene 0003 (order=5) must be hidden from Decision Shot 2 at maxOrder=2');
+            for (const [k, qDef] of Object.entries(qs)) {
+              const line = state.split('\n').find((l) => l.startsWith(String(qDef?.instructions || '') + ' ')) || '';
+              answers[k] = { score: /雪夜分粮/.test(line) ? 3.5 : 0 };
+            }
+          }
+          return answers;
+        };
         const r1 = await agent.search({ query: '风雪中送干粮照顾我的那幕', maxOrder: 2 }, apiCfg);
         assert.strictEqual(r1.retrieval_mode, 'low-cost');
-        assert.strictEqual(r1.turns, 1, 'low-cost mode must strictly take 1 turn');
-        assert.strictEqual(chatCalls, 1, 'low-cost mode must make exactly 1 chat call');
+        assert.strictEqual(r1.turns, 2, 'low-cost Decision two-hop must report 2 turns');
+        assert.strictEqual(chatCalls, 0, 'strict low-cost Decision two-hop must never fall back to /chat/completions');
         assert.strictEqual(r1.skip, false);
         assert.strictEqual(r1.scenes.length, 1);
         assert.strictEqual(r1.scenes[0].node_id, '0002');
         assert(r1.scenes[0].text.includes('【完整原文0002】'), 'must inject full lossless scene text');
 
-        // 5c) Spoiler gate + hallucinated ID guard: even if LLM outputs 0003 (order=5) or 9999, blocked!
-        nextChatReply = () => ({ skip: false, scene_node_ids: ['0003', '9999'], guide: '试图剧透' });
+        // 5c) Spoiler gate + zero-score skip: future arc is never shown and 0 scores skip without calling Chat
+        nextChatReply = ({ shot, qs, state }) => {
+          assert(!state.includes('揭示背叛的惊人真相') && !state.includes('【完整原文0003】'), 'spoiler node (order>maxOrder) must never reach Decision');
+          const answers = {};
+          for (const k of Object.keys(qs)) answers[k] = shot === 'noul' ? { noul: 0.9 } : { score: 0 };
+          return answers;
+        };
         const rSpoiler = await agent.search({ query: '终章背叛的真相是什么？', maxOrder: 2 }, apiCfg);
-        assert.strictEqual(rSpoiler.scenes.length, 0, 'spoiler node (order>maxOrder) and hallucinated ID must be blocked');
+        assert.strictEqual(rSpoiler.scenes.length, 0, 'spoiler node (order>maxOrder) must be blocked');
         assert.strictEqual(rSpoiler.skip, true);
+        assert.strictEqual(chatCalls, 0, 'zero-hit Decision must skip without falling back to Chat');
 
         // 5d) Casual chat skip
-        nextChatReply = () => ({ skip: true, reason: '纯闲聊', scene_node_ids: [], guide: '' });
         const rSkip = await agent.search({ query: '今天天气不错呀', maxOrder: 2 }, apiCfg);
         assert.strictEqual(rSkip.skip, true);
         assert.strictEqual(rSkip.scenes.length, 0);
 
-        // 5e) Pure BM25 + alias grep zero-vector retrieval
-        nextChatReply = () => ({ skip: false, scene_node_ids: ['0001'], guide: '雷达室信号' });
+        // 5e) Decision two-hop alias hit -> injects 0001, zero /embeddings calls
+        nextChatReply = ({ shot, qs, state }) => {
+          const answers = {};
+          if (shot === 'noul') {
+            for (const k of Object.keys(qs)) answers[k] = { noul: 0.95 };
+          } else {
+            for (const [k, qDef] of Object.entries(qs)) {
+              const line = state.split('\n').find((l) => l.startsWith(String(qDef?.instructions || '') + ' ')) || '';
+              answers[k] = { score: /星港雷达室/.test(line) ? 3.2 : 0 };
+            }
+          }
+          return answers;
+        };
         const rFallback = await agent.search({ query: 'Zero-7 雷达信号', maxOrder: 2 }, apiCfg);
         assert.strictEqual(rFallback.skip, false);
         assert.strictEqual(rFallback.scenes[0]?.node_id, '0001');
         assert.strictEqual(embedCalls, 0, 'zero-vector engine must never call /embeddings');
+        assert.strictEqual(chatCalls, 0, 'strict low-cost Decision two-hop must never call /chat/completions');
         // 5f) Domain-Trie BM25F unit regression: whole-word entity, alnum subtoken, stopword drop, field weights & allowedIds gate
         const bmIdx = beMod.createBm25fIndex(
           [
@@ -3270,24 +3325,38 @@ async function testMcpAndBrowserEngine() {
         };
         const cfAgent = beMod.createBrowserTreeAgent(cfPack);
         let cfEmbedCalls = 0;
-        let cfEmbedInputCount = 0;
-        let cfLastSys = '';
-        let cfLastUser = '';
+        let cfChatCalls = 0;
+        let cfShot2State = '';
         globalThis.fetch = async (url, init) => {
           const u = String(url);
           if (u.endsWith('/embeddings')) {
             cfEmbedCalls += 1;
             const body = JSON.parse(init.body);
             const inputs = Array.isArray(body.input) ? body.input : [body.input];
-            cfEmbedInputCount = inputs.length;
             const payload = JSON.stringify({
               data: inputs.map((_, i) => ({ index: i, embedding: [0.1, 0.99, 0, 0] })),
             });
             return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
           }
-          const body = JSON.parse(init.body);
-          cfLastSys = body.messages?.[0]?.content || '';
-          cfLastUser = body.messages?.[1]?.content || '';
+          if (u.includes('/decision')) {
+            const body = JSON.parse(init.body);
+            const qs = body.questions || {};
+            const shot = Object.values(qs)[0]?.type;
+            const state = String(body.state || body.input || '');
+            const answers = {};
+            if (shot === 'noul') {
+              for (const k of Object.keys(qs)) answers[k] = { noul: 0.95 };
+            } else {
+              cfShot2State = state;
+              for (const [k, qDef] of Object.entries(qs)) {
+                const line = state.split('\n').find((l) => l.startsWith(String(qDef?.instructions || '') + ' ')) || '';
+                answers[k] = { score: /青铜钥匙/.test(line) ? 3.5 : 0 };
+              }
+            }
+            const payload = JSON.stringify({ answers, usage: { input_tokens: 30 } });
+            return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          }
+          cfChatCalls += 1;
           const chatPayload = JSON.stringify({
             choices: [{ message: { content: JSON.stringify({ skip: false, scene_node_ids: ['c2'], outline_node_ids: [], guide: '林渊藏起青铜钥匙' }) } }],
             usage: { prompt_tokens: 120, completion_tokens: 20 },
@@ -3296,14 +3365,13 @@ async function testMcpAndBrowserEngine() {
         };
         const cfRes = await cfAgent.search(
           { query: '霜刃说过把「青铜钥匙」藏在哪里了吗？', maxOrder: 2, retrievalMode: 'low-cost' },
-          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', llmStream: false }
+          { decisionKeys: 'sk-dec', decisionBase: 'https://mock.local/decision', decisionModel: 'drex-max-v2', llmStream: false }
         );
-        assert.strictEqual(cfRes.turns, 1, 'low-cost must strictly remain 1 LLM turn');
+        assert.strictEqual(cfRes.turns, 2, 'low-cost Decision two-hop must report 2 turns');
         assert.strictEqual(cfEmbedCalls, 0, 'zero-vector low-cost must make 0 embedding requests');
-        assert(cfLastSys.includes('蒸汽飞艇纪元') && cfLastSys.includes('银鸢号'), 'low-cost judge must receive world_premise and filtered glossary');
-        assert(cfLastUser.includes('[c2]') && cfLastUser.includes('↳ 正文线索:') && cfLastUser.includes('青铜钥匙'), 'low-cost judge must receive full-text grep snippet evidence');
-        assert(cfLastUser.includes('[c1]'), 'low-cost must include visible ±1 neighbor continuity scene c1');
-        assert(!cfLastUser.includes('[c3]'), 'spoiler gate must block future scene c3 from grep and ±1 neighbor expansion');
+        assert.strictEqual(cfChatCalls, 0, 'strict low-cost Decision two-hop must make 0 chat requests');
+        assert(cfShot2State.includes('青铜钥匙'), 'Decision Shot 2 must receive full-text grep evidence for c2');
+        assert(!cfShot2State.includes('终局剧透'), 'spoiler gate must block future scene c3 from Decision Shot 2');
         assert.strictEqual(cfRes.scenes[0]?.node_id, 'c2');
 
         // 5i) Stage-2 full-body Cross-Encoder Rerank + chronological scene ordering + cross-origin key guard + fallback
@@ -3335,38 +3403,35 @@ async function testMcpAndBrowserEngine() {
           },
         };
         const rrAgent = beMod.createBrowserTreeAgent(rrPack);
-        let rrSawDocs = [];
-        let rrLastUser = '';
+        let rrShot2State = '';
         globalThis.fetch = async (url, init) => {
           const u = String(url);
-          if (u.endsWith('/rerank')) {
+          if (u.includes('/decision')) {
             const body = JSON.parse(init.body);
-            rrSawDocs = body.documents || [];
-            // Rank the doc containing "暗号密匙" highest, and "港口饮茶" second
-            const results = rrSawDocs.map((d, i) => ({
-              index: i,
-              relevance_score: d.includes('暗号密匙') ? 0.98 : (d.includes('港口饮茶') ? 0.82 : 0.15),
-            }));
-            const payload = JSON.stringify({ results });
+            const qs = body.questions || {};
+            const shot = Object.values(qs)[0]?.type;
+            const state = String(body.state || body.input || '');
+            const answers = {};
+            if (shot === 'noul') {
+              for (const k of Object.keys(qs)) answers[k] = { noul: 0.95 };
+            } else {
+              rrShot2State = state;
+              // Deliberately score r5 higher than r1 to verify final chronological story sort
+              for (const [k, qDef] of Object.entries(qs)) {
+                const line = state.split('\n').find((l) => l.startsWith(String(qDef?.instructions || '') + ' ')) || '';
+                answers[k] = { score: /序幕5/.test(line) ? 4.5 : (/序幕1/.test(line) ? 3.0 : 0.2) };
+              }
+            }
+            const payload = JSON.stringify({ answers, usage: { input_tokens: 40 } });
             return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
           }
-          const body = JSON.parse(init.body);
-          rrLastUser = body.messages?.[1]?.content || '';
-          // Deliberately return picked scene IDs in reverse order (r5 before r1) to verify chronological sort
-          const chatPayload = JSON.stringify({
-            choices: [{ message: { content: JSON.stringify({ skip: false, scene_node_ids: ['r5', 'r1'], outline_node_ids: [], guide: '精排命中' }) } }],
-            usage: { prompt_tokens: 100, completion_tokens: 20 },
-          });
-          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => chatPayload, json: async () => JSON.parse(chatPayload) };
+          return { ok: false, status: 404, headers: new Headers(), text: async () => 'Not Found' };
         };
         const rrRes = await rrAgent.search(
           { query: '甲的普通日常', maxOrder: 6, retrievalMode: 'low-cost' },
-          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', rerankModel: 'bge-reranker-v2-m3', llmStream: false }
+          { decisionKeys: 'sk-dec', decisionBase: 'https://mock.local/decision', decisionModel: 'drex-max-v2', llmStream: false }
         );
-        assert(rrSawDocs.length === 5, 'rerank must receive only visible <=maxOrder scenes (r9 blocked)');
-        assert(rrSawDocs.some((d) => d.includes('暗号密匙')), 'rerank documents must include full scene body text, not just short obi');
-        assert(!rrSawDocs.some((d) => d.includes('终章剧透')), 'spoiler gate must keep r9 out of rerank documents');
-        assert(rrLastUser.includes('1. [r5]') && rrLastUser.includes('精排0.98'), 'rerank must promote full-body hit r5 to #1 with score tag');
+        assert(!rrShot2State.includes('终章剧透'), 'spoiler gate must keep r9 out of Decision Shot 2');
         assert.deepStrictEqual(rrRes.scenes.map((s) => s.node_id), ['r1', 'r5'], 'final injected scenes must be sorted in chronological story order');
         // Cross-origin rerankBase without rerankKey must reject to prevent chatKey exfiltration
         await assert.rejects(
@@ -3476,38 +3541,31 @@ async function testMcpAndBrowserEngine() {
         const demoDir = path.join(ROOT, 'corpora', 'demo-chronicles');
         const demoCfg = JSON.parse(fs.readFileSync(path.join(demoDir, 'corpus.json'), 'utf8'));
         const nodeAgent = createNodeTreeAgent({ corpusId: 'demo-chronicles', corpusDir: demoDir, corpusConfig: demoCfg });
-        let nodeLcTools = 'unset';
-        let nodeLcRerankHit = false;
-        let nodeLcUser = '';
+        let nodeLcDecisionCalls = 0;
+        let nodeLcChatCalls = 0;
         globalThis.fetch = async (url, init) => {
           const u = String(url);
           const body = JSON.parse(String(init?.body || '{}'));
-          if (u.endsWith('/rerank')) {
-            nodeLcRerankHit = true;
-            const docs = Array.isArray(body.documents) ? body.documents : [];
-            const payload = JSON.stringify({
-              results: docs.map((_, i) => ({ index: i, relevance_score: i === 0 ? 0.96 : 0.4 })),
-            });
+          if (u.includes('/decision')) {
+            nodeLcDecisionCalls += 1;
+            const qs = body.questions || {};
+            const shot = Object.values(qs)[0]?.type;
+            const answers = {};
+            for (const k of Object.keys(qs)) answers[k] = shot === 'noul' ? { noul: 0.9 } : { score: k === 's_0' ? 3.5 : 0.2 };
+            const payload = JSON.stringify({ answers, usage: { input_tokens: 30 } });
             return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
           }
-          nodeLcTools = body.tools;
-          nodeLcUser = body.messages?.[body.messages.length - 1]?.content || '';
-          const firstIdMatch = nodeLcUser.match(/\[node_id=([^\s\]]+)/);
-          const picked = firstIdMatch ? firstIdMatch[1] : '0001';
-          const payload = JSON.stringify({
-            choices: [{ message: { content: JSON.stringify({ skip: false, selected_nodes: [picked], guide: 'Node低成本精排命中。' }) } }],
-            usage: { prompt_tokens: 100, completion_tokens: 20 },
-          });
-          return { ok: true, status: 200, headers: new Headers({ 'content-type': 'application/json' }), text: async () => payload, json: async () => JSON.parse(payload) };
+          nodeLcChatCalls += 1;
+          return { ok: false, status: 500, headers: new Headers(), text: async () => 'unexpected chat call' };
         };
         const nodeLcRes = await nodeAgent.search(
           { query: '林渊 苏璃 银鸢号 灰烬星港 老铁匠卡伦', maxOrder: 4, retrievalMode: 'low-cost' },
-          { chatBase: 'https://mock.local/v1', chatKey: 'sk-test', chatModel: 'mock-chat', rerankModel: 'bge-reranker-v2-m3', retrievalMode: 'low-cost', llmStream: false }
+          { decisionKeys: 'sk-dec', decisionBase: 'https://mock.local/decision', decisionModel: 'drex-max-v2', retrievalMode: 'low-cost', llmStream: false }
         );
-        assert.strictEqual(nodeLcRes.turns, 1, 'Node low-cost mode must complete in 1 Chat turn');
-        assert.strictEqual(nodeLcTools, undefined, 'Node low-cost mode must omit tools parameter');
-        assert.strictEqual(nodeLcRerankHit, true, 'Node low-cost mode must invoke optional Rerank when configured');
-        assert(nodeLcRes.scenes.every((s) => s.order === null || s.order <= 4), 'Node low-cost mode must enforce maxOrder spoiler gate');
+        assert.strictEqual(nodeLcRes.turns, 2, 'Node low-cost Decision two-hop must report 2 turns');
+        assert.strictEqual(nodeLcChatCalls, 0, 'Node low-cost Decision two-hop must never call Chat');
+        assert(nodeLcDecisionCalls >= 2, 'Node low-cost mode must invoke Decision two-hop');
+        assert(nodeLcRes.scenes.length > 0 && nodeLcRes.scenes.every((s) => s.order === null || s.order <= 4), 'Node low-cost mode must enforce maxOrder spoiler gate');
 
         let nodeCfTurn = 0;
         let nodeCfToolOut = '';
