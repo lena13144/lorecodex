@@ -172,6 +172,16 @@ await import('https://cdn.jsdelivr.net/gh/lena13144/lorecodex@main/examples/lore
 2. 填入任意 OpenAI 兼容接口的 **API Base URL** 与 **API Key**（如 DeepSeek、Gemini、OpenRouter、硅基流动等），点击 **拉取模型** 并选择模型保存（`Max Tokens` 留空即可沿用模型原生上限）。
 3. **跨域请求（CORS）**：默认开启 **自动回退**（浏览器直连遇到网络或跨域错误时，自动尝试通过酒馆代理转发）；也可在「模型 → 跨域请求」中切换为 **始终通过酒馆转发** 或 **仅浏览器直连**。使用酒馆转发需在可信酒馆的 `config.yaml` 中设置 `enableCorsProxy: true`。
 
+### Decision API 配置
+
+如果选择 **低成本决策二跳**，必须配置 Decision API，不能依赖 BM25 或普通 Chat 降级。打开「模型 → 检索模式与零向量高速引擎」，填写：
+
+- **Decision API Keys**：每行一个 Key，也支持逗号分隔多个 Key；
+- **Decision 模型名**：例如 `gemini-decision-1` 或 `subq-snap-1.3`；
+- **Decision Endpoint**：留空使用默认端点，也可以填写兼容的中转地址。
+
+该模式只执行一次 Crossfire 逻辑，由 Decision 先筛篇章，再筛候选幕，最后直接注入原文。没有可用 Decision API 时会明确报错，不会静默退回 BM25、纯本地或普通 Chat。
+
 > **数据去向**　使用远程模型时，对话和相关原文可能发往所选接口。通过酒馆代理时，酒馆服务器也会收到请求内容和 API Key。需要避免转发时，请选择「仅浏览器直连」并保存。
 
 ### 3. 导入原作并建立目录
@@ -275,7 +285,7 @@ await import('https://cdn.jsdelivr.net/gh/lena13144/lorecodex@main/examples/lore
 
 面对低 RPM 接口、不支持 Function Calling 的渠道或需要快速扫描全书的场景，快速引擎**无需预建任何向量库**：
 - **确定性硬剪枝**：当指定人物（`characters`）或篇章范围（`arc_ids`）时，直接按别名表过滤目标幕并包含 `±1` 邻幕脉络，同时输出已扫/未扫覆盖率统计，防止盲目早停。
-- **候选筛选**可使用 Decision、分块重排或本地 BM25F 与别名搜索。单轮终审模式再由聊天模型选幕。多轮模式下，司书可按需调用 crossfire_search 继续查证。
+- **候选筛选**可使用 Decision、分块重排或本地 BM25F 与别名搜索。低成本决策二跳模式由 Decision 完成篇章和幕次筛选。多轮模式下，司书可按需调用 crossfire_search 继续查证。
 
 <a id="notebook"></a>
 

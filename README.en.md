@@ -81,6 +81,16 @@ The stable loader downloads the versioned main script from GitHub Releases and h
 2. Enter any OpenAI-compatible **API Base URL** and **API Key** (DeepSeek, Gemini, OpenRouter, SiliconFlow, etc.), click **拉取模型** to fetch the model list, and save (leave `Max Tokens` blank to use the model's native limit).
 3. **CORS Request Mode (`跨域请求`)**: defaults to **Auto Fallback (`自动回退`)**—tries a direct browser request first and falls back to SillyTavern's proxy on network/CORS errors. You can also switch to **Always Proxy** or **Direct Only** under `模型 → 跨域请求`. Using the Tavern proxy requires `enableCorsProxy: true` in a trusted server's `config.yaml`.
 
+### Configure the Decision API
+
+**Low-cost Decision two-hop** requires a Decision API. It never silently falls back to BM25 or ordinary Chat. Open `模型 → 检索模式与零向量高速引擎` and fill in:
+
+- **Decision API Keys**: one key per line, or multiple keys separated by commas;
+- **Decision model**: for example `gemini-decision-1` or `subq-snap-1.3`;
+- **Decision Endpoint**: leave blank for the default endpoint, or enter a compatible relay endpoint.
+
+This mode performs one Crossfire retrieval flow. Decision first filters the relevant arcs, then scores candidate scenes, and the selected original text is injected directly. If the Decision API is unavailable, LoreCodex reports an error instead of silently using BM25, local-only retrieval, or ordinary Chat.
+
 > **Privacy**　Remote models may receive chat and source text. The Tavern proxy also receives the request body and API key when forwarding a request. Select **仅浏览器直连** and save to prevent proxy fallback.
 
 ### 3. Import the Work & Build the Table of Contents
@@ -180,7 +190,7 @@ Current message + recent N turns (+ optional external # 记忆召回 hints)
 
 For low-RPM APIs, relays without Function Calling, or rapid full-corpus scans, the fast engine requires **zero pre-built embeddings**:
 - **Deterministic hard-pruning**: when `characters` or `arc_ids` are specified, it filters directly to matching scenes with `±1` neighbor continuity and reports scanned vs. remaining coverage so the agent never stops blindly.
-- **Candidate search** can use Decision, chunked reranking or local BM25F and alias search. Single-pass mode sends candidates for a final chat review. In multi-turn mode the Librarian can call crossfire_search as needed.
+- **Candidate search** can use Decision, chunked reranking or local BM25F and alias search. Low-cost Decision two-hop uses Decision for both arc filtering and scene scoring. In multi-turn mode the Librarian can call crossfire_search as needed.
 
 ### 3. Living Librarian Notebook (`Loria`) & Cross-Device Storage
 - **Librarian Notebook**: after verified `read_scene` lookups, Loria records pointer-only notes and exponentially decaying co-access links locally (zero vectors, strictly spoiler-gated), letting follow-up turns jump straight to the source text.
