@@ -1,5 +1,6 @@
 import { wikiStorageKey, canonStorageKey, verifyCanonProfile, createWikiReader, sessionStorageKey, sessionState, sessionUpdate, sessionPageId, cardRoleKey, activeCardRoles, canonPage } from './engine/role_wiki.js';
 import { createResultProcessorRegistry, deepFreeze, installGlobalApi, normalizeProcessorSettings, projectTurnSnapshot, runResultProcessors } from './engine/result_processors.js';
+import { applyWorldbookSelection, isLoreSenseSelectableEntry, updateWorldbookSelection } from './engine/loresense/worldbook_scope.js';
 
 const stRootUrl = new URL(
     import.meta.url.includes('/scripts/extensions/')
@@ -116,6 +117,7 @@ const defaultSettings = {
     loreSenseTimeoutMs: 0,
     loreSenseThreshold: 0.55,
     loreSenseCrossfire: true,
+    loreSenseWorldbookSelection: {},
     resultProcessors: {},
 };
 
@@ -2164,6 +2166,79 @@ function renderLoreSensePreview() {
     `);
 }
 
+let loreSenseShelfOpen = false;
+
+async function renderLoreSenseShelf() {
+    const box = $('#lorecodex_loresense_shelf');
+    if (!box || !box.length) return;
+    if (!loreSenseShelfOpen) {
+        box.empty().attr('hidden', true).hide();
+        return;
+    }
+    box.removeAttr('hidden').html('<div class="lorecodex-muted">正在读取当前启用的世界书…</div>').show();
+    const books = await loadActiveStWorldbookBooks(getContext());
+    if (!books.length) {
+        box.html('<div class="lorecodex-muted">当前没有启用的世界书。</div>');
+        return;
+    }
+    const unavailableReason = (entry) => {
+        if (entry.disabled || entry.disable) return '已禁用';
+        if (entry.constant) return '常驻条目由酒馆处理';
+        if (!isLoreSenseSelectableEntry(entry)) return '外部索引条目';
+        return '';
+    };
+    box.html(books.map((book) => {
+        const all = Array.isArray(book.allEntries) ? book.allEntries : [];
+        const selectable = all.filter(isLoreSenseSelectableEntry);
+        const selected = book.selectedUids || new Set();
+        const bookLabel = `${book.name || book.bookId} · 已选 ${selected.size}/${selectable.length}`;
+        const rows = all.map((entry) => {
+            const uid = String(entry.uid ?? entry.id ?? '');
+            const reason = unavailableReason(entry);
+            const checked = !reason && selected.has(uid);
+            return `<label class="lorecodex-ls-book-entry${reason ? ' is-blocked' : ''}">
+                <input type="checkbox" data-ls-book-id="${escHtml(book.bookId)}" data-ls-entry-uid="${escHtml(uid)}" ${checked ? 'checked' : ''} ${reason ? 'disabled' : ''} />
+                <span><strong>${escHtml(entry.title || entry.comment || uid)}</strong><small>${escHtml(reason || (entry.keys || []).slice(0, 4).join('、') || '无关键词')}</small></span>
+            </label>`;
+        }).join('');
+        return `<details class="lorecodex-ls-book" open><summary>${escHtml(bookLabel)} <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="select">全选</button> <button type="button" class="lorecodex-ghost-btn sm" data-ls-book-id="${escHtml(book.bookId)}" data-ls-book-action="clear">清空</button></summary><div class="lorecodex-ls-book-entries">${rows || '<div class="lorecodex-muted">没有可供 LoreSense 选择的条目。</div>'}</div></details>`;
+    }).join(''));
+    box.find('button[data-ls-book-action]').on('click', function (event) {
+        event.preventDefault();
+        event.stopPropagation();
+        const book = books.find((b) => b.bookId === this.dataset.lsBookId);
+        if (!book) return;
+        const cfg = getSettings();
+        const selectable = (book.allEntries || []).filter(isLoreSenseSelectableEntry);
+        cfg.loreSenseWorldbookSelection = {
+            ...(cfg.loreSenseWorldbookSelection && typeof cfg.loreSenseWorldbookSelection === 'object' ? cfg.loreSenseWorldbookSelection : {}),
+            [book.bookId]: this.dataset.lsBookAction === 'select'
+                ? selectable.map((entry) => String(entry.uid ?? entry.id ?? ''))
+                : [],
+        };
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+        renderLoreSenseShelf();
+        renderLoreSensePreview();
+    });
+    box.find('input[data-ls-book-id]').on('change', function () {
+        const book = books.find((b) => b.bookId === this.dataset.lsBookId);
+        if (!book) return;
+        const cfg = getSettings();
+        cfg.loreSenseWorldbookSelection = updateWorldbookSelection(
+            cfg.loreSenseWorldbookSelection,
+            book.bookId,
+            this.dataset.lsEntryUid,
+            this.checked,
+            book.allEntries,
+        );
+        saveSettingsDebounced();
+        clearLoreSenseSwipeCache?.();
+        renderLoreSenseShelf();
+        renderLoreSensePreview();
+    });
+}
+
 function clearLoreSenseInjection() {
     if (!loreSenseHadInjection) return;
     loreSenseHadInjection = false;
@@ -2181,6 +2256,7 @@ async function loadActiveStWorldbookBooks(ctx) {
     const charWorld = ctx?.characters?.[ctx?.characterId]?.data?.extensions?.world;
     if (charWorld) names.add(String(charWorld));
     const books = [];
+    const selection = getSettings()?.loreSenseWorldbookSelection;
     for (const name of names) {
         try {
             const raw = await worldInfoMod.loadWorldInfo(name);
@@ -2191,12 +2267,14 @@ async function loadActiveStWorldbookBooks(ctx) {
             const mergedEntries = typeof mergeCachedSkillMeta === 'function'
                 ? mergeCachedSkillMeta(parsed.entries || [], cachedSkillMap, { skillV2: true })
                 : (parsed.entries || []);
-            books.push({
+            const book = {
                 name,
+                bookId: `st:${name}`,
                 skillCacheKey,
                 cachedSkillMap: cachedSkillMap && typeof cachedSkillMap === 'object' ? cachedSkillMap : {},
-                entries: mergedEntries.map((e) => ({ ...e, _bookSource: 'st' })),
-            });
+                allEntries: mergedEntries.map((e) => ({ ...e, _bookSource: 'st' })),
+            };
+            books.push(applyWorldbookSelection(book, selection));
         } catch (err) {
             console.warn(`[LoreCodex/LoreSense] Failed loading ST World Info "${name}":`, err);
         }
@@ -3224,6 +3302,10 @@ jQuery(async () => {
                                 </label>
                             </div>
                             <div id="lorecodex_loresense_status"></div>
+                            <div class="lorecodex-row" style="justify-content:flex-end;margin-top:5px;">
+                                <button type="button" id="lorecodex_loresense_shelf_toggle" class="lorecodex-ghost-btn sm">选择世界书条目</button>
+                            </div>
+                            <div id="lorecodex_loresense_shelf" class="lorecodex-ls-shelf" hidden></div>
                             <details class="lorecodex-adv">
                                 <summary>感知模式与上限</summary>
                                 <div class="lorecodex-row">
@@ -3581,6 +3663,12 @@ jQuery(async () => {
         saveSettingsDebounced();
         clearLoreSenseSwipeCache?.();
         if (!cfg.loreSenseEnabled) clearLoreSenseInjection();
+    });
+
+    $('#lorecodex_loresense_shelf_toggle').on('click', async function () {
+        loreSenseShelfOpen = !loreSenseShelfOpen;
+        $(this).text(loreSenseShelfOpen ? '收起世界书条目' : '选择世界书条目');
+        await renderLoreSenseShelf();
     });
 
     $('#lorecodex_missing_canon').on('change', function () {

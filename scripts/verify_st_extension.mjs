@@ -1033,6 +1033,23 @@ export async function testStExtension() {
       assert.strictEqual(mergedEntries[1].skillMeta?.triggerWhen, '当剧情涉及返回基地、整备或艾莫号停泊时触发。', 'merged entry must expose cached triggerWhen');
       assert(buildScanCardText(mergedEntries[1]).includes('触发时机:当剧情涉及返回基地'), 'scan card must use cached skillMeta');
 
+      // 10c-selection) Embedded LoreSense keeps per-worldbook UID selection like standalone LoreSense.
+      const { applyWorldbookSelection, updateWorldbookSelection } = await import(pathToFileURL(path.join(EXT_SRC, 'engine', 'loresense', 'worldbook_scope.js')).href);
+      const scopedBook = {
+        bookId: 'st:select_test',
+        name: 'SelectTest',
+        allEntries: [
+          { uid: 'a', title: '保留条目', content: '可检索正文', constant: false, disable: false },
+          { uid: 'b', title: '取消条目', content: '不应进入检索', constant: false, disable: false },
+          { uid: 'c', title: '常驻条目', content: '交给酒馆原生处理', constant: true, disable: false },
+        ],
+      };
+      const scoped = applyWorldbookSelection(scopedBook, { 'st:select_test': ['a'] });
+      assert.deepEqual(scoped.entries.map((e) => e.uid), ['a'], 'embedded selection must restrict LoreSense entries by UID');
+      const changedSelection = updateWorldbookSelection({ 'st:select_test': ['a'] }, 'st:select_test', 'b', true, scopedBook.allEntries);
+      assert.deepEqual(changedSelection['st:select_test'].sort(), ['a', 'b'], 'selection changes must persist per-book UID lists');
+      assert(!scoped.entries.some((e) => e.uid === 'c'), 'constant entries must remain outside LoreSense selection');
+
       // 10d) External DB/machine-ID entries (e.g. TavernDB-ACU summaries / AM0001 keys) must be skipped by LoreSense & Skill builder, and <本轮用户输入> unwrapped.
       const mixedBook = parseWorldbookJson({
         entries: {

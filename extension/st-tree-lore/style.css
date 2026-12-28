@@ -1220,3 +1220,59 @@
     .lorecodex-prog-fill.running { animation: none; }
     .lorecodex-drawer * { transition-duration: 0.01ms !important; }
 }
+.lorecodex-ls-shelf {
+    margin-top: 6px;
+    max-height: 360px;
+    overflow: auto;
+    border: 1px solid rgba(255,255,255,.12);
+    border-radius: 8px;
+    padding: 6px;
+}
+
+.lorecodex-ls-book {
+    margin: 3px 0;
+}
+
+.lorecodex-ls-book > summary {
+    cursor: pointer;
+    padding: 4px 2px;
+}
+
+.lorecodex-ls-book-entries {
+    display: grid;
+    gap: 3px;
+    padding: 2px 4px 6px 8px;
+}
+
+.lorecodex-ls-book-entry {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    padding: 4px 5px;
+    border-radius: 5px;
+    cursor: pointer;
+}
+
+.lorecodex-ls-book-entry:hover {
+    background: rgba(255,255,255,.06);
+}
+
+.lorecodex-ls-book-entry span {
+    min-width: 0;
+    display: grid;
+    gap: 1px;
+}
+
+.lorecodex-ls-book-entry strong,
+.lorecodex-ls-book-entry small {
+    overflow-wrap: anywhere;
+}
+
+.lorecodex-ls-book-entry small {
+    opacity: .65;
+}
+
+.lorecodex-ls-book-entry.is-blocked {
+    opacity: .55;
+    cursor: default;
+}
