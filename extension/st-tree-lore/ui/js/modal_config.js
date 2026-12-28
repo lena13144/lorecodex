@@ -188,7 +188,7 @@ export async function openSettingsModal() {
                 <label class="fld">默认检索模式</label>
                 <select id="cfgRetrievalMode" class="fld-sel">
                   <option value="agent" ${cfg.retrievalMode !== 'low-cost' ? 'selected' : ''}>多轮深挖 Agent（默认）</option>
-                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮（高速定位 → 1次Chat）</option>
+                  <option value="low-cost" ${cfg.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本决策二跳（目录筛选 → 幕次决策）</option>
                 </select>
               </div>
               <div class="fld-group">
@@ -1421,10 +1421,10 @@ export async function openStSettingsModal() {
           <label class="fld">检索模式</label>
           <select id="stRetrievalMode" class="fld-sel">
             <option value="agent" ${st.retrievalMode !== 'low-cost' ? 'selected' : ''}>深度多轮翻树（默认 · 适合跨卷深度查证）</option>
-            <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本单轮终审（四路交火+可选精排 → 固定1次Chat）</option>
+            <option value="low-cost" ${st.retrievalMode === 'low-cost' ? 'selected' : ''}>低成本决策二跳（Decision 目录筛选 → 幕次决策）</option>
           </select>
           <div style="font-size:11.5px;color:var(--ink-muted);margin-top:4px;line-height:1.45;">
-            低成本模式不切文章、只对目录书腰与正文做多路召回，再由 1 次轻量 Chat 终审挑幕并注入完整原文（未配 Decision/Rerank 时也可纯本地运行）。
+            低成本模式优先使用 Decision 做两跳扫描：先筛篇章，再对候选幕决策，最后注入完整原文。未配置 Decision 时才回退到单次 Chat 终审或本地预筛。
           </div>
         </div>
         <div class="fld-group" style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--rule);border-radius:8px;">
