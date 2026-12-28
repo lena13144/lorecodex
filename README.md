@@ -150,6 +150,13 @@
    ```
 3. 刷新页面，展开右侧扩展栏的 **LoreCodex 树形典籍检索**（也可随时输入 `/loreui` 打开内嵌工作台）。插件内置《苍穹残响·灰烬星港编年史》示例书库供直接体验。
 
+### 普通玩家怎么装
+
+- **SillyTavern / TauriTavern 扩展**：按上面的步骤，在「扩展 → 安装扩展」里填入仓库地址，安装后刷新页面即可。这是功能最完整、最推荐的方式。
+- **酒馆助手脚本**：从 [GitHub Release 下载 LoreCodex 酒馆助手版](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json)，在酒馆助手的「脚本库」中导入 JSON，启用全局脚本后刷新酒馆。它适合已经使用酒馆助手脚本体系的玩家。
+
+两种安装方式只能启用一种。不要同时启用原版扩展和酒馆助手版，否则会重复检索和注入。
+
 ### 2. 配置检索模型
 1. 点击侧边栏的 **去配置**，或在工作台右上角点击 **模型**；
 2. 填入任意 OpenAI 兼容接口的 **API Base URL** 与 **API Key**（如 DeepSeek、Gemini、OpenRouter、硅基流动等），点击 **拉取模型** 并选择模型保存（`Max Tokens` 留空即可沿用模型原生上限）。
@@ -165,6 +172,10 @@
 ### 4. 开始扮演与日常推荐配置
 
 保持侧边栏顶部「启用」打开，选中当前原作书库，按需设置**防剧透上限**与**角色绑定**即可开始对话。
+
+**平行线或原创剧情**可以在侧栏展开「手动时间线」，填起始序和结束序后点「应用」。例如填 1 和 3，司书会结合近期对话，在第 1–3 序内查找能支持本轮的人物关系、称呼和处境。没有相关原文可以不选。序数以书库目录为准，原幕没有独立序数时沿用篇章序，二者都没有序数的原幕不参与范围检索。防剧透上限更早时，以更早的进度为准。
+
+范围按聊天和书库保存，不自动推进，不修改角色绑定的防剧透进度。点「解除」可恢复常规检索。应用或解除会清空待复用资料和待携带原文。时间线约束原作检索，酒馆原生世界书仍由酒馆管理。使用外部服务时需同步更新服务端。
 
 **先用示例试一次。** 选择《苍穹残响·灰烬星港编年史》，确保进度允许阅读第一章，然后问「在灰烬星港，是谁对 Zero-7 说了‘欢迎回到泥潭’？」展开侧栏的 **上次检索**，核对第一章里苏璃站在货船舷梯旁的那一幕。
 
@@ -294,10 +305,11 @@
 
 ## GitHub Releases 分包
 
-除了在酒馆中通过 GitHub URL 直接安装，[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) 还提供 4 个按场景拆分的独立发行包：
+除了在酒馆中通过 GitHub URL 直接安装，[**GitHub Releases**](https://github.com/lena13144/lorecodex/releases) 还提供 5 个按场景拆分的独立发行包：
 
 | 发行包 | 适用场景 | 包含内容 |
 | :--- | :--- | :--- |
+| [`LoreCodex-v4.4.0-tavern-helper.json`](https://github.com/lena13144/lorecodex/releases/download/v4.4.0/LoreCodex-v4.4.0-tavern-helper.json) | 已使用酒馆助手的玩家 | 单文件全局脚本，包含检索引擎、设置面板、工作台与本地书库支持 |
 | [`lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-sillytavern-tauritavern-extension-v4.3.0.zip) | SillyTavern / TauriTavern 玩家（免后台） | `st-tree-lore` 酒馆扩展、`IndexedDB` / `st-files` 双模前端引擎、内嵌工作台 UI、前端建库器与示例书库 |
 | [`lorecodex-cloud-builder-kit-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-cloud-builder-kit-v4.3.0.zip) | 用云端网页 AI 免费建库（Gemini / Claude / Grok 等） | 零依赖 Python 切分与打包脚本及 `AGENT_INSTRUCTIONS.md`，连同小说发给网页版 AI 即可生成 `.lorepack.json` |
 | [`lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip`](https://github.com/lena13144/lorecodex/releases/download/v4.3.0/lorecodex-agent-dsh-mcp-plugin-v4.3.0.zip) | AI Agent 集成（DeepSeek Harness `dsh` / Claude Code / Cursor / Antigravity） | Cordis (`dsh`) 插件、MCP stdio 服务端、Agent Skill 与核心树检索引擎 |
