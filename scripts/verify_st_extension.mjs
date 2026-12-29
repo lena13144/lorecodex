@@ -746,6 +746,23 @@ export async function testStExtension() {
       await run([u]);
       await run([u]);
       assert.strictEqual(lc.payloads.length, 1, 'reuseOnReroll=false searches every time');
+      const draft = aiMsg('初稿');
+      lc.context.extensionPrompts = { auto_rewrite_job_draft: {}, auto_rewrite_job_feedback: {} };
+      for (const type of ['swipe', 'normal']) {
+        await run([u, draft], type);
+        assert.equal(lc.payloads.length, 0, 'Auto Rewrite and tool continuations skip retrieval');
+        assert.equal(lc.prompts.length, 0, 'keep the existing injection untouched');
+      }
+      delete lc.context.extensionPrompts.auto_rewrite_job_feedback;
+      await run([u, draft], 'swipe');
+      assert.equal(lc.payloads.length, 1, 'an unpaired prompt must not suppress ordinary swipes');
+      delete lc.context.extensionPrompts;
+      const feedback = { ...userMsg('重写'), extra: { auto_rewrite_temporary: { id: 'job', sourceIndex: 1 } } };
+      await run([u, draft, feedback]);
+      assert.equal(lc.payloads.length, 0, 'legacy temporary feedback skips retrieval');
+      assert.equal(lc.prompts.length, 0);
+      await run([u, draft, feedback, aiMsg('新稿'), userMsg('重写')]);
+      assert.equal(lc.payloads.length, 1, 'real user input resumes retrieval');
       settings.reuseOnReroll = true;
       // A skipped (no-hit) retrieval should also be reused on reroll instead of searching again.
       const okResult = lc.searchResult;

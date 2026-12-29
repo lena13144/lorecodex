@@ -2606,6 +2606,21 @@ async function queueMissingCanon(cfg, corpus, archive, query, fastRecall) {
     }
 }
 
+function isAutoRewrite(ctx, type) {
+    if (type !== 'swipe' && type !== 'normal') return false;
+    const prompts = ctx?.extensionPrompts ?? {};
+    for (const key of Object.keys(prompts)) {
+        const match = /^auto_rewrite_(.+)_draft$/.exec(key);
+        if (match && Object.hasOwn(prompts, `auto_rewrite_${match[1]}_feedback`)) return true;
+    }
+    // Older hosts append temporary feedback, possibly followed by tool messages.
+    const messages = ctx?.chat;
+    if (type !== 'normal' || !Array.isArray(messages)) return false;
+    const i = messages.findLastIndex(m => m?.is_user);
+    const temp = messages[i]?.extra?.auto_rewrite_temporary;
+    return i > 0 && Boolean(temp?.id) && temp.sourceIndex === i - 1;
+}
+
 globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _abort, type) {
     if (type === 'quiet') {
         const cfg = getSettings();
@@ -2621,6 +2636,8 @@ globalThis.loreCodexGenerateInterceptor = async function (chat, _contextSize, _a
         }
         return;
     }
+    // Keep the existing injection and leave one-shot reuse for the next real turn.
+    if (isAutoRewrite(getContext(), type)) return;
     const timer = startTurnTimer();
     // Unified pipeline owns the same generation. Late completions must not clear a newer prompt.
     activeRetrievalAbort?.abort();
